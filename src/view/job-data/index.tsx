@@ -56,7 +56,11 @@ import type {
   PlatformSyncMeta,
   SyncStatusSummary,
 } from "../../types/job-detail";
-import type { InterviewJobAnalysis } from "../../types/analysis";
+import {
+  hasAnalysisReport,
+  hasCompletedAnalysisScore,
+  type InterviewJobAnalysis,
+} from "../../types/analysis";
 import { DEFAULT_HIGH_MATCH_SCORE } from "../../types/app-config";
 import AnalysisReport, { type AnalysisReportTab } from "./AnalysisReport";
 import { ChatThreadPanel } from "./ChatThread";
@@ -124,15 +128,15 @@ function MatchScoreTag({
   preMatchScore?: number | null;
   preMatchReason?: string | null;
 }) {
-  if (analysis) {
-    if (analysis.parse_error) {
-      return <Tag color="orange">解析失败</Tag>;
-    }
+  if (analysis && hasCompletedAnalysisScore(analysis)) {
     return (
       <Tag color={matchScoreColor(analysis.match_score)} className="match-tag">
         {analysis.match_score} 分
       </Tag>
     );
+  }
+  if (analysis?.parse_error) {
+    return <Tag color="orange">解析失败</Tag>;
   }
   if (preMatchScore != null) {
     return (
@@ -442,7 +446,7 @@ function getEffectiveMatchScore(
   analyses: Record<string, InterviewJobAnalysis>,
 ): number {
   const analysis = analyses[job.id];
-  if (analysis && !analysis.parse_error) {
+  if (analysis && hasCompletedAnalysisScore(analysis)) {
     return analysis.match_score;
   }
   return job.pre_match_score ?? -1;
@@ -1622,7 +1626,7 @@ const JobDataPage = ({
       if (isSilentFollowUpCandidate(job, silentHours)) silent += 1;
       if (INTERVIEW_STAGES.has(resolveEffectiveStage(job))) interview += 1;
       const analysis = analyses[job.id];
-      if (analysis && !analysis.parse_error && analysis.match_score >= highMatchScore) {
+      if (analysis && hasCompletedAnalysisScore(analysis) && analysis.match_score >= highMatchScore) {
         highMatch += 1;
       }
     }
@@ -1671,18 +1675,22 @@ const JobDataPage = ({
         }
         if (
           quickFilter === "high_match" &&
-          !(analysis && !analysis.parse_error && analysis.match_score >= highMatchScore)
+          !(analysis && hasCompletedAnalysisScore(analysis) && analysis.match_score >= highMatchScore)
         ) {
           return false;
         }
 
         const matchesAnalysis =
           analysisFilter === "analyzed"
-            ? !!analysis
+            ? hasAnalysisReport(analysis)
             : analysisFilter === "not_analyzed"
-              ? !analysis
+              ? !hasAnalysisReport(analysis)
               : analysisFilter === "high_match"
-                ? !!analysis && !analysis.parse_error && analysis.match_score >= highMatchScore
+                ? Boolean(
+                    analysis &&
+                      hasCompletedAnalysisScore(analysis) &&
+                      analysis.match_score >= highMatchScore,
+                  )
                 : true;
 
         return (
@@ -1917,8 +1925,8 @@ const JobDataPage = ({
       key: "match_score",
       width: 96,
       sorter: (a, b) =>
-        (analyses[a.id]?.match_score ?? a.pre_match_score ?? -1) -
-        (analyses[b.id]?.match_score ?? b.pre_match_score ?? -1),
+        getEffectiveMatchScore(a, analyses) -
+        getEffectiveMatchScore(b, analyses),
       render: (_: unknown, record: JobListItem) => (
         <MatchScoreTag
           analysis={analyses[record.id]}
@@ -2715,7 +2723,7 @@ const JobDataPage = ({
               {
                 key: "analysis",
                 label:
-                  inspectorAnalysis && !inspectorAnalysis.parse_error
+                  inspectorAnalysis && hasCompletedAnalysisScore(inspectorAnalysis)
                     ? `面试分析 · ${inspectorAnalysis.match_score}`
                     : "面试分析",
                 children: (

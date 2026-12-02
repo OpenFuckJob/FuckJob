@@ -1240,4 +1240,114 @@ describe("Tier 4 Real-World Job-Data Workflows", () => {
   },
   30_000,
 );
+
+  it("GAP-02: prep-pack-only shell keeps pre_match_score badge/sorting, classifies as not_analyzed, and shows Empty in OverviewTab", async () => {
+    const prepOnlyJob = makeJob({
+      id: "boss:prep-shell",
+      title: "冲刺包空壳岗位",
+      company_name: "微光智能",
+      pre_match_score: 88,
+      effective_stage: "interview_scheduled",
+      communication_status: "interview_invited",
+    });
+    const unanalyzedLow = makeJob({
+      id: "boss:low-pre",
+      title: "低初筛对比岗位",
+      company_name: "普通公司",
+      pre_match_score: 52,
+      effective_stage: "interview_scheduled",
+      communication_status: "interview_invited",
+    });
+    const prepShellAnalysis = makeAnalysis("boss:prep-shell", {
+      fit_summary: "",
+      match_score: 0,
+      strengths: [],
+      risks: [],
+      skill_matrix: [],
+      likely_questions: [],
+      questions_to_ask_interviewer: [],
+      parse_error: null,
+      prep_pack: {
+        generated_at: "2026-12-02 12:00:00",
+        target_round: "一面",
+        resume_tailor_diffs: [],
+        star_pitches: [
+          {
+            topic: "并发系统调优",
+            situation: "S",
+            task: "T",
+            action: "A",
+            result: "R",
+            pitch_2min: "口述稿",
+          },
+        ],
+        salary_anchor: "45W",
+        next_round_focus: ["架构权衡"],
+        interviewer_questions: [],
+        prior_round_feedback_used: false,
+      },
+    });
+
+    setupBackend({
+      jobs: [unanalyzedLow, prepOnlyJob],
+      analyses: { [prepOnlyJob.id]: prepShellAnalysis },
+    });
+
+    render(<JobDataPage aiConfigured llmConfigured onConfigureAi={() => {}} />);
+
+    // Kanban displays 初筛 88 (never 0 分)
+    await waitFor(() => expect(screen.getByText("冲刺包空壳岗位")).toBeInTheDocument());
+    expect(screen.getByText("初筛 88")).toBeInTheDocument();
+    expect(screen.queryByText("0 分")).not.toBeInTheDocument();
+
+    // Kanban match_score sort orders 88 above 52 (not 0 below 52)
+    const sortSelect = screen.getByRole("combobox", { name: "看板排序" });
+    fireEvent.mouseDown(sortSelect);
+    selectAntdOptionByText("匹配分优先");
+    await waitFor(() => {
+      const cards = Array.from(document.querySelectorAll(".job-card"));
+      expect(cards[0].textContent).toContain("冲刺包空壳岗位");
+      expect(cards[1].textContent).toContain("低初筛对比岗位");
+    });
+
+    // Filter "已分析" excludes prep-only shell; "未分析" includes it
+    fireEvent.click(screen.getByRole("button", { name: /筛选/ }));
+    const filterPopover = await waitFor(() => {
+      const pop = document.querySelector(".job-filter-popover:not(.ant-popover-hidden)") as HTMLElement | null;
+      expect(pop).toBeTruthy();
+      return pop!;
+    });
+    const filterSelects = within(filterPopover).getAllByRole("combobox");
+    const analysisSelect = filterSelects[filterSelects.length - 1];
+    fireEvent.mouseDown(analysisSelect);
+    selectAntdOptionByText("已分析");
+    await waitFor(() => {
+      expect(screen.queryByText("冲刺包空壳岗位")).not.toBeInTheDocument();
+    });
+
+    fireEvent.mouseDown(analysisSelect);
+    selectAntdOptionByText("未分析");
+    await waitFor(() => {
+      expect(screen.getByText("冲刺包空壳岗位")).toBeInTheDocument();
+    });
+
+    // Open inspector: tab says "面试分析" (not "面试分析 · 0"), JobBrief shows 初筛 88, Overview shows Empty + 开始分析, Prep tab renders pack
+    fireEvent.click(screen.getByText("冲刺包空壳岗位"));
+    const inspector = await waitFor(() => {
+      const el = document.querySelector(".job-inspector-drawer") as HTMLElement | null;
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    expect(within(inspector).getByRole("tab", { name: "面试分析" })).toBeInTheDocument();
+    expect(within(inspector).queryByRole("tab", { name: /面试分析 · 0/ })).not.toBeInTheDocument();
+    expect(within(inspector).getByText("初筛 88")).toBeInTheDocument();
+    expect(within(inspector).queryByText(/匹配 0 分/)).not.toBeInTheDocument();
+
+    fireEvent.click(within(inspector).getByRole("tab", { name: "面试分析" }));
+    expect(await within(inspector).findByText("暂未进行分析，点击右上角按钮开始")).toBeInTheDocument();
+    expect(within(inspector).getByRole("button", { name: /开始分析/ })).toBeInTheDocument();
+
+    fireEvent.click(within(inspector).getByRole("tab", { name: "面试冲刺包" }));
+    expect(await within(inspector).findByText("并发系统调优")).toBeInTheDocument();
+  });
 });

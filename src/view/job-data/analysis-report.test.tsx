@@ -584,4 +584,161 @@ describe("AnalysisReport", () => {
     fireEvent.click(screen.getByRole("tab", { name: "面试问题预测 · 0" }));
     expect(screen.getByText("暂无面试问题预测")).toBeInTheDocument();
   });
+
+  it("GAP-02: 仅含冲刺包的空壳分析记录在概览页展示空态与「开始分析」，同时保留冲刺包页签内容", async () => {
+    const prepOnlyShell: InterviewJobAnalysis = {
+      ...sampleAnalysis,
+      fit_summary: "",
+      match_score: 0,
+      strengths: [],
+      risks: [],
+      skill_matrix: [],
+      likely_questions: [],
+      questions_to_ask_interviewer: [],
+      parse_error: null,
+      prep_pack: samplePrepPack,
+    };
+    setupBackend({
+      jobs: [{ ...job, communication_status: "interview_invited", effective_stage: "interview_scheduled" }],
+      analyses: { [job.id]: prepOnlyShell },
+    });
+
+    render(
+      <AnalysisReport
+        job={job}
+        aiConfigured
+        llmConfigured
+        onConfigureAi={() => {}}
+      />,
+    );
+
+    await waitFor(() =>
+      expect(screen.getByText("暂未进行分析，点击右上角按钮开始")).toBeInTheDocument(),
+    );
+    expect(screen.getByRole("button", { name: /开始分析/ })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /重新分析/ })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("tab", { name: "面试冲刺包" }));
+    expect(await screen.findByText("分布式任务调度重构")).toBeInTheDocument();
+  });
+
+  it("GAP-05: 切换 job.id 时丢弃旧岗位晚到的 analysis_get_by_job_id 与 job_analyze 响应，不覆盖当前岗位报告", async () => {
+    const jobA: JobDetail = { ...job, id: "boss:job-a", title: "岗位 A" };
+    const jobB: JobDetail = { ...job, id: "boss:job-b", title: "岗位 B" };
+
+    let resolveGetA!: (value: unknown) => void;
+    let resolveAnalyzeA!: (value: unknown) => void;
+
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      const payload = args as { jobId?: string } | undefined;
+      if (command === "analysis_get_by_job_id" && payload?.jobId === "boss:job-a") {
+        return await new Promise((resolve) => {
+          resolveGetA = resolve;
+        });
+      }
+      if (command === "analysis_get_by_job_id" && payload?.jobId === "boss:job-b") {
+        return {
+          success: true,
+          data: {
+            ...sampleAnalysis,
+            job_id: "boss:job-b",
+            fit_summary: "Job B 专属匹配结论",
+            match_score: 93,
+          },
+          error: null,
+        };
+      }
+      if (command === "job_analyze" && payload?.jobId === "boss:job-a") {
+        return await new Promise((resolve) => {
+          resolveAnalyzeA = resolve;
+        });
+      }
+      return { success: true, data: null, error: null };
+    });
+
+    const onAnalyzed = vi.fn();
+    const { rerender } = render(
+      <AnalysisReport
+        job={jobA}
+        aiConfigured
+        llmConfigured
+        onConfigureAi={() => {}}
+        onAnalyzed={onAnalyzed}
+      />,
+    );
+
+    await waitFor(() => expect(typeof resolveGetA).toBe("function"));
+
+    // 切换到 jobB（此时 jobA 的 analysis_get_by_job_id 仍在飞行中）
+    rerender(
+      <AnalysisReport
+        job={jobB}
+        aiConfigured
+        llmConfigured
+        onConfigureAi={() => {}}
+        onAnalyzed={onAnalyzed}
+      />,
+    );
+
+    await waitFor(() =>
+      expect(screen.getByText("Job B 专属匹配结论")).toBeInTheDocument(),
+    );
+
+    // jobA 迟到的响应到达，绝不能覆盖 jobB
+    resolveGetA({
+      success: true,
+      data: {
+        ...sampleAnalysis,
+        job_id: "boss:job-a",
+        fit_summary: "STALE JOB A SUMMARY",
+        match_score: 41,
+      },
+      error: null,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(screen.getByText("Job B 专属匹配结论")).toBeInTheDocument();
+    expect(screen.queryByText("STALE JOB A SUMMARY")).not.toBeInTheDocument();
+
+    // 切回 jobA 触发 job_analyze，再切到 jobB 时晚到的 job_analyze 也必须被丢弃
+    rerender(
+      <AnalysisReport
+        job={jobA}
+        aiConfigured
+        llmConfigured
+        onConfigureAi={() => {}}
+        onAnalyzed={onAnalyzed}
+      />,
+    );
+    resolveGetA({ success: true, data: null, error: null });
+    fireEvent.click(await screen.findByRole("button", { name: /开始分析/ }));
+    await waitFor(() => expect(typeof resolveAnalyzeA).toBe("function"));
+
+    rerender(
+      <AnalysisReport
+        job={jobB}
+        aiConfigured
+        llmConfigured
+        onConfigureAi={() => {}}
+        onAnalyzed={onAnalyzed}
+      />,
+    );
+    await waitFor(() =>
+      expect(screen.getByText("Job B 专属匹配结论")).toBeInTheDocument(),
+    );
+
+    resolveAnalyzeA({
+      success: true,
+      data: {
+        ...sampleAnalysis,
+        job_id: "boss:job-a",
+        fit_summary: "STALE JOB A ANALYZE",
+        match_score: 39,
+      },
+      error: null,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(screen.getByText("Job B 专属匹配结论")).toBeInTheDocument();
+    expect(screen.queryByText("STALE JOB A ANALYZE")).not.toBeInTheDocument();
+    expect(onAnalyzed).not.toHaveBeenCalled();
+  });
 });

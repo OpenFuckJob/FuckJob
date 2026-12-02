@@ -92,6 +92,14 @@ async function waitForMainShellReady(): Promise<void> {
   });
 }
 
+function getHeaderManualReviewButton(): HTMLElement {
+  const header = document.querySelector(".app-header") as HTMLElement | null;
+  if (!header) {
+    throw new Error("App header not found");
+  }
+  return within(header).getByRole("button", { name: /待接手/ });
+}
+
 async function openAboutPanel(): Promise<void> {
   const nav = screen.getByRole("navigation", { name: "主导航" });
   fireEvent.click(within(nav).getByRole("button", { name: /求职设置/ }));
@@ -238,8 +246,11 @@ describe("CF-01 & CF-02: Desktop Shell, Navigation, Theme, Badges & Tray", () =>
     await waitForMainShellReady();
 
     expect(await screen.findByLabelText("未读 5")).toHaveTextContent("5");
-    const reviewBtn = screen.getByRole("button", { name: /待接手/ });
-    expect(reviewBtn.querySelector(".ant-badge-count")?.getAttribute("title")).toBe("4");
+    await waitFor(() =>
+      expect(
+        getHeaderManualReviewButton().querySelector(".ant-badge-count")?.getAttribute("title"),
+      ).toBe("4"),
+    );
 
     // T2-CF01-03: zero unread jobs hides .of-nav-badge
     backend.state.jobs = [makeJob({ id: "boss:1", unread_count: 0 })];
@@ -503,7 +514,7 @@ describe("CF-09: Manual Review Queue & Resolution", () => {
     render(<App />);
     await waitForMainShellReady();
 
-    fireEvent.click(screen.getByRole("button", { name: /待接手/ }));
+    fireEvent.click(getHeaderManualReviewButton());
     expect(await screen.findByText("涉及敏感话题")).toBeInTheDocument();
     expect(screen.getByText("回复未通过体检")).toBeInTheDocument();
     expect(screen.getByText("自动回复额度用尽")).toBeInTheDocument();
@@ -520,7 +531,7 @@ describe("CF-09: Manual Review Queue & Resolution", () => {
     );
 
     // Reopen drawer -> T1-CF09-03: resolve conv-1
-    fireEvent.click(screen.getByRole("button", { name: /待接手/ }));
+    fireEvent.click(getHeaderManualReviewButton());
     const resolveButtons = await screen.findAllByRole("button", { name: "已处理" });
     fireEvent.click(resolveButtons[0]);
     await waitFor(() => {
@@ -558,7 +569,7 @@ describe("CF-09: Manual Review Queue & Resolution", () => {
     render(<App />);
     await waitForMainShellReady();
 
-    fireEvent.click(screen.getByRole("button", { name: /待接手/ }));
+    fireEvent.click(getHeaderManualReviewButton());
     fireEvent.click(await screen.findByRole("button", { name: "查看会话" }));
     // Switches to job-data cleanly without crashing even though deleted:404 isn't in jobs[]
     const nav = screen.getByRole("navigation", { name: "主导航" });
@@ -570,7 +581,7 @@ describe("CF-09: Manual Review Queue & Resolution", () => {
     );
 
     // T2-CF09-05: resolve error keeps item in queue and displays error toast
-    fireEvent.click(screen.getByRole("button", { name: /待接手/ }));
+    fireEvent.click(getHeaderManualReviewButton());
     backend.failNextCommand("manual_review_resolve", "db locked");
     fireEvent.click(await screen.findByRole("button", { name: "已处理" }));
     expect(await screen.findByText("db locked")).toBeInTheDocument();
@@ -1308,10 +1319,13 @@ describe("Tier 4: Real-World End-to-End Lifecycles", () => {
     render(<App />);
     await waitForMainShellReady();
 
-    const reviewBtn = screen.getByRole("button", { name: /待接手/ });
-    expect(reviewBtn.querySelector(".ant-badge-count")?.getAttribute("title")).toBe("2");
+    await waitFor(() =>
+      expect(
+        getHeaderManualReviewButton().querySelector(".ant-badge-count")?.getAttribute("title"),
+      ).toBe("2"),
+    );
 
-    fireEvent.click(reviewBtn);
+    fireEvent.click(getHeaderManualReviewButton());
     fireEvent.click(await screen.findByRole("button", { name: "已处理" }));
     await waitFor(() => expect(backend.state.manualReviews).toHaveLength(1));
 
@@ -1478,5 +1492,45 @@ describe("Tier 4: Real-World End-to-End Lifecycles", () => {
       await backend.emit("job-data-changed", {});
     });
     expect(backend.commandCalls("job_list_with_status")).toHaveLength(1);
+  });
+
+  it("GAP-03: pressing Escape while CommandPalette is open over JobDataPage inspector closes palette only", async () => {
+    setupBackend({
+      jobs: [makeJob({ id: "boss:esc-1", title: "Rust 引擎架构师", company_name: "星澜科技" })],
+    });
+    render(<App />);
+    await waitForMainShellReady();
+
+    const nav = screen.getByRole("navigation", { name: "主导航" });
+    fireEvent.click(within(nav).getByRole("button", { name: /沟通与进度/ }));
+    fireEvent.click(await screen.findByText("Rust 引擎架构师"));
+
+    const inspector = await waitFor(() => {
+      const el = document.querySelector(".job-inspector-drawer") as HTMLElement | null;
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    expect(within(inspector).getByText("星澜科技")).toBeInTheDocument();
+
+    // Open CommandPalette and press Escape inside the dialog input
+    fireEvent.click(screen.getByRole("button", { name: "打开命令面板" }));
+    const paletteDialog = await screen.findByRole("dialog", { name: "命令面板" });
+    const paletteInput = within(paletteDialog).getByRole("textbox", { name: "搜索命令或岗位" });
+    fireEvent.keyDown(paletteInput, { key: "Escape" });
+
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "命令面板" })).not.toBeInTheDocument(),
+    );
+    expect(document.querySelector(".job-inspector-drawer")).toBeTruthy();
+
+    // Reopen CommandPalette and press Escape on document.body (e.g., backdrop focus)
+    fireEvent.click(screen.getByRole("button", { name: "打开命令面板" }));
+    await screen.findByRole("dialog", { name: "命令面板" });
+    fireEvent.keyDown(document.body, { key: "Escape" });
+
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "命令面板" })).not.toBeInTheDocument(),
+    );
+    expect(document.querySelector(".job-inspector-drawer")).toBeTruthy();
   });
 });

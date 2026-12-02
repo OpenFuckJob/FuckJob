@@ -1,6 +1,7 @@
-import type {
-  InterviewJobAnalysis,
-  InterviewPrepPack,
+import {
+  hasCompletedAnalysisScore,
+  type InterviewJobAnalysis,
+  type InterviewPrepPack,
 } from "@/types/analysis";
 import {
   DEFAULT_ANALYSIS_CONFIG,
@@ -1159,7 +1160,7 @@ export class FakeTauriBackend {
         let failed = 0;
         const failures: string[] = [];
         for (const id of jobIds) {
-          if (skipAnalyzed && this.state.analyses[id] && !this.state.analyses[id].parse_error) {
+          if (skipAnalyzed && hasCompletedAnalysisScore(this.state.analyses[id])) {
             skipped += 1;
             continue;
           }
@@ -1219,7 +1220,7 @@ export class FakeTauriBackend {
             job_id: jobId,
             analyzed_at: nowIsoLocal(),
             fit_summary: "",
-            match_score: 85,
+            match_score: 0,
             strengths: [],
             risks: [],
             skill_matrix: [],
@@ -1643,7 +1644,7 @@ export class FakeTauriBackend {
       return s === "interview_scheduled" || s === "interviewing" || s === "offer";
     }).length;
     const validAnalyses = Object.values(this.state.analyses).filter(
-      (a) => !a.parse_error,
+      (a) => hasCompletedAnalysisScore(a),
     );
     const highMatch = validAnalyses.filter(
       (a) => a.match_score >= highMatchScore,

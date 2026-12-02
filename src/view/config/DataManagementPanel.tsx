@@ -47,6 +47,7 @@ export function DataManagementPanel({
   const [importStrategy, setImportStrategy] = useState<ImportStrategy>("merge");
   const [importConfig, setImportConfig] = useState(false);
   const [modalVisible, setModalVisible] = useState(false);
+  const [messageApi, messageContextHolder] = antdMessage.useMessage();
 
   const handleExport = async () => {
     try {
@@ -84,12 +85,12 @@ export function DataManagementPanel({
         throw new Error(commandErrorMessage(res.error, "导出数据失败"));
       }
 
-      antdMessage.success(
+      messageApi.success(
         `数据打包导出成功！包含 ${res.data.stats.job_details_count} 条岗位数据。`
       );
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
-      antdMessage.error(`导出数据失败: ${msg}`);
+      messageApi.error(`导出数据失败: ${msg}`);
     } finally {
       setExporting(false);
     }
@@ -128,7 +129,7 @@ export function DataManagementPanel({
       setModalVisible(true);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
-      antdMessage.error(`读取备份文件失败: ${msg}`);
+      messageApi.error(`读取备份文件失败: ${msg}`);
     } finally {
       setInspecting(false);
     }
@@ -161,12 +162,12 @@ export function DataManagementPanel({
           ? `新增岗位 ${stats.job_details_added} 条，更新岗位 ${stats.job_details_updated} 条，新增聊天记录 ${stats.chat_messages_added} 条。`
           : `已恢复岗位 ${stats.job_details_added} 条，聊天记录 ${stats.chat_messages_added} 条。`;
 
-      antdMessage.success(`数据导入恢复成功！${detailMsg}`);
+      messageApi.success(`数据导入恢复成功！${detailMsg}`);
       setModalVisible(false);
       setPreviewManifest(null);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
-      antdMessage.error(`数据导入失败: ${msg}`);
+      messageApi.error(`数据导入失败: ${msg}`);
     } finally {
       setImporting(false);
     }
@@ -174,6 +175,7 @@ export function DataManagementPanel({
 
   return (
     <Space direction="vertical" size="large" style={{ width: "100%" }}>
+      {messageContextHolder}
       <Card
         title={
           <Space>

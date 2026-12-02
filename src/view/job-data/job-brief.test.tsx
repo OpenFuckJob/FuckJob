@@ -15,7 +15,7 @@ vi.mock("@tauri-apps/plugin-dialog", async () => {
   return tauriDialogMock;
 });
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { Modal, message as antdMessage } from "antd";
 import { invoke } from "@tauri-apps/api/core";
 import {
@@ -45,10 +45,11 @@ beforeEach(() => {
 // vitest 没开 globals，testing-library 的自动清理不会注册，
 // 上一个用例的 DOM 会留到下一个用例里造成重复匹配
 afterEach(() => {
+  vi.clearAllTimers();
+  vi.useRealTimers();
   Modal.destroyAll();
   antdMessage.destroy();
   cleanup();
-  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
@@ -943,7 +944,7 @@ describe("JobBrief", () => {
     expect(backend.state.openedExternalUrls).toEqual([]);
   });
 
-  it("T2-CF13-05: 配合假定时器在 600ms 防抖窗口内切换岗位与卸载均立即 flush 上个岗位的笔记", () => {
+  it("T2-CF13-05: 配合假定时器在 600ms 防抖窗口内切换岗位与卸载均立即 flush 上个岗位的笔记", async () => {
     vi.useFakeTimers();
     const jobA: JobListItem = {
       ...baseJob,
@@ -971,7 +972,10 @@ describe("JobBrief", () => {
     expect(backend.commandCalls("job_update_crm")).toHaveLength(0);
 
     // 切换岗位立即 flush jobA
-    rerender(<JobBrief job={jobB} />);
+    await act(async () => {
+      rerender(<JobBrief job={jobB} />);
+      await Promise.resolve();
+    });
     expect(backend.commandCalls("job_update_crm")).toHaveLength(1);
     expect(backend.commandCalls("job_update_crm")[0]?.args).toEqual({
       id: "boss:flush-a",
@@ -986,11 +990,61 @@ describe("JobBrief", () => {
     vi.advanceTimersByTime(200);
     expect(backend.commandCalls("job_update_crm")).toHaveLength(1);
 
-    unmount();
+    await act(async () => {
+      unmount();
+      await Promise.resolve();
+    });
     expect(backend.commandCalls("job_update_crm")).toHaveLength(2);
     expect(backend.commandCalls("job_update_crm")[1]?.args).toEqual({
       id: "boss:flush-b",
       patch: { notes: "B 卸载前未满600ms的笔记" },
     });
+    vi.useRealTimers();
+  });
+
+  it("GAP-02: 仅含冲刺包空壳的 InterviewJobAnalysis 保留初筛 88 徽章而不退化为匹配 0 分", async () => {
+    const jobWithPreScore: JobListItem = {
+      ...baseJob,
+      id: "boss:prep-shell",
+      pre_match_score: 88,
+      communication_status: "no_reply",
+      effective_stage: "applied",
+    };
+    setupBackend({ jobs: [jobWithPreScore] });
+
+    render(
+      <JobBrief
+        job={jobWithPreScore}
+        analysis={{
+          job_id: jobWithPreScore.id,
+          analyzed_at: "2026-12-02 10:00:00",
+          fit_summary: "",
+          match_score: 0,
+          strengths: [],
+          risks: [],
+          skill_matrix: [],
+          likely_questions: [],
+          questions_to_ask_interviewer: [],
+          search_summary: "",
+          search_sources: [],
+          chat_context: "",
+          raw_response: "",
+          parse_error: null,
+          prep_pack: {
+            generated_at: "2026-12-02 10:00:00",
+            target_round: "一面",
+            resume_tailor_diffs: [],
+            star_pitches: [],
+            salary_anchor: "40W",
+            next_round_focus: [],
+            interviewer_questions: [],
+            prior_round_feedback_used: false,
+          },
+        }}
+      />,
+    );
+
+    await waitFor(() => expect(screen.getByText("初筛 88")).toBeInTheDocument());
+    expect(screen.queryByText(/匹配 0 分/)).not.toBeInTheDocument();
   });
 });

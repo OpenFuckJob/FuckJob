@@ -1,7 +1,10 @@
 import { useMemo, useState } from "react";
 import { Button, Drawer, Empty, Segmented, Table, Tag } from "antd";
 import type { ColumnsType } from "antd/es/table";
-import type { InterviewJobAnalysis } from "../../types/analysis";
+import {
+  hasCompletedAnalysisScore,
+  type InterviewJobAnalysis,
+} from "../../types/analysis";
 import type { JobListItem, JobPipelineStage, OfferPackage } from "../../types/job-detail";
 
 export interface OfferComparisonDrawerProps {
@@ -99,7 +102,7 @@ export function getJobMatchScore(
   job: JobListItem,
   analysis?: InterviewJobAnalysis,
 ): { score: number | null; isPreliminary: boolean } {
-  if (analysis && !analysis.parse_error && Number.isFinite(analysis.match_score)) {
+  if (analysis && hasCompletedAnalysisScore(analysis) && Number.isFinite(analysis.match_score)) {
     return { score: analysis.match_score, isPreliminary: false };
   }
   if (typeof job.pre_match_score === "number" && Number.isFinite(job.pre_match_score)) {

@@ -393,4 +393,106 @@ describe("CommandPalette", () => {
     fireEvent.mouseDown(backdrop);
     expect(props.onClose).toHaveBeenCalledTimes(1);
   });
+
+  it("stops Escape key propagation to underlying window listeners regardless of focus target", () => {
+    const windowEscapeListener = vi.fn((event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        // Simulates JobDataPage's window Escape handler
+      }
+    });
+    window.addEventListener("keydown", windowEscapeListener);
+    try {
+      const props = createProps();
+      const { container } = render(<CommandPalette {...props} />);
+
+      const input = screen.getByRole("textbox", { name: "搜索命令或岗位" });
+      fireEvent.keyDown(input, { key: "Escape" });
+      expect(props.onClose).toHaveBeenCalledTimes(1);
+      expect(windowEscapeListener).not.toHaveBeenCalled();
+
+      const backdrop = container.querySelector(".of-cmdk-backdrop") as HTMLElement;
+      fireEvent.keyDown(backdrop, { key: "Escape" });
+      expect(props.onClose).toHaveBeenCalledTimes(2);
+      expect(windowEscapeListener).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener("keydown", windowEscapeListener);
+    }
+  });
+
+  it("preserves query, activeIndex, and trigger focus across parent re-renders with inline onClose", async () => {
+    const trigger = document.createElement("button");
+    trigger.textContent = "打开命令面板";
+    document.body.appendChild(trigger);
+    trigger.focus();
+    expect(document.activeElement).toBe(trigger);
+
+    const onUnderlyingWindowEscape = vi.fn();
+    const windowKeyDownListener = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        onUnderlyingWindowEscape();
+      }
+    };
+    window.addEventListener("keydown", windowKeyDownListener);
+
+    try {
+      const firstOnClose = vi.fn();
+      const latestOnClose = vi.fn();
+      const rustJobs: JobListItem[] = [
+        makeJob(101, { company_name: "某基础架构", title: "Rust 后端工程师" }),
+        makeJob(102, { company_name: "某云原生", title: "Rust 系统工程师" }),
+      ];
+      const baseProps = createProps({ jobs: rustJobs });
+
+      const { rerender } = render(
+        <CommandPalette {...baseProps} open={true} onClose={() => firstOnClose()} />,
+      );
+
+      const dialog = screen.getByRole("dialog", { name: "命令面板" });
+      const input = screen.getByRole("textbox", { name: "搜索命令或岗位" });
+      await waitFor(() => expect(input).toHaveFocus());
+
+      fireEvent.change(input, { target: { value: "Rust" } });
+      const optionsBeforeRerender = screen.getAllByRole("option");
+      expect(optionsBeforeRerender).toHaveLength(2);
+
+      fireEvent.keyDown(dialog, { key: "ArrowDown" });
+      expect(input).toHaveAttribute("aria-activedescendant", optionsBeforeRerender[1].id);
+      expect(optionsBeforeRerender[1]).toHaveAttribute("aria-selected", "true");
+
+      // Simulate MainShell polling/event re-render passing a new inline onClose callback
+      rerender(
+        <CommandPalette
+          {...baseProps}
+          jobs={[...rustJobs]}
+          open={true}
+          onClose={() => latestOnClose()}
+        />,
+      );
+
+      expect(input).toHaveValue("Rust");
+      expect(document.activeElement).toBe(input);
+      const optionsAfterRerender = screen.getAllByRole("option");
+      expect(optionsAfterRerender).toHaveLength(2);
+      expect(input).toHaveAttribute("aria-activedescendant", optionsAfterRerender[1].id);
+      expect(optionsAfterRerender[1]).toHaveAttribute("aria-selected", "true");
+
+      fireEvent.keyDown(input, { key: "Escape" });
+      expect(firstOnClose).not.toHaveBeenCalled();
+      expect(latestOnClose).toHaveBeenCalledTimes(1);
+      expect(onUnderlyingWindowEscape).not.toHaveBeenCalled();
+
+      rerender(
+        <CommandPalette
+          {...baseProps}
+          jobs={[...rustJobs]}
+          open={false}
+          onClose={() => latestOnClose()}
+        />,
+      );
+      expect(document.activeElement).toBe(trigger);
+    } finally {
+      window.removeEventListener("keydown", windowKeyDownListener);
+      trigger.remove();
+    }
+  });
 });

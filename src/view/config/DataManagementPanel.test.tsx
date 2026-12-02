@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { Modal, message as antdMessage } from "antd";
+import { Modal } from "antd";
 
 vi.mock("@tauri-apps/api/core", async () => (await import("@/test/fakeTauriBackend")).tauriCoreMock);
 vi.mock("@tauri-apps/api/event", async () => (await import("@/test/fakeTauriBackend")).tauriEventMock);
@@ -43,7 +43,6 @@ function makeJob(overrides: Partial<JobListItem> = {}): JobListItem {
 
 afterEach(() => {
   Modal.destroyAll();
-  antdMessage.destroy();
   cleanup();
   vi.restoreAllMocks();
 });
@@ -370,6 +369,7 @@ describe("DataManagementPanel (.fjbackup export & import lifecycle)", () => {
 
     fireEvent.click(within(dialog).getByRole("button", { name: /确认导入/ }));
     await waitFor(() => expect(backend.commandCalls("import_data_bundle")).toHaveLength(1));
+    expect(await screen.findByText(/数据导入恢复成功/)).toBeInTheDocument();
     expect(backend.commandCalls("import_data_bundle")[0].args).toEqual({
       path: "/tmp/data-only.fjbackup",
       strategy: "merge",

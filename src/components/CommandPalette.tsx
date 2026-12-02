@@ -138,6 +138,8 @@ export default function CommandPalette({
   const inputRef = useRef<HTMLInputElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     if (!open) return;
@@ -148,7 +150,17 @@ export default function CommandPalette({
     const focusTimer = window.setTimeout(() => {
       inputRef.current?.focus();
     }, 0);
+    const handleWindowKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+        onCloseRef.current();
+      }
+    };
+    window.addEventListener("keydown", handleWindowKeyDown, { capture: true });
     return () => {
+      window.removeEventListener("keydown", handleWindowKeyDown, { capture: true });
       window.clearTimeout(focusTimer);
       const prev = previousFocusRef.current;
       previousFocusRef.current = null;
@@ -412,6 +424,8 @@ export default function CommandPalette({
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.key === "Escape") {
       event.preventDefault();
+      event.stopPropagation();
+      event.nativeEvent.stopImmediatePropagation?.();
       onClose();
       return;
     }

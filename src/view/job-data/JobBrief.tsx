@@ -45,7 +45,10 @@ import type {
   OfferPackage,
   ParsedJobDescription,
 } from "../../types/job-detail";
-import type { InterviewJobAnalysis } from "../../types/analysis";
+import {
+  hasCompletedAnalysisScore,
+  type InterviewJobAnalysis,
+} from "../../types/analysis";
 import { normalizeEpochMs } from "../../types/audit";
 import { formatRelativeTime } from "../../types/manual-review";
 
@@ -1066,7 +1069,7 @@ const JobBrief = ({
                 <Tag>未投递</Tag>
               )}
               {job.is_reply && <Tag color="cyan">已回复</Tag>}
-              {analysis && !analysis.parse_error ? (
+              {analysis && hasCompletedAnalysisScore(analysis) ? (
                 <Tag color={matchTone(analysis.match_score)}>
                   匹配 {analysis.match_score} 分
                 </Tag>
@@ -1119,7 +1122,7 @@ const JobBrief = ({
             <Tag>未投递</Tag>
           )}
           {job.is_reply && <Tag color="cyan">已回复</Tag>}
-          {analysis && !analysis.parse_error ? (
+          {analysis && hasCompletedAnalysisScore(analysis) ? (
             <Tag color={matchTone(analysis.match_score)}>
               匹配 {analysis.match_score} 分
             </Tag>
