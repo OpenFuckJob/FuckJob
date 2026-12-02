@@ -1917,23 +1917,6 @@ fn parse_local_datetime(value: &str) -> Option<chrono::DateTime<Local>> {
 }
 
 #[tauri::command]
-pub fn job_get(id: String) -> CommandResult<JobDetail> {
-    match job_detail_dao::get_by_id(&id) {
-        Ok(Some(job)) => CommandResult::ok(job),
-        Ok(None) => CommandResult::err(format!("岗位不存在: {}", id)),
-        Err(e) => CommandResult::err(e.to_string()),
-    }
-}
-
-#[tauri::command]
-pub fn job_create(job: JobDetail) -> CommandResult<()> {
-    match job_detail_dao::create(job) {
-        Ok(()) => CommandResult::ok(()),
-        Err(e) => CommandResult::err(e.to_string()),
-    }
-}
-
-#[tauri::command]
 pub fn job_update(id: String, mut job: JobDetail) -> CommandResult<()> {
     job.updated_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     match job_detail_dao::update(&id, job) {
@@ -2223,31 +2206,6 @@ pub fn job_description_view(job_id: String) -> CommandResult<ParsedJobDescriptio
 #[tauri::command]
 pub fn chat_messages_by_job(job_id: String) -> CommandResult<Vec<ChatMessageRecord>> {
     match chat_message_dao::find_by_job_id(&job_id) {
-        Ok(list) => CommandResult::ok(list),
-        Err(e) => CommandResult::err(e.to_string()),
-    }
-}
-
-#[derive(serde::Deserialize)]
-pub struct JobQueryParam {
-    pub company_name: Option<String>,
-    pub replied_only: Option<bool>,
-    pub resume_sent_only: Option<bool>,
-}
-
-#[tauri::command]
-pub fn job_query(param: JobQueryParam) -> CommandResult<Vec<JobDetail>> {
-    let result = if let Some(ref name) = param.company_name {
-        job_detail_dao::find_by_company(name)
-    } else if param.replied_only == Some(true) {
-        job_detail_dao::find_replied()
-    } else if param.resume_sent_only == Some(true) {
-        job_detail_dao::find_resume_sent()
-    } else {
-        job_detail_dao::list()
-    };
-
-    match result {
         Ok(list) => CommandResult::ok(list),
         Err(e) => CommandResult::err(e.to_string()),
     }

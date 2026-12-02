@@ -82,7 +82,7 @@ describe("Onboarding", () => {
     const onFinish = vi.fn().mockResolvedValue(true);
     render(<Onboarding config={baseConfig} onFinish={onFinish} />);
 
-    expect(screen.getByText(/本地运行的自动投递与 HR 沟通管家/)).toBeInTheDocument();
+    expect(screen.getByText("欢迎使用 OfferFlow")).toBeInTheDocument();
     fireEvent.change(screen.getByPlaceholderText(/前端开发/), {
       target: { value: "前端开发" },
     });

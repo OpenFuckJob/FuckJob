@@ -91,7 +91,6 @@ export default function PeriodicDeliverySection({
         <SettingSlider
           icon={<ClockCircleOutlined />}
           title="投递间隔"
-          description="上一轮结束到下一轮开始之间的间隔，这段时间用来自动回复未读"
           min={1}
           max={1440}
           sliderMax={180}
@@ -104,7 +103,6 @@ export default function PeriodicDeliverySection({
         <SettingSlider
           icon={<SendOutlined />}
           title="单轮最多打招呼"
-          description="到顶就结束本轮、进入空闲期，下一轮继续。不设上限时一轮能跑几个小时，中间的未读消息全得排队等着"
           min={0}
           max={MAX_GREETS_PER_ROUND}
           fallback={DEFAULT_PERIODIC_DELIVERY_CONFIG.max_greets_per_round}
@@ -116,7 +114,6 @@ export default function PeriodicDeliverySection({
         <SettingSlider
           icon={<SafetyOutlined />}
           title="每日安全上限"
-          description="单平台每天累计打招呼达到上限后自动暂停，次日恢复。建议控制在 30~80 条以降低风控风险"
           min={0}
           max={MAX_GREETS_PER_DAY}
           step={5}
@@ -129,7 +126,6 @@ export default function PeriodicDeliverySection({
         <SettingSlider
           icon={<HourglassOutlined />}
           title="单轮最长运行"
-          description="另一道保险：岗位再多，本轮跑满这么久也会收尾"
           min={0}
           max={MAX_ROUND_MINUTES}
           step={5}
@@ -145,7 +141,6 @@ export default function PeriodicDeliverySection({
         <SettingToggle
           icon={<FieldTimeOutlined />}
           title="只在指定时段投递"
-          description="时段外不投递，但仍然继续自动回复未读；到点自动恢复投递"
           checked={config.window_enabled}
           onChange={(checked) => onChange({ window_enabled: checked })}
         >
@@ -187,7 +182,6 @@ export default function PeriodicDeliverySection({
         <SettingSlider
           icon={config.max_run_hours > 0 ? <PoweroffOutlined /> : <HourglassOutlined />}
           title="自动结束"
-          description="从任务启动开始计时，到点整个任务收工。不设则一直跑到你手动停止"
           min={0}
           max={MAX_RUN_HOURS}
           fallback={DEFAULT_PERIODIC_DELIVERY_CONFIG.max_run_hours}
@@ -206,13 +200,8 @@ export default function PeriodicDeliverySection({
 
   return (
     <div className="space-y-4 rounded-2xl border border-[var(--of-border)] bg-[var(--of-surface)] p-6">
-      <div className="flex items-start justify-between gap-3">
-        <div className="min-w-0">
-          <Text className="block font-bold text-[var(--of-text)]">周期投递</Text>
-          <Text className="text-xs text-[var(--of-text-secondary)]">
-            这里改的是启动任务时的初值，每次启动仍可单独调整；已在跑的任务不受影响
-          </Text>
-        </div>
+      <div className="flex items-center justify-between gap-3">
+        <Text className="block font-bold text-[var(--of-text)]">周期投递</Text>
         {resetTo && (
           <Button
             type="text"

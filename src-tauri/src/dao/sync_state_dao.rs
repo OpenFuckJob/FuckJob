@@ -70,14 +70,42 @@ struct SyncStateStore {
 
 static STORE: OnceLock<SyncStateStore> = OnceLock::new();
 
+fn target_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("data").join("sync_state.json")
+}
+
+fn legacy_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("sync_state.json")
+}
+
+fn load_or_migrate_state(data_dir: &Path) -> (PathBuf, SyncStateFile) {
+    let target = target_path(data_dir);
+    let legacy = legacy_path(data_dir);
+
+    if target.exists() {
+        let raw = fs::read_to_string(&target).unwrap_or_default();
+        let state = serde_json::from_str::<SyncStateFile>(&raw).unwrap_or_default();
+        return (target, state);
+    }
+
+    if legacy.exists() {
+        let loaded = fs::read_to_string(&legacy)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<SyncStateFile>(&raw).ok());
+        if let Some(state) = loaded {
+            if persist_locked(&target, &state).is_ok() {
+                let _ = fs::remove_file(&legacy);
+            }
+            return (target, state);
+        }
+        return (target, SyncStateFile::default());
+    }
+
+    (target, SyncStateFile::default())
+}
+
 pub fn init(data_dir: &Path) -> Result<()> {
-    let path = data_dir.join("sync_state.json");
-    let loaded = if path.exists() {
-        let raw = fs::read_to_string(&path).unwrap_or_default();
-        serde_json::from_str::<SyncStateFile>(&raw).unwrap_or_default()
-    } else {
-        SyncStateFile::default()
-    };
+    let (path, loaded) = load_or_migrate_state(data_dir);
     let _ = STORE.set(SyncStateStore {
         path,
         state: Mutex::new(loaded),
@@ -668,5 +696,94 @@ mod tests {
             serde_json::from_str(r#"{"platform":"boss","watermark_ms":42}"#).unwrap();
         assert_eq!(legacy.daily_cap_hit_date, None);
         assert_eq!(legacy.cooldown_until_ms, None);
+    }
+
+    #[test]
+    fn migrates_legacy_sync_state_into_data_subdir_and_removes_legacy_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("sync_state.json");
+        let target = dir.path().join("data").join("sync_state.json");
+
+        let mut expected = SyncStateFile::default();
+        expected.platforms.insert(
+            "boss".into(),
+            PlatformSyncMeta {
+                platform: "boss".into(),
+                watermark_ms: 123_456,
+                ..Default::default()
+            },
+        );
+        expected.signals.insert(
+            "boss:job-1".into(),
+            SyncedJobSignal {
+                job_id: "boss:job-1".into(),
+                platform: "boss".into(),
+                unread_count: 2,
+                ..Default::default()
+            },
+        );
+        fs::write(&legacy, serde_json::to_string_pretty(&expected).unwrap()).unwrap();
+
+        let (resolved_path, loaded) = load_or_migrate_state(dir.path());
+
+        assert_eq!(resolved_path, target);
+        assert!(target.exists());
+        assert!(!legacy.exists());
+        assert_eq!(loaded.platforms.get("boss").unwrap().watermark_ms, 123_456);
+        assert_eq!(loaded.signals.get("boss:job-1").unwrap().unread_count, 2);
+
+        let persisted: SyncStateFile =
+            serde_json::from_str(&fs::read_to_string(&target).unwrap()).unwrap();
+        assert_eq!(persisted.platforms.get("boss").unwrap().watermark_ms, 123_456);
+    }
+
+    #[test]
+    fn keeps_corrupt_legacy_sync_state_intact_and_returns_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("sync_state.json");
+        let target = dir.path().join("data").join("sync_state.json");
+        fs::write(&legacy, "{not valid json").unwrap();
+
+        let (resolved_path, loaded) = load_or_migrate_state(dir.path());
+
+        assert_eq!(resolved_path, target);
+        assert!(legacy.exists());
+        assert!(!target.exists());
+        assert!(loaded.platforms.is_empty());
+        assert!(loaded.signals.is_empty());
+    }
+
+    #[test]
+    fn prefers_target_sync_state_when_both_target_and_legacy_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("sync_state.json");
+        let target = dir.path().join("data").join("sync_state.json");
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+
+        let mut legacy_state = SyncStateFile::default();
+        legacy_state.platforms.insert(
+            "boss".into(),
+            PlatformSyncMeta {
+                platform: "boss".into(),
+                watermark_ms: 100,
+                ..Default::default()
+            },
+        );
+        let mut target_state = SyncStateFile::default();
+        target_state.platforms.insert(
+            "boss".into(),
+            PlatformSyncMeta {
+                platform: "boss".into(),
+                watermark_ms: 999,
+                ..Default::default()
+            },
+        );
+        fs::write(&legacy, serde_json::to_string(&legacy_state).unwrap()).unwrap();
+        fs::write(&target, serde_json::to_string(&target_state).unwrap()).unwrap();
+
+        let (resolved_path, loaded) = load_or_migrate_state(dir.path());
+
+        assert_eq!(resolved_path, target);
+        assert_eq!(loaded.platforms.get("boss").unwrap().watermark_ms, 999);
     }
 }

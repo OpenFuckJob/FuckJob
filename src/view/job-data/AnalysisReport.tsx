@@ -30,6 +30,7 @@ import type {
 } from "../../types/analysis";
 import type { JobDetail } from "../../types/job-detail";
 import { AiFeatureGate } from "@/components/AiFeatureGate";
+import { isSafeExternalUrl, openExternalUrl } from "@/lib/external-link";
 
 const scoreColor = (s: number): string => {
   if (s >= 80) return "#52c41a";
@@ -255,23 +256,34 @@ const OverviewTab = ({ a }: { a: InterviewJobAnalysis }) => (
         )}
         {a.search_sources.length > 0 && (
           <ul style={{ margin: "12px 0 0", paddingLeft: 20 }}>
-            {a.search_sources.map((source, i) => (
-              <li key={`${source.url}-${i}`}>
-                {source.url ? (
-                  <a href={source.url} target="_blank" rel="noreferrer">
-                    {source.title || source.url}
-                  </a>
-                ) : (
-                  <span>{source.title || source.snippet}</span>
-                )}
-                {source.snippet && (
-                  <Typography.Text type="secondary">
-                    {" "}
-                    {source.snippet}
-                  </Typography.Text>
-                )}
-              </li>
-            ))}
+            {a.search_sources.map((source, i) => {
+              const safeUrl =
+                source.url && isSafeExternalUrl(source.url) ? source.url.trim() : null;
+              return (
+                <li key={`${source.url}-${i}`}>
+                  {safeUrl ? (
+                    <a
+                      href={safeUrl}
+                      rel="noopener noreferrer"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        void openExternalUrl(safeUrl);
+                      }}
+                    >
+                      {source.title || safeUrl}
+                    </a>
+                  ) : (
+                    <span>{source.title || source.url || source.snippet}</span>
+                  )}
+                  {source.snippet && (
+                    <Typography.Text type="secondary">
+                      {" "}
+                      {source.snippet}
+                    </Typography.Text>
+                  )}
+                </li>
+              );
+            })}
           </ul>
         )}
       </Card>

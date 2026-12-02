@@ -217,21 +217,16 @@ export function BasicSettingsView({
       {/* 1. 求职意向 */}
       <Card id="basic-section-job" size="small" styles={{ body: { padding: 20 } }}>
         <div className="mb-4 flex items-center justify-between gap-2">
-          <div className="flex items-start gap-3">
-            <span className="mt-0.5 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-indigo-500/10 text-indigo-500">
+          <div className="flex items-center gap-3">
+            <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-indigo-500/10 text-indigo-500">
               <IconTarget size={17} />
             </span>
-            <div>
-              <Title level={5} className="m-0! tracking-tight">
-                1. 求职意向（我要找什么工作）
-              </Title>
-              <Text type="secondary" className="text-xs">
-                填好岗位关键词、城市和屏蔽词即可开始自动筛选，过滤掉外包与低薪水岗。
-              </Text>
-            </div>
+            <Title level={5} className="m-0! tracking-tight">
+              求职意向
+            </Title>
           </div>
           <Button type="link" size="small" onClick={() => onSwitchToAdvanced("job")}>
-            更多行业 / 学历 / 平台筛选 →
+            更多筛选 →
           </Button>
         </div>
 
@@ -275,13 +270,15 @@ export function BasicSettingsView({
           </Col>
           <Col xs={14} md={4}>
             <Text strong className="mb-1.5 block text-xs">
-              最低月薪 (K)
+              最低月薪
             </Text>
             <NumberField
               min={0}
               max={300}
               precision={0}
               fallback={0}
+              suffix="K"
+              title="0 表示不限制"
               style={{ width: "100%" }}
               value={filter.min_salary_k ?? 0}
               onChange={(value) => updateJobFilter({ min_salary_k: value > 0 ? value : null })}
@@ -301,7 +298,7 @@ export function BasicSettingsView({
 
           <Col xs={24} md={12}>
             <Text strong className="mb-1.5 block text-xs">
-              岗位必须包含词（可选）
+              岗位包含词
             </Text>
             <Select
               mode="tags"
@@ -313,7 +310,7 @@ export function BasicSettingsView({
           </Col>
           <Col xs={24} md={12}>
             <Text strong className="mb-1.5 block text-xs">
-              岗位排除词（命中即跳过）
+              岗位排除词
             </Text>
             <Select
               mode="tags"
@@ -325,7 +322,7 @@ export function BasicSettingsView({
           </Col>
           <Col xs={24}>
             <Text strong className="mb-1.5 block text-xs">
-              屏蔽公司关键词（命中即跳过）
+              屏蔽公司词
             </Text>
             <Select
               mode="tags"
@@ -349,7 +346,7 @@ export function BasicSettingsView({
         <div className="mt-4 flex flex-wrap items-center gap-2 rounded-xl border border-[var(--of-border)] bg-[var(--of-surface-subtle)] px-3.5 py-2.5">
           <span className="flex items-center gap-1.5 text-xs font-semibold text-[var(--of-text-secondary)]">
             <IconFilterSlash size={14} className="text-rose-500" />
-            一键屏蔽水岗：
+            屏蔽预设
           </span>
           {BLACKLIST_PRESETS.map((preset) => (
             <Button
@@ -377,21 +374,16 @@ export function BasicSettingsView({
       {/* 2. 简历与打招呼 */}
       <Card id="basic-section-resume" size="small" styles={{ body: { padding: 20 } }}>
         <div className="mb-4 flex items-center justify-between gap-2">
-          <div className="flex items-start gap-3">
-            <span className="mt-0.5 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-sky-500/10 text-sky-500">
+          <div className="flex items-center gap-3">
+            <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-sky-500/10 text-sky-500">
               <IconResumeDoc size={17} />
             </span>
-            <div>
-              <Title level={5} className="m-0! tracking-tight">
-                2. 简历与沟通方式
-              </Title>
-              <Text type="secondary" className="text-xs">
-                上传 PDF 简历并决定如何跟 HR 打招呼与回复未读消息。
-              </Text>
-            </div>
+            <Title level={5} className="m-0! tracking-tight">
+              简历与沟通
+            </Title>
           </div>
           <Button type="link" size="small" onClick={() => onSwitchToAdvanced("greet")}>
-            编辑 Prompt 与正则模板 →
+            高级沟通设置 →
           </Button>
         </div>
 
@@ -401,19 +393,19 @@ export function BasicSettingsView({
               <FilePdfOutlined className="text-xl text-rose-500" />
               <div>
                 <Text strong className="block text-sm">
-                  {resumeFileName || "尚未上传 PDF 简历"}
+                  {resumeFileName || "未上传 PDF 简历"}
                 </Text>
                 <Text type="secondary" className="text-xs">
                   {resume.resume_content
-                    ? `已解析 ${resume.resume_content.length} 字，将用于 AI 定制开场白与智能回复`
-                    : "上传后自动解析正文，只保存在本机"}
+                    ? `已解析 ${resume.resume_content.length.toLocaleString()} 字`
+                    : "未解析"}
                 </Text>
               </div>
             </div>
             <Space>
               {resume.resume_content && (
                 <Button size="small" onClick={() => setResumePreviewOpen((v) => !v)}>
-                  {resumePreviewOpen ? "收起内容" : "查看 / 微调"}
+                  {resumePreviewOpen ? "收起内容" : "查看 / 编辑"}
                 </Button>
               )}
               <Button
@@ -445,16 +437,16 @@ export function BasicSettingsView({
                 block
                 value={greet.enable_llm ? "llm" : "static"}
                 options={[
-                  { value: "static", label: "固定开场白（免 AI）" },
-                  { value: "llm", label: "AI 结合简历定制" },
+                  { value: "static", label: "固定开场白" },
+                  { value: "llm", label: "AI 定制开场白" },
                 ]}
                 onChange={handleGreetModeChange}
               />
               {greet.enable_llm ? (
                 <Text type="secondary" className="mt-2 block text-xs">
                   {llmActive
-                    ? "已启用 AI 定制打招呼：系统会结合你的简历与岗位 JD 在前 17 字突出核心优势。"
-                    : "已开启 AI 打招呼，请在下方「4. AI 大模型」完成配置，否则启动前会提醒。"}
+                    ? `当前模型 · ${config.llm_config?.model}`
+                    : "需先在下方「AI 模型」完成配置"}
                 </Text>
               ) : (
                 <div className="mt-2.5">
@@ -477,19 +469,17 @@ export function BasicSettingsView({
                 value={getBasicReplyMode(replay)}
                 onChange={handleReplyModeChange}
                 options={[
-                  { value: "template_first", label: "规则优先，AI 兜底（推荐）" },
-                  { value: "llm", label: "全部交给 AI 智能回复" },
-                  { value: "template", label: "仅回复命中固定规则的消息" },
-                  { value: "off", label: "关闭自动回复（仅同步消息）" },
+                  { value: "template_first", label: "规则优先" },
+                  { value: "llm", label: "仅 AI 回复" },
+                  { value: "template", label: "仅规则回复" },
+                  { value: "off", label: "关闭自动回复" },
                 ]}
               />
-              <div className="mt-3 flex items-center justify-between rounded-lg border border-[var(--of-border)] px-3 py-2">
-                <div>
-                  <Text className="block text-xs font-medium">HR 要简历时自动发送附件</Text>
-                  <Text type="secondary" className="text-[11px]">
-                    关闭后只文字回复，发简历交给你手动确认
-                  </Text>
-                </div>
+              <div
+                className="mt-3 flex items-center justify-between rounded-lg border border-[var(--of-border)] px-3 py-2.5"
+                title="关闭后仅文字回复，附件简历由你手动发送"
+              >
+                <Text className="block text-xs font-medium">HR 要简历时自动发送附件</Text>
                 <Switch
                   size="small"
                   checked={replay.enable_auto_send_resume}
@@ -504,23 +494,18 @@ export function BasicSettingsView({
       {/* 3. 安全与防封档位 */}
       <Card id="basic-section-runtime" size="small" styles={{ body: { padding: 20 } }}>
         <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-start gap-3">
-            <span className="mt-0.5 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-emerald-500/10 text-emerald-500">
+          <div className="flex items-center gap-3">
+            <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-emerald-500/10 text-emerald-500">
               <IconShieldCheck size={17} />
             </span>
-            <div>
-              <Title level={5} className="m-0! tracking-tight">
-                3. 防封安全档位
-              </Title>
-              <Text type="secondary" className="text-xs">
-                一键打包每日投递上限、单轮条数、时段窗口与拟人化节奏，降低账号风控风险。
-              </Text>
-            </div>
+            <Title level={5} className="m-0! tracking-tight">
+              防封节奏
+            </Title>
           </div>
           <Space size={8}>
-            {activeSafety === "custom" && <Tag color="blue">当前为自定义参数</Tag>}
+            {activeSafety === "custom" && <Tag color="blue">自定义</Tag>}
             <Button type="link" size="small" onClick={() => onSwitchToAdvanced("runtime")}>
-              精细调整时段 / 通知 →
+              高级运行设置 →
             </Button>
           </Space>
         </div>
@@ -578,31 +563,26 @@ export function BasicSettingsView({
         </div>
       </Card>
 
-      {/* 4. AI 大模型（可选） */}
+      {/* 4. AI 模型 */}
       <Card id="basic-section-llm" size="small" styles={{ body: { padding: 20 } }}>
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-start gap-3">
-            <span className="mt-0.5 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-violet-500/10 text-violet-500">
+          <div className="flex items-center gap-3">
+            <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-violet-500/10 text-violet-500">
               <IconSparkles size={17} />
             </span>
-            <div>
-              <Title level={5} className="m-0! flex items-center gap-2 tracking-tight">
-                4. AI 大模型（可选）
-                {llmActive ? (
-                  <Tag color="success" style={{ margin: 0 }}>
-                    已就绪 · {config.llm_config?.model}
-                  </Tag>
-                ) : (
-                  <Tag style={{ margin: 0 }}>未启用（纯规则可用）</Tag>
-                )}
-              </Title>
-              <Text type="secondary" className="text-xs">
-                配置后可解锁 AI 定制打招呼、自动回复 HR 与岗位匹配分析；API Key 仅保存在系统钥匙串。
-              </Text>
-            </div>
+            <Title level={5} className="m-0! flex items-center gap-2 tracking-tight">
+              AI 模型
+              {llmActive ? (
+                <Tag color="success" style={{ margin: 0 }}>
+                  已就绪 · {config.llm_config?.model}
+                </Tag>
+              ) : (
+                <Tag style={{ margin: 0 }}>未启用</Tag>
+              )}
+            </Title>
           </div>
           <Button type="link" size="small" onClick={() => onSwitchToAdvanced("llm")}>
-            备用降级链与重试策略 →
+            备用模型与重试 →
           </Button>
         </div>
 
@@ -614,7 +594,7 @@ export function BasicSettingsView({
               key: "llm-editor",
               label: (
                 <Text strong className="text-xs">
-                  {llmActive ? "展开修改主用模型或 API Key" : "展开配置 AI 模型（支持 DeepSeek / OpenAI / Anthropic / Ollama 等）"}
+                  {llmActive ? "修改模型配置" : "配置 AI 模型"}
                 </Text>
               ),
               children: (
@@ -637,7 +617,7 @@ export function BasicSettingsView({
       {/* Subtle footer shortcut into Advanced Settings */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-dashed border-[var(--of-border-strong)] px-4 py-3">
         <Text type="secondary" className="text-xs">
-          需要多求职方案、正则表达式、自定义 Prompt、浏览器路径、Webhook 通知或数据备份？
+          多求职方案、自定义规则、浏览器与备份
         </Text>
         <Button
           size="small"

@@ -27,7 +27,7 @@ import type {
   ImportStrategy,
 } from "@/types/data-management";
 
-const { Title, Text, Paragraph } = Typography;
+const { Title, Text } = Typography;
 
 export function DataManagementPanel({
   onConfigImported,
@@ -63,7 +63,7 @@ export function DataManagementPanel({
         defaultPath,
         filters: [
           {
-            name: "OfferFlow 数据备份包 (*.fjbackup)",
+            name: "OfferFlow 备份文件",
             extensions: ["fjbackup", "zip"],
           },
         ],
@@ -102,7 +102,7 @@ export function DataManagementPanel({
         directory: false,
         filters: [
           {
-            name: "OfferFlow 数据备份包 (*.fjbackup, *.zip)",
+            name: "OfferFlow 备份文件",
             extensions: ["fjbackup", "zip"],
           },
         ],
@@ -178,16 +178,10 @@ export function DataManagementPanel({
         title={
           <Space>
             <DatabaseOutlined />
-            <span>跨设备数据备份与共享</span>
+            <span>数据备份与恢复</span>
           </Space>
         }
       >
-        <Paragraph type="secondary">
-          导出全量求职数据（包含已沟通岗位、沟通对话记录、AI 分析报告与求职方案快照）为归档文件（.fjbackup），方便在多台设备间同步进度或进行安全备份。
-        </Paragraph>
-
-        <Divider />
-
         <Space direction="vertical" size="middle" style={{ width: "100%" }}>
           <div>
             <Title level={5}>数据导出</Title>
@@ -196,7 +190,7 @@ export function DataManagementPanel({
                 checked={includeConfig}
                 onChange={(e) => setIncludeConfig(e.target.checked)}
               >
-                同时导出应用配置（包含求职方案、话术与岗位筛选规则）
+                <span title="包含求职方案、话术与岗位筛选规则">包含应用配置</span>
               </Checkbox>
             </Space>
             <div>
@@ -206,7 +200,7 @@ export function DataManagementPanel({
                 loading={exporting}
                 onClick={handleExport}
               >
-                导出数据归档包 (.fjbackup)
+                导出备份
               </Button>
             </div>
           </div>
@@ -214,16 +208,13 @@ export function DataManagementPanel({
           <Divider />
 
           <div>
-            <Title level={5}>数据导入与同步</Title>
-            <Paragraph type="secondary">
-              从备份包（.fjbackup）中导入恢复求职数据，支持智能合并去重或完全覆盖恢复。
-            </Paragraph>
+            <Title level={5}>数据导入</Title>
             <Button
               icon={<ImportOutlined />}
               loading={inspecting}
               onClick={handleSelectImportFile}
             >
-              选择备份包文件并导入...
+              选择备份文件
             </Button>
           </div>
         </Space>
@@ -233,42 +224,42 @@ export function DataManagementPanel({
         title={
           <Space>
             <FileZipOutlined />
-            <span>导入备份数据确认</span>
+            <span>导入备份确认</span>
           </Space>
         }
         open={modalVisible}
         onCancel={() => setModalVisible(false)}
         onOk={handleConfirmImport}
         confirmLoading={importing}
-        okText="确认开始导入"
+        okText="确认导入"
         cancelText="取消"
         width={560}
       >
         {previewManifest && (
           <Space direction="vertical" size="middle" style={{ width: "100%" }}>
             <Alert
-              message="备份包解析成功"
-              description={`导出时间：${previewManifest.exported_at} (由 OfferFlow v${previewManifest.app_version} 生成)`}
+              title="备份文件已解析"
+              description={`${previewManifest.exported_at} · OfferFlow v${previewManifest.app_version}`}
               type="info"
               showIcon
             />
 
-            <Descriptions title="备份数据概况" bordered size="small" column={2}>
-              <Descriptions.Item label="已沟通岗位记录">
+            <Descriptions title="备份内容" bordered size="small" column={2}>
+              <Descriptions.Item label="已沟通岗位">
                 {previewManifest.stats.job_details_count} 条
               </Descriptions.Item>
-              <Descriptions.Item label="沟通聊天记录">
+              <Descriptions.Item label="聊天记录">
                 {previewManifest.stats.chat_messages_count} 条
               </Descriptions.Item>
-              <Descriptions.Item label="AI 岗位分析报告">
+              <Descriptions.Item label="岗位分析报告">
                 {previewManifest.stats.interview_analyses_count} 条
               </Descriptions.Item>
               {previewManifest.stats.user_resumes_count > 0 && (
-                <Descriptions.Item label="历史简历数据">
+                <Descriptions.Item label="历史简历">
                   {previewManifest.stats.user_resumes_count} 个
                 </Descriptions.Item>
               )}
-              <Descriptions.Item label="求职方案执行快照">
+              <Descriptions.Item label="求职方案快照">
                 {previewManifest.stats.job_profile_snapshots_count ?? 0} 个
               </Descriptions.Item>
             </Descriptions>
@@ -276,7 +267,7 @@ export function DataManagementPanel({
             <Divider style={{ margin: "12px 0" }} />
 
             <div>
-              <Text strong>选择导入策略：</Text>
+              <Text strong>导入策略</Text>
               <Radio.Group
                 style={{ width: "100%", marginTop: 8 }}
                 value={importStrategy}
@@ -284,17 +275,17 @@ export function DataManagementPanel({
               >
                 <Space direction="vertical" style={{ width: "100%" }}>
                   <Radio value="merge">
-                    <Text strong>智能合并 (推荐多设备同步使用)</Text>
+                    <Text strong>智能合并</Text>
                     <div style={{ color: "var(--of-text-secondary)", paddingLeft: 24 }}>
-                      按岗位 ID 去重。对于已存在的记录，保留修改时间最新的数据；不存在的记录自动追加。
+                      保留较新记录，增量合并新增数据。
                     </div>
                   </Radio>
                   <Radio value="overwrite">
                     <Text strong type="danger">
-                      完全覆盖恢复（清空本地现有数据）
+                      覆盖恢复
                     </Text>
                     <Text type="danger" style={{ display: "block", paddingLeft: 24 }}>
-                      注意：会清空本地已有记录并用备份包完全替换；备份包中未包含的本地记录将被删除，建议先导出备份。
+                      清空本地现有记录并以备份内容替换，不可撤销。
                     </Text>
                   </Radio>
                 </Space>
@@ -307,7 +298,7 @@ export function DataManagementPanel({
                   checked={importConfig}
                   onChange={(e) => setImportConfig(e.target.checked)}
                 >
-                  同步覆盖更新应用配置（包含求职方案、话术与筛选规则）
+                  <span title="包含求职方案、话术与筛选规则">同时恢复应用配置</span>
                 </Checkbox>
               </div>
             )}

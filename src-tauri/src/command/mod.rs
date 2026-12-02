@@ -8,4 +8,3 @@ pub mod llm_provider;
 pub mod manual_review;
 pub mod notification;
 pub mod rpa;
-pub mod user_resumes;

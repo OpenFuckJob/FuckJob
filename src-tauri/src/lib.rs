@@ -23,6 +23,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
@@ -51,6 +52,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            command::base::open_external_url,
             command::config::load_app_config,
             command::config::save_app_config,
             command::config::import_app_config,
@@ -59,7 +61,6 @@ pub fn run() {
             command::config::check_browser_env,
             command::rpa::run_flow::check_env,
             command::rpa::run_flow::get_readiness_report,
-            command::rpa::run_flow::preflight_job_task,
             command::rpa::run_flow::start_job_task,
             command::rpa::run_flow::get_job_task_status,
             command::rpa::run_flow::stop_job_task,
@@ -72,27 +73,21 @@ pub fn run() {
             command::job::job_sync_status,
             command::job::job_search_overview,
             command::job::job_today_greet_counts,
-            command::job::job_get,
-            command::job::job_create,
             command::job::job_update,
             command::job::job_delete,
             command::job::job_batch_delete,
             command::job::job_export,
-            command::job::job_query,
             command::job::job_analyze,
             command::job::job_analyze_batch,
             command::job::job_description_view,
             command::job::chat_messages_by_job,
             command::job::draft_followup_message,
             command::manual_review::manual_review_list,
-            command::manual_review::manual_review_count,
             command::manual_review::manual_review_resolve,
             command::manual_review::manual_review_clear,
             command::manual_review::job51_resolve_delivery,
             command::analysis::analysis_list,
             command::analysis::analysis_get_by_job_id,
-            command::analysis::analysis_create,
-            command::analysis::analysis_delete,
             command::llm::generate_job_filter_rules,
             command::llm::parse_job_keyword_filters,
             command::notification::test_notification_webhook,

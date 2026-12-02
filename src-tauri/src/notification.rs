@@ -13,6 +13,58 @@ use tauri_plugin_notification::NotificationExt;
 use crate::config::{NotificationConfig, NotificationProvider};
 
 static APP_HANDLE: OnceLock<tauri::AppHandle> = OnceLock::new();
+static HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static NOTIFY_WORKER: OnceLock<std::sync::mpsc::SyncSender<NotifyJob>> = OnceLock::new();
+
+const NOTIFY_QUEUE_CAPACITY: usize = 64;
+
+struct NotifyJob {
+    provider: NotificationProvider,
+    url: String,
+    event: NotificationEvent,
+    title: String,
+    body: String,
+    log_ctx: crate::logger::LogContext,
+}
+
+fn shared_http_client() -> &'static reqwest::Client {
+    HTTP_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+fn notify_worker() -> &'static std::sync::mpsc::SyncSender<NotifyJob> {
+    NOTIFY_WORKER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<NotifyJob>(NOTIFY_QUEUE_CAPACITY);
+        let _ = std::thread::Builder::new()
+            .name("offerflow-notify".to_string())
+            .spawn(move || {
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                while let Ok(job) = rx.recv() {
+                    let _log_guard =
+                        crate::logger::scoped_context(job.log_ctx.task_id, job.log_ctx.platform);
+                    if let Err(error) = runtime.block_on(send_webhook(
+                        job.provider,
+                        &job.url,
+                        job.event,
+                        &job.title,
+                        &job.body,
+                    )) {
+                        let _ = crate::logger::warning(format!("推送实时通知失败：{error}"));
+                    }
+                }
+            });
+        tx
+    })
+}
 
 /// 安装桌面端应用句柄，供原生系统通知与前端事件广播使用。
 pub fn init_app_handle(handle: tauri::AppHandle) {
@@ -261,11 +313,7 @@ pub async fn send_webhook(
 ) -> Result<(), String> {
     let url = normalize_webhook_url(provider, webhook_url)?;
     let payload = build_webhook_payload(provider, event, title, body);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|error| format!("初始化网络客户端失败：{error}"))?;
-    let response = client
+    let response = shared_http_client()
         .post(&url)
         .json(&payload)
         .send()
@@ -292,24 +340,23 @@ pub fn notify_async(
     if !should_send(config, event) {
         return;
     }
-    let provider = config.provider;
-    let url = config.webhook_url.clone();
-    let title = title.into();
-    let body = body.into();
-    let log_ctx = crate::logger::current_context();
-
-    std::thread::spawn(move || {
-        let _log_guard = crate::logger::scoped_context(log_ctx.task_id, log_ctx.platform);
-        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        else {
-            return;
-        };
-        if let Err(error) = runtime.block_on(send_webhook(provider, &url, event, &title, &body)) {
-            let _ = crate::logger::warning(format!("推送实时通知失败：{error}"));
+    let job = NotifyJob {
+        provider: config.provider,
+        url: config.webhook_url.clone(),
+        event,
+        title: title.into(),
+        body: body.into(),
+        log_ctx: crate::logger::current_context(),
+    };
+    match notify_worker().try_send(job) {
+        Ok(()) => {}
+        Err(std::sync::mpsc::TrySendError::Full(_)) => {
+            let _ = crate::logger::warning("实时通知队列已满，已跳过一条待推送通知");
         }
-    });
+        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+            let _ = crate::logger::warning("实时通知后台线程不可用，已跳过一条待推送通知");
+        }
+    }
 }
 
 thread_local! {
@@ -556,5 +603,10 @@ mod tests {
             r#"{"code":500,"errcode":99}"#
         )
         .is_ok());
+    }
+
+    #[test]
+    fn shared_http_client_reuses_single_instance() {
+        assert!(std::ptr::eq(shared_http_client(), shared_http_client()));
     }
 }
