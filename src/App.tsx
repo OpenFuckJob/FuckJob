@@ -14,15 +14,17 @@ import {
   OfferFlowLogo,
 } from "@/components/icons";
 import { useAppConfig } from "@/hooks/useAppConfig";
+import { useJobDataRefresh } from "@/hooks/useJobDataRefresh";
 import { mergeUniqueKeywords } from "@/lib/blacklist-presets";
 import { mergeRulePackIntoConfig, parseSanitizedRulePack } from "@/lib/rule-pack";
 import { THEME_MODE_LABELS, useThemeMode, type ThemeMode } from "@/lib/theme";
 import { commandErrorMessage, type CommandResult } from "@/types/command";
-import type { JobListItem, SyncStatusSummary } from "@/types/job-detail";
+import type { JobListItem, PlatformSyncMeta, SyncStatusSummary } from "@/types/job-detail";
 import {
   countJobTasks,
   countPausedAuthTasks,
   createInitialEnvironmentStates,
+  isActiveJobTask,
   type EnvironmentCheckState,
   type JobTaskInfo,
   type JobTaskOverview,
@@ -64,8 +66,9 @@ import {
   type ResumeConfig,
 } from "@/types/app-config";
 import type { ConfigViewMode, JobFilterTab } from "@/view/config";
+import type { QuickFilter } from "@/view/job-data";
 import { DesktopRuntimePrefsContext } from "@/view/config/NotificationSection";
-import WorkspacePage from "@/view/workspace";
+import WorkspacePage, { resolveSkipChipTarget } from "@/view/workspace";
 import { useManualReview } from "@/hooks/useManualReview";
 import { AutoUpdaterModal, UpdaterProvider } from "@/lib/updater";
 
@@ -78,6 +81,7 @@ const ConfigPage = lazy(() =>
 const JobDataPage = lazy(() => import("@/view/job-data"));
 const CommandPalette = lazy(() => import("@/components/CommandPalette"));
 const ManualReviewDrawer = lazy(() => import("@/view/workspace/manual-review-drawer"));
+const DecisionAuditDrawer = lazy(() => import("@/view/workspace/DecisionAuditDrawer"));
 
 const tabFallback = (
   <div
@@ -144,8 +148,12 @@ function MainShell({
   const [focusJobId, setFocusJobId] = useState<string | null>(null);
   const [inspectJobId, setInspectJobId] = useState<string | null>(null);
   const [openInsightsToken, setOpenInsightsToken] = useState(0);
-  const [unreadTotal, setUnreadTotal] = useState(0);
   const [cachedJobs, setCachedJobs] = useState<JobListItem[]>([]);
+  const [jobsLoaded, setJobsLoaded] = useState(false);
+  const [syncMetaList, setSyncMetaList] = useState<PlatformSyncMeta[]>([]);
+  const [activeSyncCount, setActiveSyncCount] = useState(0);
+  const [requestedQuickFilter, setRequestedQuickFilter] = useState<QuickFilter | null>(null);
+  const [offerComparisonOpen, setOfferComparisonOpen] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [configTarget, setConfigTarget] = useState<{
     group: ConfigGroup;
@@ -156,16 +164,42 @@ function MainShell({
   const [activeProfileId, setActiveProfileId] = useState(() => getDefaultJobProfile(config).id);
   const [reviewDrawerOpen, setReviewDrawerOpen] = useState(false);
   const [reviewDrawerMounted, setReviewDrawerMounted] = useState(false);
+  const [auditDrawerOpen, setAuditDrawerOpen] = useState(false);
+  const [auditDrawerMounted, setAuditDrawerMounted] = useState(false);
   const [tasks, setTasks] = useState<JobTaskInfo[]>([]);
   const activeTabRef = useRef(activeTab);
   activeTabRef.current = activeTab;
   const taskRefreshPromiseRef = useRef<Promise<void> | null>(null);
+  const jobsRefreshPromiseRef = useRef<Promise<void> | null>(null);
+  const jobsRefreshDirtyRef = useRef(false);
   const [messageApi, messageContextHolder] = antdMessage.useMessage();
   const manualReview = useManualReview();
+
+  const unreadTotal = useMemo(
+    () => cachedJobs.reduce((sum, item) => sum + Math.max(0, item.unread_count ?? 0), 0),
+    [cachedJobs],
+  );
+  const syncing = activeSyncCount > 0;
+  const hasRunningTask = useMemo(
+    () => tasks.some((t) => isActiveJobTask(t) && t.status !== "paused_for_auth"),
+    [tasks],
+  );
+  const isPollingActive = hasRunningTask || syncing;
+  const hasRunningTaskRef = useRef(hasRunningTask);
+  hasRunningTaskRef.current = hasRunningTask;
+
+  const updateSyncRunningCount = useCallback((delta: 1 | -1) => {
+    setActiveSyncCount((count) => Math.max(0, count + delta));
+  }, []);
 
   const openReviewDrawer = useCallback(() => {
     setReviewDrawerMounted(true);
     setReviewDrawerOpen(true);
+  }, []);
+
+  const openDecisionAudit = useCallback(() => {
+    setAuditDrawerMounted(true);
+    setAuditDrawerOpen(true);
   }, []);
 
   const headerTaskCounts = useMemo(
@@ -192,37 +226,64 @@ function MainShell({
     [],
   );
 
-  const handleJobsSummaryChange = useCallback(
-    (summary: { unreadTotal: number; jobs: JobListItem[] }) => {
-      setUnreadTotal(summary.unreadTotal);
-      setCachedJobs(summary.jobs);
-    },
-    [],
-  );
-
-  const refreshJobsSummary = useCallback(async () => {
-    try {
-      const res = await invoke<CommandResult<JobListItem[]>>("job_list_with_status");
-      if (res.success && res.data) {
-        const list = res.data;
-        const unread = list.reduce((sum, item) => sum + (item.unread_count ?? 0), 0);
-        setCachedJobs(list);
-        setUnreadTotal(unread);
-      }
-    } catch {
-      // ignore transient errors
+  const refreshJobsAndSync = useCallback((): Promise<void> => {
+    if (jobsRefreshPromiseRef.current) {
+      jobsRefreshDirtyRef.current = true;
+      return jobsRefreshPromiseRef.current;
     }
+
+    const run = (async () => {
+      do {
+        jobsRefreshDirtyRef.current = false;
+        try {
+          const [jobsRes, syncRes] = await Promise.all([
+            invoke<CommandResult<JobListItem[]>>("job_list_with_status"),
+            invoke<CommandResult<PlatformSyncMeta[]>>("job_sync_status").catch(() => null),
+          ]);
+          if (jobsRes.success && jobsRes.data) {
+            const sorted = [...jobsRes.data].sort((a, b) =>
+              b.created_at.localeCompare(a.created_at),
+            );
+            setCachedJobs(sorted);
+            setJobsLoaded(true);
+          }
+          if (syncRes?.success && syncRes.data) {
+            setSyncMetaList(syncRes.data);
+          }
+        } catch {
+          // ignore transient errors
+        }
+      } while (jobsRefreshDirtyRef.current);
+    })();
+
+    jobsRefreshPromiseRef.current = run;
+    void run.finally(() => {
+      if (jobsRefreshPromiseRef.current === run) {
+        jobsRefreshPromiseRef.current = null;
+      }
+    });
+    return run;
   }, []);
 
   useEffect(() => {
-    void refreshJobsSummary();
-    const unsubscribe = listen("job-data-changed", () => {
-      void refreshJobsSummary();
-    }).catch(() => null);
-    return () => {
-      void unsubscribe.then((unlisten) => unlisten?.());
-    };
-  }, [refreshJobsSummary]);
+    void refreshJobsAndSync();
+  }, [refreshJobsAndSync]);
+
+  useJobDataRefresh(refreshJobsAndSync, isPollingActive ? 3000 : 20000);
+
+  const prevHasRunningTaskRef = useRef(false);
+  useEffect(() => {
+    if (prevHasRunningTaskRef.current && !hasRunningTask) {
+      void refreshJobsAndSync();
+    }
+    prevHasRunningTaskRef.current = hasRunningTask;
+  }, [hasRunningTask, refreshJobsAndSync]);
+
+  useEffect(() => {
+    if (activeTab !== "job-data" && offerComparisonOpen) {
+      setOfferComparisonOpen(false);
+    }
+  }, [activeTab, offerComparisonOpen]);
 
   const refreshTasks = useCallback((): Promise<void> => {
     if (taskRefreshPromiseRef.current) return taskRefreshPromiseRef.current;
@@ -253,7 +314,11 @@ function MainShell({
     let timer: ReturnType<typeof setTimeout> | undefined;
     const poll = async () => {
       await refreshTasks();
-      const nextDelay = activeTabRef.current === "workspace" ? 2000 : 4000;
+      const nextDelay = hasRunningTaskRef.current
+        ? 2000
+        : activeTabRef.current === "workspace"
+          ? 4000
+          : 10000;
       if (!disposed) timer = setTimeout(() => void poll(), nextDelay);
     };
     void poll();
@@ -274,6 +339,18 @@ function MainShell({
     setOpenInsightsToken((token) => token + 1);
   }, []);
 
+  const openQuickFilter = useCallback((filter: "silent" | "unread") => {
+    setRequestedQuickFilter(filter);
+    setActiveTab("job-data");
+  }, []);
+
+  const clearRequestedQuickFilter = useCallback(() => setRequestedQuickFilter(null), []);
+
+  const openOfferComparison = useCallback(() => {
+    setOfferComparisonOpen(true);
+    setActiveTab("job-data");
+  }, []);
+
   const inspectJob = useCallback((jobId: string) => {
     setInspectJobId(jobId);
     setActiveTab("job-data");
@@ -281,11 +358,28 @@ function MainShell({
 
   const clearInspectJob = useCallback(() => setInspectJobId(null), []);
 
+  const sendDailyDigestNow = useCallback(async () => {
+    const hide = messageApi.loading("正在生成并发送今日日报…", 0);
+    try {
+      const result = await invoke<CommandResult<string>>("send_daily_digest_now");
+      hide();
+      if (!result.success) {
+        messageApi.error(commandErrorMessage(result.error, "发送今日日报失败"));
+        return;
+      }
+      messageApi.success("今日日报已发送");
+    } catch (error: unknown) {
+      hide();
+      messageApi.error(error instanceof Error ? error.message : "发送今日日报失败");
+    }
+  }, [messageApi]);
+
   const triggerPlatformSync = useCallback(
     async (targetPlatform: "boss" | "liepin") => {
       const label = targetPlatform === "boss" ? "BOSS" : "猎聘";
       setActiveTab("job-data");
       const hide = messageApi.loading(`正在同步 ${label} 状态…`, 0);
+      updateSyncRunningCount(1);
       try {
         const result = await invoke<CommandResult<SyncStatusSummary>>("sync_platform_status", {
           platform: targetPlatform,
@@ -302,13 +396,15 @@ function MainShell({
           summary.unread_total > 0 ? `未读 ${summary.unread_total}` : null,
         ].filter(Boolean);
         messageApi.success(`${label} 同步完成 · ${parts.join(" · ")}`);
-        await refreshJobsSummary();
+        await refreshJobsAndSync();
       } catch (error: unknown) {
         hide();
         messageApi.error(error instanceof Error ? error.message : `${label} 同步失败`);
+      } finally {
+        updateSyncRunningCount(-1);
       }
     },
-    [messageApi, refreshJobsSummary],
+    [messageApi, refreshJobsAndSync, updateSyncRunningCount],
   );
 
   const stopAllTasks = useCallback(async () => {
@@ -812,6 +908,10 @@ function MainShell({
         onAddExcludeKeyword={addExcludeKeyword}
         externalTasks={tasks}
         onRefreshExternalTasks={refreshTasks}
+        externalJobs={cachedJobs}
+        externalSyncMetaList={syncMetaList}
+        onRefreshExternalJobs={refreshJobsAndSync}
+        isPollingActive={isPollingActive}
       />
     ) : activeTab === "job-data" ? (
       <Suspense fallback={tabFallback}>
@@ -826,8 +926,19 @@ function MainShell({
           openInsightsToken={openInsightsToken}
           inspectJobId={inspectJobId}
           onInspectHandled={clearInspectJob}
-          onJobsSummaryChange={handleJobsSummaryChange}
           onConfigRefresh={onConfigImported}
+          externalJobs={cachedJobs}
+          externalJobsLoaded={jobsLoaded}
+          onExternalJobsChange={setCachedJobs}
+          externalSyncMetaList={syncMetaList}
+          onRefreshExternalJobs={refreshJobsAndSync}
+          isPollingActive={isPollingActive}
+          externalSyncing={syncing}
+          onSyncRunningChange={updateSyncRunningCount}
+          requestedQuickFilter={requestedQuickFilter}
+          onRequestedQuickFilterHandled={clearRequestedQuickFilter}
+          externalOfferDrawerOpen={offerComparisonOpen}
+          onExternalOfferDrawerOpenChange={setOfferComparisonOpen}
         />
       </Suspense>
     ) : (
@@ -962,6 +1073,10 @@ function MainShell({
             onSyncPlatform={(p) => void triggerPlatformSync(p)}
             onOpenInsights={openInsights}
             onOpenManualReview={openReviewDrawer}
+            onOpenQuickFilter={openQuickFilter}
+            onOpenOfferComparison={openOfferComparison}
+            onOpenDecisionAudit={openDecisionAudit}
+            onSendDailyDigest={() => void sendDailyDigestNow()}
             onStopAllTasks={() => void stopAllTasks()}
             onCycleTheme={onCycleTheme}
             onNavigateTab={navigate}
@@ -989,6 +1104,27 @@ function MainShell({
             onOpenConversation={(jobId) => {
               setReviewDrawerOpen(false);
               openConversation(jobId);
+            }}
+          />
+        </Suspense>
+      )}
+      {auditDrawerMounted && (
+        <Suspense fallback={null}>
+          <DecisionAuditDrawer
+            open={auditDrawerOpen}
+            onClose={() => setAuditDrawerOpen(false)}
+            onBlacklistCompany={blacklistCompany}
+            onAddExcludeKeyword={addExcludeKeyword}
+            onAdjustRule={(category) => {
+              const target = resolveSkipChipTarget(category) ?? {
+                group: "job" as ConfigGroup,
+                mode: "advanced" as ConfigViewMode,
+                jobFilterTab: "guard" as JobFilterTab,
+              };
+              setAuditDrawerOpen(false);
+              openConfig(target.group, target.mode, {
+                jobFilterTab: target.jobFilterTab,
+              });
             }}
           />
         </Suspense>

@@ -750,7 +750,7 @@ export function LlmConfigPanel({
                   type="info"
                   showIcon
                   title="补齐服务地址和模型后，大模型才会启用"
-                  description="补齐前不会触发自动保存；补齐后会自动保存。模型名可以直接输入，也可以点「获取模型」从服务拉取。"
+                  description="补齐前不会触发自动保存；补齐后会自动保存。"
                 />
               )}
             </section>

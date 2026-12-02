@@ -31,3 +31,27 @@ it("serializes overlapping refreshes and reloads again when a second worker chan
   await act(async () => { finish(); });
   expect(refresh).toHaveBeenCalledTimes(2);
 });
+it("keeps event listener subscribed across intervalMs changes and respects enabled=false", async () => {
+  const refresh = vi.fn().mockResolvedValue(undefined);
+  const { rerender } = renderHook(
+    ({ intervalMs, enabled }: { intervalMs: number; enabled: boolean }) =>
+      useJobDataRefresh(refresh, intervalMs, { enabled }),
+    { initialProps: { intervalMs: 20000, enabled: true } },
+  );
+  expect(listen).toHaveBeenCalledTimes(1);
+
+  rerender({ intervalMs: 3000, enabled: true });
+  expect(listen).toHaveBeenCalledTimes(1);
+  expect(unlisten).not.toHaveBeenCalled();
+
+  await act(async () => { vi.advanceTimersByTime(3000); });
+  expect(refresh).toHaveBeenCalledTimes(1);
+
+  rerender({ intervalMs: 3000, enabled: false });
+  await act(async () => {
+    vi.advanceTimersByTime(6000);
+    notify();
+    window.dispatchEvent(new Event("focus"));
+  });
+  expect(refresh).toHaveBeenCalledTimes(1);
+});

@@ -354,4 +354,82 @@ describe("JobDataPage M2 UX, A11y, Countdown, Windowing & Offer Comparison", () 
     fireEvent.keyDown(window, { key: "Escape" });
     expect(onExternalOfferDrawerOpenChange).toHaveBeenCalledWith(false);
   });
+
+  it("clears stale effective_stage and recomputes via resolveEffectiveStage when JobBrief returns pipeline_stage=null", async () => {
+    const interviewJob = makeJob({
+      id: "boss:clear-stage",
+      title: "资深 Go 工程师",
+      company_name: "海浪数据",
+      is_reply: true,
+      communication_status: "replied",
+      pipeline_stage: "interview_scheduled",
+      effective_stage: "interview_scheduled",
+      notes: "旧备注",
+    });
+
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === "job_list_with_status") {
+        return { success: true, data: [interviewJob], error: null };
+      }
+      if (command === "analysis_list") {
+        return { success: true, data: [], error: null };
+      }
+      if (command === "job_sync_status") {
+        return { success: true, data: [], error: null };
+      }
+      if (command === "job_description_view") {
+        return {
+          success: true,
+          data: {
+            sections: [],
+            highlights: [],
+            workplace: null,
+            recruiter: null,
+            clean_text: "",
+            empty: true,
+          },
+          error: null,
+        };
+      }
+      if (command === "job_update_crm") {
+        return {
+          success: true,
+          data: {
+            ...interviewJob,
+            pipeline_stage: null,
+            notes: "新备注",
+          },
+          error: null,
+        };
+      }
+      return { success: true, data: null, error: null };
+    });
+
+    render(<JobDataPage aiConfigured llmConfigured onConfigureAi={() => {}} />);
+
+    const jobTitle = await screen.findByText("资深 Go 工程师");
+    const interviewLaneBefore = jobTitle.closest(".kanban-lane") as HTMLElement;
+    expect(interviewLaneBefore).toHaveTextContent("约面");
+
+    fireEvent.click(jobTitle);
+    const notesInput = await screen.findByDisplayValue("旧备注");
+    fireEvent.change(notesInput, { target: { value: "新备注" } });
+    fireEvent.blur(notesInput);
+
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith(
+        "job_update_crm",
+        expect.objectContaining({ id: "boss:clear-stage" }),
+      ),
+    );
+
+    await waitFor(() => {
+      const cardEl = screen
+        .getAllByText("资深 Go 工程师")
+        .find((el) => el.closest(".kanban-lane"));
+      const updatedLane = cardEl?.closest(".kanban-lane") as HTMLElement | null;
+      expect(updatedLane).not.toBeNull();
+      expect(updatedLane).toHaveTextContent("HR 已回复");
+    });
+  });
 });

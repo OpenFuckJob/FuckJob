@@ -94,7 +94,7 @@ const getJobPlatform = (job: JobDetail): "boss" | "liepin" | "51job" =>
       : "boss";
 
 type AnalysisFilter = "all" | "analyzed" | "not_analyzed" | "high_match";
-type QuickFilter = "all" | "unread" | "silent" | "interview" | "high_match";
+export type QuickFilter = "all" | "unread" | "silent" | "interview" | "high_match";
 type SilentThreshold = 24 | 48 | 72;
 type InspectorTab = "detail" | "chat" | "analysis";
 
@@ -999,6 +999,18 @@ export interface JobDataPageProps {
   /** 外部受控打开 Offer 对比抽屉（供命令面板等跨页跳转触发） */
   externalOfferDrawerOpen?: boolean;
   onExternalOfferDrawerOpenChange?: (open: boolean) => void;
+  /** 外部注入的岗位列表与同步元信息（供 App 统一轮询去重） */
+  externalJobs?: JobListItem[];
+  externalJobsLoaded?: boolean;
+  onExternalJobsChange?: (updater: (prev: JobListItem[]) => JobListItem[]) => void;
+  externalSyncMetaList?: PlatformSyncMeta[];
+  onRefreshExternalJobs?: () => Promise<void>;
+  isPollingActive?: boolean;
+  externalSyncing?: boolean;
+  onSyncRunningChange?: (delta: 1 | -1) => void;
+  /** 外部请求切换快捷筛选（供命令面板跳转触发） */
+  requestedQuickFilter?: QuickFilter | null;
+  onRequestedQuickFilterHandled?: () => void;
 }
 
 /** 跨 tab 卸载/重挂载记住已消费的 openInsightsToken，避免从工作台跳转首次不触发，也避免切回页签重复弹出 */
@@ -1019,9 +1031,33 @@ const JobDataPage = ({
   onConfigRefresh,
   externalOfferDrawerOpen,
   onExternalOfferDrawerOpenChange,
+  externalJobs,
+  externalJobsLoaded,
+  onExternalJobsChange,
+  externalSyncMetaList,
+  onRefreshExternalJobs,
+  isPollingActive,
+  externalSyncing,
+  onSyncRunningChange,
+  requestedQuickFilter,
+  onRequestedQuickFilterHandled,
 }: JobDataPageProps) => {
-  const [jobs, setJobs] = useState<JobListItem[]>([]);
-  const [loading, setLoading] = useState(true);
+  const usesExternalJobs = externalJobs !== undefined;
+  const usesExternalSyncMeta = externalSyncMetaList !== undefined;
+  const [localJobs, setLocalJobs] = useState<JobListItem[]>([]);
+  const [localLoading, setLocalLoading] = useState(true);
+  const jobs = usesExternalJobs ? externalJobs : localJobs;
+  const loading = usesExternalJobs ? !(externalJobsLoaded ?? true) : localLoading;
+  const updateJobs = useCallback(
+    (updater: (prev: JobListItem[]) => JobListItem[]) => {
+      if (usesExternalJobs) {
+        onExternalJobsChange?.(updater);
+      } else {
+        setLocalJobs(updater);
+      }
+    },
+    [onExternalJobsChange, usesExternalJobs],
+  );
   const [keyword, setKeyword] = useState("");
   const [analyses, setAnalyses] = useState<Record<string, InterviewJobAnalysis>>({});
   const [quickFilter, setQuickFilter] = useState<QuickFilter>("all");
@@ -1057,8 +1093,10 @@ const JobDataPage = ({
   const [batchDeleting, setBatchDeleting] = useState(false);
   const [archivingStale, setArchivingStale] = useState(false);
   const [exporting, setExporting] = useState(false);
-  const [syncing, setSyncing] = useState(false);
-  const [syncMetaList, setSyncMetaList] = useState<PlatformSyncMeta[]>([]);
+  const [localSyncing, setLocalSyncing] = useState(false);
+  const syncing = localSyncing || Boolean(externalSyncing);
+  const [localSyncMetaList, setLocalSyncMetaList] = useState<PlatformSyncMeta[]>([]);
+  const syncMetaList = usesExternalSyncMeta ? externalSyncMetaList : localSyncMetaList;
   const [messageApi, contextHolder] = message.useMessage();
 
   const jobsRequest = useRef(0);
@@ -1069,20 +1107,28 @@ const JobDataPage = ({
   const hasLoadedOnceRef = useRef(false);
 
   const loadSyncStatus = useCallback(async () => {
+    if (usesExternalSyncMeta) {
+      await onRefreshExternalJobs?.();
+      return;
+    }
     try {
       const result = await invoke<CommandResult<PlatformSyncMeta[]>>("job_sync_status");
       if (result.success && result.data) {
-        setSyncMetaList(result.data);
+        setLocalSyncMetaList(result.data);
       }
     } catch {
       // ignore
     }
-  }, []);
+  }, [onRefreshExternalJobs, usesExternalSyncMeta]);
 
   const loadJobs = useCallback(
     async (showLoading = true) => {
+      if (usesExternalJobs) {
+        await onRefreshExternalJobs?.();
+        return;
+      }
       const request = ++jobsRequest.current;
-      if (showLoading) setLoading(true);
+      if (showLoading) setLocalLoading(true);
       try {
         const result = await invoke<CommandResult<JobListItem[]>>(
           "job_list_with_status",
@@ -1098,31 +1144,36 @@ const JobDataPage = ({
           b.created_at.localeCompare(a.created_at),
         );
         hasLoadedOnceRef.current = true;
-        setJobs(sorted);
-        const validIds = new Set(sorted.map((job) => job.id));
-        setSelectedJobIds((prev) => {
-          const next = prev.filter((key) => validIds.has(String(key)));
-          return next.length === prev.length ? prev : next;
-        });
-        setInspectorJobId((currentId) =>
-          currentId && !validIds.has(currentId) ? null : currentId,
-        );
+        setLocalJobs(sorted);
       } catch (error: unknown) {
         if (request !== jobsRequest.current) return;
         messageApi.error(
           error instanceof Error ? error.message : "加载岗位数据失败",
         );
       } finally {
-        if (request === jobsRequest.current) setLoading(false);
+        if (request === jobsRequest.current) setLocalLoading(false);
       }
     },
-    [messageApi],
+    [messageApi, onRefreshExternalJobs, usesExternalJobs],
   );
+
+  useEffect(() => {
+    if (loading) return;
+    const validIds = new Set(jobs.map((job) => job.id));
+    setSelectedJobIds((prev) => {
+      const next = prev.filter((key) => validIds.has(String(key)));
+      return next.length === prev.length ? prev : next;
+    });
+    setInspectorJobId((currentId) =>
+      currentId && !validIds.has(currentId) ? null : currentId,
+    );
+  }, [jobs, loading]);
 
   const handleSyncStatus = useCallback(
     async (targetPlatform?: "boss" | "liepin") => {
       if (syncing) return;
-      setSyncing(true);
+      setLocalSyncing(true);
+      onSyncRunningChange?.(1);
       try {
         const result = await invoke<CommandResult<SyncStatusSummary>>("sync_platform_status", {
           platform: targetPlatform ?? null,
@@ -1143,14 +1194,28 @@ const JobDataPage = ({
         } else {
           messageApi.success(`同步完成 · ${parts.join(" · ")}`);
         }
-        await Promise.all([loadSyncStatus(), loadJobs(false)]);
+        if (usesExternalJobs && usesExternalSyncMeta) {
+          await onRefreshExternalJobs?.();
+        } else {
+          await Promise.all([loadSyncStatus(), loadJobs(false)]);
+        }
       } catch (error: unknown) {
         messageApi.error(error instanceof Error ? error.message : "同步状态失败");
       } finally {
-        setSyncing(false);
+        setLocalSyncing(false);
+        onSyncRunningChange?.(-1);
       }
     },
-    [loadJobs, loadSyncStatus, messageApi, syncing],
+    [
+      loadJobs,
+      loadSyncStatus,
+      messageApi,
+      onRefreshExternalJobs,
+      onSyncRunningChange,
+      syncing,
+      usesExternalJobs,
+      usesExternalSyncMeta,
+    ],
   );
 
   const loadAnalyses = useCallback(async () => {
@@ -1169,22 +1234,37 @@ const JobDataPage = ({
 
   useJobDataRefresh(
     useCallback(async () => {
-      await Promise.all([loadJobs(false), loadAnalyses(), loadSyncStatus()]);
-    }, [loadAnalyses, loadJobs, loadSyncStatus]),
+      await Promise.all([
+        usesExternalJobs ? Promise.resolve() : loadJobs(false),
+        loadAnalyses(),
+        usesExternalSyncMeta ? Promise.resolve() : loadSyncStatus(),
+      ]);
+    }, [loadAnalyses, loadJobs, loadSyncStatus, usesExternalJobs, usesExternalSyncMeta]),
+    (isPollingActive ?? syncing) ? 3000 : 20000,
   );
 
   useEffect(() => {
-    void loadJobs();
+    if (!usesExternalJobs) {
+      void loadJobs();
+    }
     void loadAnalyses();
-    void loadSyncStatus();
-  }, [loadAnalyses, loadJobs, loadSyncStatus]);
+    if (!usesExternalSyncMeta) {
+      void loadSyncStatus();
+    }
+  }, [loadAnalyses, loadJobs, loadSyncStatus, usesExternalJobs, usesExternalSyncMeta]);
 
-  // Keep App.tsx nav unread badge & command palette in sync
+  // Keep App.tsx nav unread badge & command palette in sync in standalone mode
   useEffect(() => {
-    if (!hasLoadedOnceRef.current) return;
+    if (usesExternalJobs || !hasLoadedOnceRef.current) return;
     const unreadTotal = jobs.reduce((sum, job) => sum + Math.max(0, job.unread_count ?? 0), 0);
     onJobsSummaryChangeRef.current?.({ unreadTotal, jobs });
-  }, [jobs]);
+  }, [jobs, usesExternalJobs]);
+
+  useEffect(() => {
+    if (!requestedQuickFilter) return;
+    setQuickFilter(requestedQuickFilter);
+    onRequestedQuickFilterHandled?.();
+  }, [onRequestedQuickFilterHandled, requestedQuickFilter]);
 
   // External trigger for Conversion Insights drawer (handles both mounted and freshly-mounted tab switches)
   useEffect(() => {
@@ -1430,7 +1510,7 @@ const JobDataPage = ({
           return;
         }
         const updated = result.data;
-        setJobs((prev) =>
+        updateJobs((prev) =>
           prev.map((item) =>
             item.id === job.id
               ? {
@@ -1447,22 +1527,28 @@ const JobDataPage = ({
         messageApi.error(error instanceof Error ? error.message : "更新推进阶段失败");
       }
     },
-    [messageApi],
+    [messageApi, updateJobs],
   );
 
-  const handleJobBriefUpdated = useCallback((updated: JobDetail) => {
-    setJobs((prev) =>
-      prev.map((item) =>
-        item.id === updated.id
-          ? {
-              ...item,
-              ...updated,
-              effective_stage: updated.pipeline_stage ?? item.effective_stage,
-            }
-          : item,
-      ),
-    );
-  }, []);
+  const handleJobBriefUpdated = useCallback(
+    (updated: JobDetail) => {
+      updateJobs((prev) =>
+        prev.map((item) => {
+          if (item.id !== updated.id) return item;
+          const merged: JobListItem = {
+            ...item,
+            ...updated,
+            effective_stage: updated.pipeline_stage ?? undefined,
+          };
+          return {
+            ...merged,
+            effective_stage: resolveEffectiveStage(merged),
+          };
+        }),
+      );
+    },
+    [updateJobs],
+  );
 
   const openInspector = useCallback(
     (job: JobListItem, tab?: InspectorTab, analysisSubTab?: AnalysisReportTab) => {

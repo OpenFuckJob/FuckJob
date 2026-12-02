@@ -167,7 +167,7 @@ export function describeSafetySummary(
   const daily = periodic.max_greets_per_day ?? DEFAULT_MAX_GREETS_PER_DAY;
   if (presetId !== "custom") {
     const preset = getSafetyPreset(presetId);
-    return `${preset.label}（${preset.dailyLimit}/天）`;
+    return `${preset.label} · ${preset.dailyLimit}/天`;
   }
-  return daily > 0 ? `自定义节奏（${daily}/天）` : "自定义节奏（不限日额）";
+  return daily > 0 ? `自定义节奏 · ${daily}/天` : "自定义节奏 · 不限日额";
 }
