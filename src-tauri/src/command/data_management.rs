@@ -906,6 +906,8 @@ mod tests {
             pipeline_stage: None,
             notes: None,
             interview_at: None,
+            interview_rounds: Vec::new(),
+            offer_package: None,
             recruiter_active_time: None,
             pre_match_score: None,
             pre_match_reason: None,
@@ -978,6 +980,7 @@ mod tests {
                 chat_context: String::new(),
                 raw_response: "{}".into(),
                 parse_error: None,
+                prep_pack: None,
             })
             .unwrap();
         src.manual_reviews

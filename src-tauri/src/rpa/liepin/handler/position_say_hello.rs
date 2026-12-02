@@ -1754,6 +1754,8 @@ fn build_job_detail(
         pipeline_stage: None,
         notes: None,
         interview_at: None,
+        interview_rounds: Vec::new(),
+        offer_package: None,
         search_query,
         greet_mode: Some(greet_mode_label(config)),
     }

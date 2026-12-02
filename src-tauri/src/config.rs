@@ -466,7 +466,7 @@ pub(crate) fn normalize_loaded_config(config: &mut AppRuntimeConfig) -> Result<(
         .periodic_delivery_config
         .max_greets_per_day
         .min(MAX_GREETS_PER_DAY);
-    config.notification_config.webhook_url = config.notification_config.webhook_url.trim().to_string();
+    normalize_notification_config(&mut config.notification_config);
     config.humanize_config.ensure_seed();
     normalize_job_profiles(config)?;
     config.browser_config.max_parallel_tasks = config
@@ -1845,6 +1845,55 @@ pub enum NotificationProvider {
     Generic,
 }
 
+pub const DEFAULT_INTERVIEW_REMINDER_MINUTES: u32 = 30;
+pub const MIN_INTERVIEW_REMINDER_MINUTES: u32 = 5;
+pub const MAX_INTERVIEW_REMINDER_MINUTES: u32 = 120;
+pub const DEFAULT_DAILY_DIGEST_TIME: &str = "21:00";
+
+fn default_enable_interview_reminder() -> bool {
+    true
+}
+
+fn default_interview_reminder_minutes() -> u32 {
+    DEFAULT_INTERVIEW_REMINDER_MINUTES
+}
+
+fn default_daily_digest_time() -> String {
+    DEFAULT_DAILY_DIGEST_TIME.to_string()
+}
+
+/// 将用户输入的日报推送时间规整为 `HH:MM`（24 小时制），无效输入统一回落到 `21:00`。
+pub(crate) fn normalize_daily_digest_time(raw: &str) -> String {
+    let normalized_sep = raw.trim().replace('：', ":");
+    let Some((hour_part, minute_part)) = normalized_sep.split_once(':') else {
+        return DEFAULT_DAILY_DIGEST_TIME.to_string();
+    };
+    let hour_str = hour_part.trim();
+    let minute_str = minute_part.trim();
+    if !(1..=2).contains(&hour_str.len())
+        || minute_str.len() != 2
+        || !hour_str.bytes().all(|b| b.is_ascii_digit())
+        || !minute_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return DEFAULT_DAILY_DIGEST_TIME.to_string();
+    }
+    let (Ok(hour), Ok(minute)) = (hour_str.parse::<u32>(), minute_str.parse::<u32>()) else {
+        return DEFAULT_DAILY_DIGEST_TIME.to_string();
+    };
+    if hour > 23 || minute > 59 {
+        return DEFAULT_DAILY_DIGEST_TIME.to_string();
+    }
+    format!("{hour:02}:{minute:02}")
+}
+
+fn normalize_notification_config(notification: &mut NotificationConfig) {
+    notification.webhook_url = notification.webhook_url.trim().to_string();
+    notification.interview_reminder_minutes = notification
+        .interview_reminder_minutes
+        .clamp(MIN_INTERVIEW_REMINDER_MINUTES, MAX_INTERVIEW_REMINDER_MINUTES);
+    notification.daily_digest_time = normalize_daily_digest_time(&notification.daily_digest_time);
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct NotificationConfig {
     #[serde(default)]
@@ -1859,6 +1908,14 @@ pub struct NotificationConfig {
     pub notify_risk_alert: bool,
     #[serde(default = "default_true")]
     pub notify_hr_reply: bool,
+    #[serde(default = "default_enable_interview_reminder")]
+    pub enable_interview_reminder: bool,
+    #[serde(default = "default_interview_reminder_minutes")]
+    pub interview_reminder_minutes: u32,
+    #[serde(default)]
+    pub enable_daily_digest: bool,
+    #[serde(default = "default_daily_digest_time")]
+    pub daily_digest_time: String,
 }
 
 impl Default for NotificationConfig {
@@ -1870,6 +1927,10 @@ impl Default for NotificationConfig {
             notify_manual_review: true,
             notify_risk_alert: true,
             notify_hr_reply: true,
+            enable_interview_reminder: default_enable_interview_reminder(),
+            interview_reminder_minutes: default_interview_reminder_minutes(),
+            enable_daily_digest: false,
+            daily_digest_time: default_daily_digest_time(),
         }
     }
 }
@@ -2245,6 +2306,10 @@ mod tests {
         config.notification_config.enabled = true;
         config.notification_config.provider = NotificationProvider::Wecom;
         config.notification_config.webhook_url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test".to_string();
+        config.notification_config.enable_interview_reminder = false;
+        config.notification_config.interview_reminder_minutes = 45;
+        config.notification_config.enable_daily_digest = true;
+        config.notification_config.daily_digest_time = "20:30".to_string();
         config.desktop_notifications_enabled = false;
         config.close_to_tray = false;
         config.global_company_blacklist = vec!["某外包公司".to_string()];
@@ -3730,5 +3795,76 @@ job_profiles:
         assert_eq!(rt_llm.model_pricing[0].model_pattern, "deepseek-chat");
         assert_eq!(rt_llm.model_pricing[0].input_per_million_cny, 2.0);
         assert_eq!(rt_llm.model_pricing[0].output_per_million_cny, 8.0);
+    }
+
+    #[test]
+    fn legacy_notification_config_yaml_and_json_deserialize_with_defaults() {
+        let legacy_yaml = r#"
+schema_version: 3
+notification_config:
+  enabled: true
+  provider: feishu
+  webhook_url: "https://open.feishu.cn/open-apis/bot/v2/hook/legacy"
+  notify_manual_review: true
+  notify_risk_alert: false
+  notify_hr_reply: true
+"#;
+        let parsed = parse_config_content(legacy_yaml)
+            .expect("缺少面试提醒与日报字段的旧 NotificationConfig YAML 必须能反序列化");
+        assert!(parsed.notification_config.enabled);
+        assert!(parsed.notification_config.enable_interview_reminder);
+        assert_eq!(parsed.notification_config.interview_reminder_minutes, 30);
+        assert!(!parsed.notification_config.enable_daily_digest);
+        assert_eq!(parsed.notification_config.daily_digest_time, "21:00");
+
+        let legacy_json = r#"{
+            "enabled": false,
+            "provider": "bark",
+            "webhook_url": "https://api.day.app/KEY",
+            "notify_manual_review": true,
+            "notify_risk_alert": true,
+            "notify_hr_reply": true
+        }"#;
+        let parsed_json: NotificationConfig = serde_json::from_str(legacy_json)
+            .expect("缺少新字段的旧 NotificationConfig JSON 必须能反序列化");
+        assert!(parsed_json.enable_interview_reminder);
+        assert_eq!(parsed_json.interview_reminder_minutes, 30);
+        assert!(!parsed_json.enable_daily_digest);
+        assert_eq!(parsed_json.daily_digest_time, "21:00");
+    }
+
+    #[test]
+    fn notification_config_clamps_reminder_minutes_and_normalizes_digest_time() {
+        let mut config = default_app_config();
+        config.notification_config.webhook_url = "  https://example.com/hook  ".to_string();
+        config.notification_config.interview_reminder_minutes = 1;
+        config.notification_config.daily_digest_time = " 9:30 ".to_string();
+
+        validate_and_normalize(&mut config).unwrap();
+        assert_eq!(config.notification_config.webhook_url, "https://example.com/hook");
+        assert_eq!(
+            config.notification_config.interview_reminder_minutes,
+            MIN_INTERVIEW_REMINDER_MINUTES
+        );
+        assert_eq!(config.notification_config.daily_digest_time, "09:30");
+
+        config.notification_config.interview_reminder_minutes = 999;
+        config.notification_config.daily_digest_time = "20：05".to_string();
+        validate_and_normalize(&mut config).unwrap();
+        assert_eq!(
+            config.notification_config.interview_reminder_minutes,
+            MAX_INTERVIEW_REMINDER_MINUTES
+        );
+        assert_eq!(config.notification_config.daily_digest_time, "20:05");
+
+        for invalid in ["", "24:00", "12:60", "9:5", "21:00:00", "not-a-time"] {
+            config.notification_config.daily_digest_time = invalid.to_string();
+            validate_and_normalize(&mut config).unwrap();
+            assert_eq!(
+                config.notification_config.daily_digest_time,
+                DEFAULT_DAILY_DIGEST_TIME,
+                "invalid time `{invalid}` should fall back to 21:00"
+            );
+        }
     }
 }

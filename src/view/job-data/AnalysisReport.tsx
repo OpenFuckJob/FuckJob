@@ -1,16 +1,16 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Button,
   Card,
+  Collapse,
   Descriptions,
   Empty,
-  Modal,
   Progress,
   Row,
   Col,
+  Select,
   Space,
   Spin,
-  Table,
   Tabs,
   Tag,
   Typography,
@@ -18,6 +18,7 @@ import {
 } from "antd";
 import {
   ArrowLeftOutlined,
+  CopyOutlined,
   ThunderboltOutlined,
 } from "@ant-design/icons";
 import { invoke } from "@tauri-apps/api/core";
@@ -25,11 +26,11 @@ import type { CommandResult } from "../../types/command";
 import { commandErrorMessage } from "../../types/command";
 import type {
   InterviewJobAnalysis,
-  InterviewQuestion,
-  SkillEvidence,
+  InterviewPrepPack,
 } from "../../types/analysis";
 import type { JobDetail } from "../../types/job-detail";
 import { AiFeatureGate } from "@/components/AiFeatureGate";
+import { copyTextToClipboard } from "@/lib/clipboard";
 import { isSafeExternalUrl, openExternalUrl } from "@/lib/external-link";
 
 const scoreColor = (s: number): string => {
@@ -37,6 +38,143 @@ const scoreColor = (s: number): string => {
   if (s >= 60) return "#faad14";
   return "#ff4d4f";
 };
+
+const PREP_ROUND_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: "一面", label: "一面" },
+  { value: "二面", label: "二面" },
+  { value: "HR 面", label: "HR 面" },
+  { value: "终面", label: "终面" },
+];
+
+function inferDefaultTargetRound(job: JobDetail, existingPack?: InterviewPrepPack | null): string {
+  if (existingPack?.target_round?.trim()) {
+    return existingPack.target_round.trim();
+  }
+  const rounds = job.interview_rounds ?? [];
+  const passedCount = rounds.filter((r) => r.outcome === "passed").length;
+  const sequence = ["一面", "二面", "HR 面", "终面"];
+  return sequence[Math.min(passedCount, sequence.length - 1)];
+}
+
+export function formatPrepPackMarkdown(
+  job: Pick<JobDetail, "title" | "company_name">,
+  pack: InterviewPrepPack,
+): string {
+  const lines: string[] = [];
+  lines.push(`# ${job.title} · ${job.company_name || "目标公司"} · ${pack.target_round} 面试冲刺包`);
+  const metaParts = [
+    pack.generated_at ? `生成时间：${pack.generated_at}` : "",
+    pack.prior_round_feedback_used ? "已结合历史轮次复盘" : "",
+  ].filter(Boolean);
+  if (metaParts.length > 0) {
+    lines.push("", metaParts.join(" · "));
+  }
+
+  if (pack.resume_tailor_diffs.length > 0) {
+    lines.push("", "## 简历改写建议");
+    for (const diff of pack.resume_tailor_diffs) {
+      lines.push("", `### ${diff.section}`);
+      lines.push(`- 原文：${diff.before}`);
+      lines.push(`- 建议改写：${diff.after}`);
+      if (diff.rationale) {
+        lines.push(`- 改写依据：${diff.rationale}`);
+      }
+    }
+  }
+
+  if (pack.star_pitches.length > 0) {
+    lines.push("", "## 2 分钟 STAR 项目话术");
+    for (const pitch of pack.star_pitches) {
+      lines.push("", `### ${pitch.topic}`);
+      lines.push(`- S 情境：${pitch.situation}`);
+      lines.push(`- T 任务：${pitch.task}`);
+      lines.push(`- A 行动：${pitch.action}`);
+      lines.push(`- R 结果：${pitch.result}`);
+      lines.push("", `**2 分钟口述稿**`, "", pitch.pitch_2min);
+    }
+  }
+
+  if (pack.salary_anchor?.trim()) {
+    lines.push("", "## 谈薪锚点", "", pack.salary_anchor.trim());
+  }
+
+  if (pack.next_round_focus.length > 0) {
+    lines.push("", "## 本轮重点考察");
+    for (const focus of pack.next_round_focus) {
+      lines.push(`- ${focus}`);
+    }
+  }
+
+  if (pack.interviewer_questions.length > 0) {
+    lines.push("", "## 建议反问面试官");
+    for (const q of pack.interviewer_questions) {
+      lines.push(`- ${q}`);
+    }
+  }
+
+  return lines.join("\n").trim();
+}
+
+export function formatAnalysisMarkdown(
+  job: Pick<JobDetail, "title" | "company_name" | "salary" | "location">,
+  analysis: InterviewJobAnalysis,
+  prepPack?: InterviewPrepPack | null,
+): string {
+  const lines: string[] = [];
+  lines.push(`# ${job.title} · ${job.company_name || "目标公司"} · 面试分析报告`);
+  const meta = [
+    `匹配度：${analysis.match_score} 分`,
+    job.salary ? `薪资：${job.salary}` : "",
+    job.location ? `地点：${job.location.trim()}` : "",
+    analysis.analyzed_at ? `分析时间：${analysis.analyzed_at}` : "",
+  ].filter(Boolean);
+  lines.push("", meta.join(" · "));
+
+  if (analysis.fit_summary?.trim()) {
+    lines.push("", "## 匹配度总结", "", analysis.fit_summary.trim());
+  }
+
+  if (analysis.strengths.length > 0) {
+    lines.push("", "## 优势项");
+    for (const item of analysis.strengths) lines.push(`- ${item}`);
+  }
+
+  if (analysis.risks.length > 0) {
+    lines.push("", "## 风险项");
+    for (const item of analysis.risks) lines.push(`- ${item}`);
+  }
+
+  if (analysis.skill_matrix.length > 0) {
+    lines.push("", "## 技能匹配矩阵");
+    for (const item of analysis.skill_matrix) {
+      lines.push("", `### ${item.requirement}`);
+      lines.push(`- 简历证据：${item.resume_evidence}`);
+      lines.push(`- 差距：${item.gap}`);
+      lines.push(`- 补强建议：${item.prep_action}`);
+    }
+  }
+
+  if (analysis.likely_questions.length > 0) {
+    lines.push("", "## 面试问题预测");
+    for (const q of analysis.likely_questions) {
+      lines.push("", `### [${q.category}] ${q.question}`);
+      lines.push(`- 提问意图：${q.why}`);
+      lines.push(`- 回答思路：${q.answer_outline}`);
+    }
+  }
+
+  if (analysis.questions_to_ask_interviewer.length > 0) {
+    lines.push("", "## 建议反问面试官");
+    for (const q of analysis.questions_to_ask_interviewer) lines.push(`- ${q}`);
+  }
+
+  const effectivePack = prepPack ?? analysis.prep_pack;
+  if (effectivePack) {
+    lines.push("", "---", "", formatPrepPackMarkdown(job, effectivePack));
+  }
+
+  return lines.join("\n").trim();
+}
 
 interface AnalysisReportProps {
   job: JobDetail;
@@ -49,13 +187,24 @@ interface AnalysisReportProps {
   onAnalyzed?: (analysis: InterviewJobAnalysis) => void;
 }
 
-const AnalysisReport = ({ job, onBack, aiConfigured, llmConfigured, onConfigureAi, onAnalyzed }: AnalysisReportProps) => {
+const AnalysisReport = ({
+  job,
+  onBack,
+  aiConfigured,
+  llmConfigured,
+  onConfigureAi,
+  onAnalyzed,
+}: AnalysisReportProps) => {
   const [analysis, setAnalysis] = useState<InterviewJobAnalysis | null>(null);
+  const [prepPack, setPrepPack] = useState<InterviewPrepPack | null>(null);
+  const [targetRound, setTargetRound] = useState<string>(() => inferDefaultTargetRound(job, null));
   const [analysisLoading, setAnalysisLoading] = useState(false);
+  const [prepLoading, setPrepLoading] = useState(false);
   const [analysisChecking, setAnalysisChecking] = useState(false);
+  const [activeTab, setActiveTab] = useState<string>("overview");
   const [messageApi, contextHolder] = message.useMessage();
 
-  const loadAnalysis = useCallback(async (jobId: string) => {
+  const loadAnalysis = useCallback(async (jobId: string, currentJob: JobDetail) => {
     setAnalysisChecking(true);
     try {
       const result = await invoke<CommandResult<InterviewJobAnalysis>>(
@@ -64,19 +213,26 @@ const AnalysisReport = ({ job, onBack, aiConfigured, llmConfigured, onConfigureA
       );
       if (result.success && result.data) {
         setAnalysis(result.data);
+        const existingPack = result.data.prep_pack ?? null;
+        setPrepPack(existingPack);
+        setTargetRound(inferDefaultTargetRound(currentJob, existingPack));
       } else {
         setAnalysis(null);
+        setPrepPack(null);
+        setTargetRound(inferDefaultTargetRound(currentJob, null));
       }
     } catch {
       setAnalysis(null);
+      setPrepPack(null);
+      setTargetRound(inferDefaultTargetRound(currentJob, null));
     } finally {
       setAnalysisChecking(false);
     }
   }, []);
 
   useEffect(() => {
-    void loadAnalysis(job.id);
-  }, [job.id, loadAnalysis]);
+    void loadAnalysis(job.id, job);
+  }, [job.id, loadAnalysis]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleRunAnalyze = useCallback(async () => {
     if (!aiConfigured) return;
@@ -91,6 +247,9 @@ const AnalysisReport = ({ job, onBack, aiConfigured, llmConfigured, onConfigureA
         return;
       }
       setAnalysis(result.data);
+      if (result.data.prep_pack) {
+        setPrepPack(result.data.prep_pack);
+      }
       onAnalyzed?.(result.data);
       if (result.data.parse_error) {
         messageApi.warning("分析完成，但结果解析不完整");
@@ -105,6 +264,62 @@ const AnalysisReport = ({ job, onBack, aiConfigured, llmConfigured, onConfigureA
       setAnalysisLoading(false);
     }
   }, [aiConfigured, job.id, messageApi, onAnalyzed]);
+
+  const handleGeneratePrepPack = useCallback(async () => {
+    if (!aiConfigured) return;
+    setPrepLoading(true);
+    try {
+      const result = await invoke<CommandResult<InterviewPrepPack>>(
+        "job_generate_interview_prep",
+        { jobId: job.id, targetRound },
+      );
+      if (!result.success || !result.data) {
+        messageApi.error(commandErrorMessage(result.error, "生成冲刺包失败"));
+        return;
+      }
+      const nextPack = result.data;
+      setPrepPack(nextPack);
+      setAnalysis((prev) => {
+        if (!prev) return prev;
+        const merged = { ...prev, prep_pack: nextPack };
+        onAnalyzed?.(merged);
+        return merged;
+      });
+      messageApi.success("冲刺包已生成");
+    } catch (error: unknown) {
+      messageApi.error(
+        error instanceof Error ? error.message : "生成冲刺包失败",
+      );
+    } finally {
+      setPrepLoading(false);
+    }
+  }, [aiConfigured, job.id, messageApi, onAnalyzed, targetRound]);
+
+  const handleCopyText = useCallback(
+    async (text: string, successLabel: string) => {
+      const ok = await copyTextToClipboard(text);
+      if (ok) {
+        messageApi.success(successLabel);
+      } else {
+        messageApi.warning("复制失败，请手动选中复制");
+      }
+    },
+    [messageApi],
+  );
+
+  const handleCopyHeaderMarkdown = useCallback(async () => {
+    if (activeTab === "prep" && prepPack) {
+      await handleCopyText(formatPrepPackMarkdown(job, prepPack), "已复制冲刺包 Markdown");
+      return;
+    }
+    if (analysis) {
+      await handleCopyText(formatAnalysisMarkdown(job, analysis, prepPack), "已复制 Markdown");
+      return;
+    }
+    if (prepPack) {
+      await handleCopyText(formatPrepPackMarkdown(job, prepPack), "已复制冲刺包 Markdown");
+    }
+  }, [activeTab, analysis, handleCopyText, job, prepPack]);
 
   const handleOpenExternalLink = useCallback(
     async (url: string) => {
@@ -129,6 +344,16 @@ const AnalysisReport = ({ job, onBack, aiConfigured, llmConfigured, onConfigureA
     </AiFeatureGate>
   );
 
+  const copyMarkdownButton =
+    analysis || prepPack ? (
+      <Button
+        icon={<CopyOutlined />}
+        onClick={() => void handleCopyHeaderMarkdown()}
+      >
+        复制 Markdown
+      </Button>
+    ) : null;
+
   return (
     <div
       style={{
@@ -147,10 +372,13 @@ const AnalysisReport = ({ job, onBack, aiConfigured, llmConfigured, onConfigureA
           <Space>
             <Button icon={<ArrowLeftOutlined />} onClick={onBack}>返回</Button>
             <Typography.Title level={5} style={{ margin: 0 }}>
-              {job.title} - 面试分析报告
+              {job.title} · 面试分析报告
             </Typography.Title>
           </Space>
-          <Space>{analyzeButton}</Space>
+          <Space>
+            {copyMarkdownButton}
+            {analyzeButton}
+          </Space>
         </div>
       )}
 
@@ -167,7 +395,8 @@ const AnalysisReport = ({ job, onBack, aiConfigured, llmConfigured, onConfigureA
           </Descriptions>
         </Card>
       ) : (
-        <div style={{ display: "flex", justifyContent: "flex-end", flexShrink: 0 }}>
+        <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", gap: 8, flexShrink: 0 }}>
+          {copyMarkdownButton}
           {analyzeButton}
         </div>
       )}
@@ -177,36 +406,67 @@ const AnalysisReport = ({ job, onBack, aiConfigured, llmConfigured, onConfigureA
         <div style={{ textAlign: "center", padding: "120px 0" }}>
           <Spin size="large" />
         </div>
-      ) : analysis ? (
+      ) : (
         <Tabs
-          defaultActiveKey="overview"
+          activeKey={activeTab}
+          onChange={setActiveTab}
           items={[
             {
               key: "overview",
               label: "分析概览",
-              children: (
+              children: analysis ? (
                 <OverviewTab
                   a={analysis}
                   onOpenExternalLink={handleOpenExternalLink}
                 />
+              ) : (
+                <div style={{ textAlign: "center", padding: "96px 0" }}>
+                  <Empty description="暂未进行分析，点击右上角按钮开始" />
+                </div>
               ),
             },
             {
               key: "skills",
-              label: "技能匹配矩阵",
-              children: <SkillMatrixTab a={analysis} />,
+              label: analysis
+                ? `技能匹配矩阵 · ${analysis.skill_matrix.length}`
+                : "技能匹配矩阵",
+              children: analysis ? (
+                <SkillMatrixTab a={analysis} />
+              ) : (
+                <Empty description="暂无技能匹配数据" />
+              ),
             },
             {
               key: "questions",
-              label: "面试问题预测",
-              children: <InterviewQuestionsTab a={analysis} />,
+              label: analysis
+                ? `面试问题预测 · ${analysis.likely_questions.length}`
+                : "面试问题预测",
+              children: analysis ? (
+                <InterviewQuestionsTab a={analysis} />
+              ) : (
+                <Empty description="暂无面试问题预测" />
+              ),
+            },
+            {
+              key: "prep",
+              label: "面试冲刺包",
+              children: (
+                <InterviewPrepPackTab
+                  job={job}
+                  prepPack={prepPack}
+                  targetRound={targetRound}
+                  onTargetRoundChange={setTargetRound}
+                  loading={prepLoading}
+                  aiConfigured={aiConfigured}
+                  llmConfigured={llmConfigured}
+                  onConfigureAi={onConfigureAi}
+                  onGenerate={() => void handleGeneratePrepPack()}
+                  onCopyText={handleCopyText}
+                />
+              ),
             },
           ]}
         />
-      ) : (
-        <div style={{ textAlign: "center", padding: "120px 0" }}>
-          <Empty description="暂未进行分析，点击右上角按钮开始" />
-        </div>
       )}
     </div>
   );
@@ -341,94 +601,349 @@ const OverviewTab = ({
 const detailTextStyle = {
   whiteSpace: "pre-wrap" as const,
   overflowWrap: "anywhere" as const,
-  lineHeight: 1.8,
+  lineHeight: 1.75,
 };
 
 const SkillMatrixTab = ({ a }: { a: InterviewJobAnalysis }) => {
-  const [selected, setSelected] = useState<SkillEvidence | null>(null);
+  const allKeys = useMemo(
+    () => a.skill_matrix.map((_, idx) => String(idx)),
+    [a.skill_matrix],
+  );
+  const [activeKeys, setActiveKeys] = useState<string[]>([]);
+
+  useEffect(() => {
+    setActiveKeys([]);
+  }, [a.job_id, a.analyzed_at]);
+
+  if (a.skill_matrix.length === 0) {
+    return <Empty description="暂无技能匹配数据" />;
+  }
+
+  const allExpanded = activeKeys.length === allKeys.length;
 
   return (
-    <div>
-      {a.skill_matrix.length > 0 ? (
-        <>
-          <Table
-            size="small"
-            pagination={false}
-            dataSource={a.skill_matrix}
-            rowKey={(_, i) => String(i)}
-            onRow={(record) => ({
-              onClick: () => setSelected(record),
-              style: { cursor: "pointer" },
-            })}
-            columns={[
-              { title: "JD 要求", dataIndex: "requirement", ellipsis: true, width: "26%" },
-              { title: "简历证据", dataIndex: "resume_evidence", ellipsis: true, width: "28%" },
-              { title: "差距", dataIndex: "gap", ellipsis: true, width: "20%" },
-              { title: "补强建议", dataIndex: "prep_action", ellipsis: true, width: "26%" },
-            ]}
-          />
-          <Modal
-            title="技能匹配详情"
-            open={selected !== null}
-            onCancel={() => setSelected(null)}
-            footer={null}
-            width={760}
-          >
-            {selected && (
-              <Descriptions column={1} bordered size="small">
-                <Descriptions.Item label="JD 要求"><div style={detailTextStyle}>{selected.requirement}</div></Descriptions.Item>
-                <Descriptions.Item label="简历证据"><div style={detailTextStyle}>{selected.resume_evidence}</div></Descriptions.Item>
-                <Descriptions.Item label="差距"><div style={detailTextStyle}>{selected.gap}</div></Descriptions.Item>
-                <Descriptions.Item label="补强建议"><div style={detailTextStyle}>{selected.prep_action}</div></Descriptions.Item>
-              </Descriptions>
-            )}
-          </Modal>
-        </>
-      ) : (
-        <Empty description="暂无技能匹配数据" />
-      )}
+    <div className="analysis-inline-list">
+      <div className="analysis-inline-toolbar">
+        <Button
+          size="small"
+          type="link"
+          style={{ padding: 0 }}
+          onClick={() => setActiveKeys(allExpanded ? [] : allKeys)}
+        >
+          {allExpanded ? "全部收起" : "全部展开"}
+        </Button>
+      </div>
+      <Collapse
+        size="small"
+        activeKey={activeKeys}
+        onChange={(keys) =>
+          setActiveKeys(Array.isArray(keys) ? keys.map(String) : [String(keys)])
+        }
+        items={a.skill_matrix.map((item, idx) => ({
+          key: String(idx),
+          label: (
+            <div className="analysis-collapse-head">
+              <Typography.Text strong className="analysis-collapse-title">
+                {item.requirement}
+              </Typography.Text>
+              {item.gap?.trim() && (
+                <Typography.Text type="secondary" ellipsis className="analysis-collapse-preview">
+                  {item.gap}
+                </Typography.Text>
+              )}
+            </div>
+          ),
+          children: (
+            <div className="analysis-detail-grid">
+              <div className="analysis-detail-row">
+                <span className="analysis-detail-label">JD 要求</span>
+                <div style={detailTextStyle}>{item.requirement}</div>
+              </div>
+              <div className="analysis-detail-row">
+                <span className="analysis-detail-label">简历证据</span>
+                <div style={detailTextStyle}>{item.resume_evidence || "-"}</div>
+              </div>
+              <div className="analysis-detail-row">
+                <span className="analysis-detail-label">差距</span>
+                <div style={detailTextStyle}>{item.gap || "-"}</div>
+              </div>
+              <div className="analysis-detail-row">
+                <span className="analysis-detail-label">补强建议</span>
+                <div style={detailTextStyle}>{item.prep_action || "-"}</div>
+              </div>
+            </div>
+          ),
+        }))}
+      />
     </div>
   );
 };
 
 const InterviewQuestionsTab = ({ a }: { a: InterviewJobAnalysis }) => {
-  const [selected, setSelected] = useState<InterviewQuestion | null>(null);
+  const allKeys = useMemo(
+    () => a.likely_questions.map((_, idx) => String(idx)),
+    [a.likely_questions],
+  );
+  const [activeKeys, setActiveKeys] = useState<string[]>([]);
+
+  useEffect(() => {
+    setActiveKeys([]);
+  }, [a.job_id, a.analyzed_at]);
+
+  if (a.likely_questions.length === 0) {
+    return <Empty description="暂无面试问题预测" />;
+  }
+
+  const allExpanded = activeKeys.length === allKeys.length;
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-      {a.likely_questions.length > 0 ? (
-        <>
-          {a.likely_questions.map((q, i) => (
-            // 问题本身可能很长，放进 title 会被压成一行；这里统一在正文里排版
-            <Card key={i} size="small" hoverable onClick={() => setSelected(q)}>
-              <div style={{ display: "flex", alignItems: "flex-start", gap: 8 }}>
-                <Tag style={{ margin: 0, flexShrink: 0 }}>{q.category}</Tag>
-                <Typography.Text strong style={{ lineHeight: 1.7 }}>{q.question}</Typography.Text>
-              </div>
-              <Typography.Text type="secondary" style={{ display: "block", marginTop: 8 }}>
-                提问意图：{q.why}
+    <div className="analysis-inline-list">
+      <div className="analysis-inline-toolbar">
+        <Button
+          size="small"
+          type="link"
+          style={{ padding: 0 }}
+          onClick={() => setActiveKeys(allExpanded ? [] : allKeys)}
+        >
+          {allExpanded ? "全部收起" : "全部展开"}
+        </Button>
+      </div>
+      <Collapse
+        size="small"
+        activeKey={activeKeys}
+        onChange={(keys) =>
+          setActiveKeys(Array.isArray(keys) ? keys.map(String) : [String(keys)])
+        }
+        items={a.likely_questions.map((q, idx) => ({
+          key: String(idx),
+          label: (
+            <div style={{ display: "flex", alignItems: "flex-start", gap: 8 }}>
+              <Tag style={{ margin: 0, flexShrink: 0 }}>{q.category}</Tag>
+              <Typography.Text strong style={{ lineHeight: 1.6 }}>
+                {q.question}
               </Typography.Text>
-              <div style={{ marginTop: 4, lineHeight: 1.9 }}>{q.answer_outline}</div>
-            </Card>
-          ))}
-          <Modal
-            title={<Space><Tag>{selected?.category}</Tag><span>面试问题详情</span></Space>}
-            open={selected !== null}
-            onCancel={() => setSelected(null)}
-            footer={null}
-            width={760}
+            </div>
+          ),
+          children: (
+            <div className="analysis-detail-grid">
+              <div className="analysis-detail-row">
+                <span className="analysis-detail-label">提问意图</span>
+                <div style={detailTextStyle}>{q.why}</div>
+              </div>
+              <div className="analysis-detail-row">
+                <span className="analysis-detail-label">回答思路</span>
+                <div style={detailTextStyle}>{q.answer_outline}</div>
+              </div>
+            </div>
+          ),
+        }))}
+      />
+    </div>
+  );
+};
+
+const InterviewPrepPackTab = ({
+  job,
+  prepPack,
+  targetRound,
+  onTargetRoundChange,
+  loading,
+  aiConfigured,
+  llmConfigured,
+  onConfigureAi,
+  onGenerate,
+  onCopyText,
+}: {
+  job: JobDetail;
+  prepPack: InterviewPrepPack | null;
+  targetRound: string;
+  onTargetRoundChange: (round: string) => void;
+  loading: boolean;
+  aiConfigured: boolean;
+  llmConfigured: boolean;
+  onConfigureAi: () => void;
+  onGenerate: () => void;
+  onCopyText: (text: string, successLabel: string) => Promise<void>;
+}) => {
+  const [starActiveKeys, setStarActiveKeys] = useState<string[]>(["0"]);
+
+  useEffect(() => {
+    setStarActiveKeys(prepPack && prepPack.star_pitches.length > 0 ? ["0"] : []);
+  }, [prepPack]);
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+      <div className="prep-pack-toolbar">
+        <div className="prep-pack-controls">
+          <Select
+            size="small"
+            aria-label="目标轮次"
+            style={{ width: 108 }}
+            value={targetRound}
+            options={PREP_ROUND_OPTIONS}
+            onChange={onTargetRoundChange}
+          />
+          <AiFeatureGate active={aiConfigured} configured={llmConfigured} onConfigure={onConfigureAi}>
+            <Button
+              size="small"
+              type="primary"
+              icon={<ThunderboltOutlined />}
+              loading={loading}
+              onClick={onGenerate}
+            >
+              {prepPack ? "重新生成" : "生成冲刺包"}
+            </Button>
+          </AiFeatureGate>
+        </div>
+        {prepPack && (
+          <Button
+            size="small"
+            icon={<CopyOutlined />}
+            onClick={() =>
+              void onCopyText(formatPrepPackMarkdown(job, prepPack), "已复制冲刺包 Markdown")
+            }
           >
-            {selected && (
-              <Descriptions column={1} bordered size="small">
-                <Descriptions.Item label="预测问题"><div style={detailTextStyle}>{selected.question}</div></Descriptions.Item>
-                <Descriptions.Item label="提问意图"><div style={detailTextStyle}>{selected.why}</div></Descriptions.Item>
-                <Descriptions.Item label="回答思路"><div style={detailTextStyle}>{selected.answer_outline}</div></Descriptions.Item>
-              </Descriptions>
-            )}
-          </Modal>
-        </>
+            复制冲刺包 Markdown
+          </Button>
+        )}
+      </div>
+
+      {!prepPack ? (
+        <div style={{ textAlign: "center", padding: "64px 0" }}>
+          <Empty description="选择目标轮次后生成专属面试冲刺包" />
+        </div>
       ) : (
-        <Empty description="暂无面试问题预测" />
+        <>
+          <div className="prep-pack-meta">
+            <Tag color="purple" style={{ margin: 0 }}>
+              {prepPack.target_round}
+            </Tag>
+            {prepPack.prior_round_feedback_used && (
+              <Tag color="blue" style={{ margin: 0 }}>
+                已结合历史轮次复盘
+              </Tag>
+            )}
+            {prepPack.generated_at && (
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                {prepPack.generated_at}
+              </Typography.Text>
+            )}
+          </div>
+
+          {prepPack.resume_tailor_diffs.length > 0 && (
+            <Card size="small" title={<Typography.Text strong>简历改写建议</Typography.Text>}>
+              <div className="prep-diff-list">
+                {prepPack.resume_tailor_diffs.map((diff, idx) => (
+                  <div className="prep-diff-card" key={`${diff.section}-${idx}`}>
+                    <div className="prep-diff-head">
+                      <Typography.Text strong>{diff.section}</Typography.Text>
+                      <Button
+                        size="small"
+                        type="text"
+                        icon={<CopyOutlined />}
+                        onClick={() => void onCopyText(diff.after, "已复制改写建议")}
+                      >
+                        复制改写
+                      </Button>
+                    </div>
+                    <div className="prep-diff-block is-before">
+                      <span className="prep-diff-tag">原文</span>
+                      <div style={detailTextStyle}>{diff.before}</div>
+                    </div>
+                    <div className="prep-diff-block is-after">
+                      <span className="prep-diff-tag">建议改写</span>
+                      <div style={detailTextStyle}>{diff.after}</div>
+                    </div>
+                    {diff.rationale && (
+                      <div className="prep-diff-rationale">{diff.rationale}</div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </Card>
+          )}
+
+          {prepPack.star_pitches.length > 0 && (
+            <Card size="small" title={<Typography.Text strong>2 分钟 STAR 项目话术</Typography.Text>}>
+              <Collapse
+                size="small"
+                activeKey={starActiveKeys}
+                onChange={(keys) =>
+                  setStarActiveKeys(Array.isArray(keys) ? keys.map(String) : [String(keys)])
+                }
+                items={prepPack.star_pitches.map((pitch, idx) => ({
+                  key: String(idx),
+                  label: (
+                    <div className="prep-star-head">
+                      <Typography.Text strong>{pitch.topic}</Typography.Text>
+                      <Button
+                        size="small"
+                        type="text"
+                        icon={<CopyOutlined />}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          void onCopyText(pitch.pitch_2min, "已复制口述稿");
+                        }}
+                      >
+                        复制口述稿
+                      </Button>
+                    </div>
+                  ),
+                  children: (
+                    <div className="analysis-detail-grid">
+                      <div className="analysis-detail-row">
+                        <span className="analysis-detail-label">S · 情境</span>
+                        <div style={detailTextStyle}>{pitch.situation}</div>
+                      </div>
+                      <div className="analysis-detail-row">
+                        <span className="analysis-detail-label">T · 任务</span>
+                        <div style={detailTextStyle}>{pitch.task}</div>
+                      </div>
+                      <div className="analysis-detail-row">
+                        <span className="analysis-detail-label">A · 行动</span>
+                        <div style={detailTextStyle}>{pitch.action}</div>
+                      </div>
+                      <div className="analysis-detail-row">
+                        <span className="analysis-detail-label">R · 结果</span>
+                        <div style={detailTextStyle}>{pitch.result}</div>
+                      </div>
+                      <div className="prep-star-script">
+                        <span className="analysis-detail-label">2 分钟口述稿</span>
+                        <div style={detailTextStyle}>{pitch.pitch_2min}</div>
+                      </div>
+                    </div>
+                  ),
+                }))}
+              />
+            </Card>
+          )}
+
+          {prepPack.salary_anchor?.trim() && (
+            <Card size="small" title={<Typography.Text strong>谈薪锚点</Typography.Text>}>
+              <div style={detailTextStyle}>{prepPack.salary_anchor}</div>
+            </Card>
+          )}
+
+          {prepPack.next_round_focus.length > 0 && (
+            <Card size="small" title={<Typography.Text strong>本轮重点考察</Typography.Text>}>
+              <ul style={bulletListStyle}>
+                {prepPack.next_round_focus.map((item, idx) => (
+                  <li key={idx}>{item}</li>
+                ))}
+              </ul>
+            </Card>
+          )}
+
+          {prepPack.interviewer_questions.length > 0 && (
+            <Card size="small" title={<Typography.Text strong>建议反问面试官</Typography.Text>}>
+              <ul style={bulletListStyle}>
+                {prepPack.interviewer_questions.map((item, idx) => (
+                  <li key={idx}>{item}</li>
+                ))}
+              </ul>
+            </Card>
+          )}
+        </>
       )}
     </div>
   );

@@ -10,6 +10,7 @@ pub mod job_description;
 pub mod llm;
 pub mod logger;
 pub mod notification;
+pub mod reminder;
 pub mod rpa;
 pub mod storage;
 pub mod task;
@@ -39,6 +40,7 @@ pub fn run() {
             notification::init_app_handle(handle.clone());
             logger::init(&handle).map_err(|e| e.to_string())?;
             dao::init(&data_dir).map_err(|e| e.to_string())?;
+            reminder::start_scheduler(handle.clone());
             tray::setup_tray(app).map_err(|e| e.to_string())?;
             tray::refresh_tray_status(&handle);
             Ok(())
@@ -84,6 +86,10 @@ pub fn run() {
             command::job::job_description_view,
             command::job::chat_messages_by_job,
             command::job::draft_followup_message,
+            command::job::job_generate_interview_prep,
+            command::job::job_batch_update_stage,
+            command::job::job_archive_stale,
+            command::job::job_batch_blacklist_companies,
             command::manual_review::manual_review_list,
             command::manual_review::manual_review_resolve,
             command::manual_review::manual_review_clear,
@@ -93,6 +99,7 @@ pub fn run() {
             command::llm::generate_job_filter_rules,
             command::llm::parse_job_keyword_filters,
             command::notification::test_notification_webhook,
+            reminder::send_daily_digest_now,
             command::llm_provider::get_llm_credential_status,
             command::llm_provider::set_llm_api_key,
             command::llm_provider::clear_llm_api_key,

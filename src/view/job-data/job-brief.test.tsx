@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(), isTauri: () => false }));
 
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
@@ -329,5 +329,177 @@ describe("JobBrief", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /AI 系统架构师/ }));
     expect(onSelectJob).toHaveBeenCalledWith("liepin:9001");
+  });
+
+  it("当存在 extracted_interview_hint 且面试时间为空时，一键填入面试时间与会议链接并持久化", async () => {
+    vi.mocked(invoke).mockClear();
+    const onJobUpdated = vi.fn();
+    vi.mocked(invoke).mockImplementation(async (command) =>
+      command === "job_update"
+        ? { success: true, data: null, error: null }
+        : { success: true, data: described(), error: null },
+    );
+
+    render(
+      <JobBrief
+        job={{
+          ...baseJob,
+          interview_at: null,
+          extracted_interview_hint: {
+            suggested_time: "2026-12-08 14:30",
+            meeting_link: "https://meeting.tencent.com/dm/abc123",
+            source_excerpt: "约在 2026-12-08 14:30 腾讯会议一面",
+          },
+        }}
+        onJobUpdated={onJobUpdated}
+      />,
+    );
+
+    expect(screen.getByText("识别到约面 · 2026-12-08 14:30")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "填入面试时间" }));
+
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith(
+        "job_update",
+        expect.objectContaining({
+          id: baseJob.id,
+          job: expect.objectContaining({
+            interview_at: "2026-12-08 14:30",
+            interview_rounds: expect.arrayContaining([
+              expect.objectContaining({
+                round_name: "一面",
+                meeting_link: "https://meeting.tencent.com/dm/abc123",
+              }),
+            ]),
+          }),
+        }),
+      ),
+    );
+    expect(onJobUpdated).toHaveBeenCalled();
+    expect(screen.queryByText(/识别到约面/)).not.toBeInTheDocument();
+  });
+
+  it("快捷备注模板按钮向既有备注末尾追加结构化骨架而不覆盖原内容", () => {
+    mockDescription(described());
+    render(<JobBrief job={{ ...baseJob, notes: "HR 强调看重分布式落地经验" }} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "一面复盘" }));
+    fireEvent.click(screen.getByRole("button", { name: "反问清单" }));
+
+    const textarea = screen.getByPlaceholderText(
+      "记录一面/二面复盘、面试官关注点、薪资期望或薪资包对比...",
+    ) as HTMLTextAreaElement;
+    expect(textarea.value).toContain("HR 强调看重分布式落地经验");
+    expect(textarea.value).toContain("### 一面复盘");
+    expect(textarea.value).toContain("### 反问清单");
+  });
+
+  it("支持多轮面试记录新增、编辑、打开会议链接与删除并通过 job_update 保存", async () => {
+    vi.mocked(invoke).mockClear();
+    const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
+    vi.mocked(invoke).mockImplementation(async (command) =>
+      command === "job_update"
+        ? { success: true, data: null, error: null }
+        : { success: true, data: described(), error: null },
+    );
+
+    render(
+      <JobBrief
+        job={{
+          ...baseJob,
+          pipeline_stage: "interviewing",
+        }}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /添加面试轮次/ }));
+
+    fireEvent.change(screen.getByLabelText("轮次时间"), {
+      target: { value: "2026-12-10 15:00" },
+    });
+    fireEvent.change(screen.getByLabelText("面试官"), {
+      target: { value: "李总监" },
+    });
+    fireEvent.change(screen.getByLabelText("会议链接"), {
+      target: { value: "https://meeting.tencent.com/dm/xyz999" },
+    });
+    fireEvent.change(screen.getByLabelText("轮次复盘"), {
+      target: { value: "深挖了异步调度与容错" },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /进入会议/ }));
+    expect(openSpy).toHaveBeenCalledWith(
+      "https://meeting.tencent.com/dm/xyz999",
+      "_blank",
+      "noopener,noreferrer",
+    );
+    openSpy.mockRestore();
+
+    fireEvent.click(screen.getByRole("button", { name: /保存进度/ }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith(
+        "job_update",
+        expect.objectContaining({
+          id: baseJob.id,
+          job: expect.objectContaining({
+            interview_rounds: [
+              expect.objectContaining({
+                round_name: "一面",
+                scheduled_at: "2026-12-10 15:00",
+                interviewer: "李总监",
+                meeting_link: "https://meeting.tencent.com/dm/xyz999",
+                notes: "深挖了异步调度与容错",
+              }),
+            ],
+          }),
+        }),
+      ),
+    );
+  });
+
+  it("Offer 阶段展示 Offer 对比面板并实时计算预估年包且自动持久化", async () => {
+    vi.mocked(invoke).mockClear();
+    vi.mocked(invoke).mockImplementation(async (command) =>
+      command === "job_update"
+        ? { success: true, data: null, error: null }
+        : { success: true, data: described(), error: null },
+    );
+
+    render(
+      <JobBrief
+        job={{
+          ...baseJob,
+          pipeline_stage: "offer",
+        }}
+      />,
+    );
+
+    expect(screen.getByText("Offer 对比")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("月薪"), { target: { value: "30" } });
+    fireEvent.change(screen.getByLabelText("薪资月数"), { target: { value: "16" } });
+    fireEvent.change(screen.getByLabelText("年终奖"), { target: { value: "2-4 个月绩效" } });
+    fireEvent.change(screen.getByLabelText("截止日期"), { target: { value: "2026-12-20" } });
+
+    await waitFor(() =>
+      expect(screen.getByText("预估年包 48.0 万")).toBeInTheDocument(),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /保存进度/ }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith(
+        "job_update",
+        expect.objectContaining({
+          id: baseJob.id,
+          job: expect.objectContaining({
+            offer_package: expect.objectContaining({
+              base_monthly_k: 30,
+              months: 16,
+              bonus_note: "2-4 个月绩效",
+              deadline: "2026-12-20",
+            }),
+          }),
+        }),
+      ),
+    );
   });
 });

@@ -1,6 +1,9 @@
 use crate::command::base::CommandResult;
 use crate::config;
-use crate::dao::model::{ChatMessageRecord, InterviewJobAnalysis, JobDetail, JobPipelineStage};
+use crate::dao::model::{
+    ChatMessageRecord, InterviewJobAnalysis, InterviewPrepPack, InterviewRound, JobDetail,
+    JobPipelineStage,
+};
 use crate::dao::sync_state_dao::{self, PlatformSyncMeta, SyncedJobSignal};
 use crate::dao::{
     analysis_dao, auto_reply_log_dao, chat_message_dao, job_detail_dao, manual_review_dao,
@@ -8,8 +11,10 @@ use crate::dao::{
 };
 use crate::job_description::ParsedJobDescription;
 use chrono::{Duration, Local, NaiveDate, NaiveDateTime, TimeZone};
-use serde::Serialize;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 fn validate_job_source_url(raw: &str) -> anyhow::Result<String> {
     let valid = crate::command::base::validate_external_url(raw)
@@ -80,6 +85,14 @@ pub struct CompanyReplyStats {
     pub reply_rate: f64,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedInterviewHint {
+    pub suggested_time: String,
+    #[serde(default)]
+    pub meeting_link: Option<String>,
+    pub source_excerpt: String,
+}
+
 #[derive(Debug, Serialize)]
 pub struct JobListItem {
     #[serde(flatten)]
@@ -100,6 +113,9 @@ pub struct JobListItem {
     pub cross_platform_siblings: Vec<CrossPlatformSibling>,
     /// 同法定实体公司的回复统计（>=2 个岗位时零成本生成）
     pub company_reply_stats: Option<CompanyReplyStats>,
+    /// 从招聘方约面消息中零成本提取的面试时间与会议链接建议（仅在未填写 interview_at 时生成）
+    #[serde(default)]
+    pub extracted_interview_hint: Option<ExtractedInterviewHint>,
 }
 
 pub(crate) fn is_explicit_rejection(text: &str) -> bool {
@@ -159,6 +175,10 @@ pub(crate) fn is_interview_invite(text: &str) -> bool {
         "面试链接",
         "视频面试",
         "线下面试",
+        "线上面试",
+        "电话面试",
+        "现场面试",
+        "技术面试",
         "一面时间",
         "腾讯会议",
         "飞书会议",
@@ -170,9 +190,453 @@ pub(crate) fn is_interview_invite(text: &str) -> bool {
         "面试可以吗",
     ];
 
-    INTERVIEW_PHRASES
+    if INTERVIEW_PHRASES
         .iter()
         .any(|phrase| normalized.contains(phrase))
+    {
+        return true;
+    }
+
+    (normalized.contains("邀请您参加") || normalized.contains("邀请你参加"))
+        && ["面试", "一面", "二面", "三面", "初面", "复试", "终面"]
+            .iter()
+            .any(|token| normalized.contains(token))
+}
+
+const MEETING_LINK_HOSTS: &[&str] = &[
+    "meeting.tencent.com",
+    "wemeet.qq.com",
+    "vc.feishu.cn",
+    "meetings.feishu.cn",
+    "meeting.dingtalk.com",
+    "zoom.us",
+    "teams.microsoft.com",
+    "meet.google.com",
+    "voovmeeting.com",
+    "meeting.huaweicloud.com",
+    "meeting.163.com",
+];
+
+const MEETING_TEXT_INDICATORS: &[&str] = &[
+    "meeting.tencent.com",
+    "wemeet.qq.com",
+    "vc.feishu.cn",
+    "meetings.feishu.cn",
+    "meeting.dingtalk.com",
+    "zoom.us",
+    "teams.microsoft.com",
+    "meet.google.com",
+    "voovmeeting.com",
+    "腾讯会议",
+    "飞书会议",
+    "钉钉会议",
+];
+
+fn contains_meeting_indicator(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    MEETING_TEXT_INDICATORS
+        .iter()
+        .any(|indicator| lower.contains(indicator))
+}
+
+fn is_known_meeting_host(host: &str) -> bool {
+    let host_lower = host.to_ascii_lowercase();
+    MEETING_LINK_HOSTS
+        .iter()
+        .any(|domain| host_lower == *domain || host_lower.ends_with(&format!(".{domain}")))
+}
+
+fn url_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"https?://[^\s<>"'（）【】《》「」『』，。、；：！？]+"#)
+            .expect("valid meeting url regex")
+    })
+}
+
+fn strip_urls(text: &str) -> String {
+    url_regex().replace_all(text, " ").into_owned()
+}
+
+fn extract_meeting_link(text: &str, allow_generic_http: bool) -> Option<String> {
+    let mut fallback: Option<String> = None;
+    for matched in url_regex().find_iter(text) {
+        let trimmed = matched.as_str().trim_end_matches(|ch: char| {
+            matches!(
+                ch,
+                '.' | ','
+                    | ';'
+                    | ':'
+                    | '!'
+                    | '?'
+                    | ')'
+                    | ']'
+                    | '}'
+                    | '"'
+                    | '\''
+                    | '>'
+                    | '。'
+                    | '，'
+                    | '、'
+                    | '；'
+                    | '：'
+                    | '！'
+                    | '？'
+                    | '）'
+                    | '】'
+                    | '》'
+                    | '」'
+                    | '”'
+                    | '’'
+            )
+        });
+        let Ok(valid) = crate::command::base::validate_external_url(trimmed) else {
+            continue;
+        };
+        let Ok(parsed) = reqwest::Url::parse(&valid) else {
+            continue;
+        };
+        if parsed.host_str().is_some_and(is_known_meeting_host) {
+            return Some(valid);
+        }
+        if allow_generic_http && fallback.is_none() {
+            fallback = Some(valid);
+        }
+    }
+    fallback
+}
+
+fn parse_cn_or_arabic_hour(raw: &str) -> Option<u32> {
+    if let Ok(n) = raw.parse::<u32>() {
+        return (n <= 23).then_some(n);
+    }
+    match raw {
+        "零" | "〇" => Some(0),
+        "一" => Some(1),
+        "二" | "两" => Some(2),
+        "三" => Some(3),
+        "四" => Some(4),
+        "五" => Some(5),
+        "六" => Some(6),
+        "七" => Some(7),
+        "八" => Some(8),
+        "九" => Some(9),
+        "十" => Some(10),
+        "十一" => Some(11),
+        "十二" => Some(12),
+        _ => None,
+    }
+}
+
+fn apply_cn_meridiem(hour: u32, meridiem: Option<&str>) -> Option<u32> {
+    let adjusted = match meridiem.unwrap_or("") {
+        "下午" | "傍晚" | "晚上" | "晚间" | "晚" => {
+            if (1..=11).contains(&hour) {
+                hour + 12
+            } else {
+                hour
+            }
+        }
+        "中午" => {
+            if (1..=5).contains(&hour) {
+                hour + 12
+            } else {
+                hour
+            }
+        }
+        "凌晨" => {
+            if hour == 12 {
+                0
+            } else {
+                hour
+            }
+        }
+        _ => hour,
+    };
+    (adjusted <= 23).then_some(adjusted)
+}
+
+fn parse_time_captures(caps: &regex::Captures<'_>) -> Option<(u32, u32, usize)> {
+    let meridiem = caps.name("meridiem").map(|m| m.as_str());
+    if let (Some(ch), Some(cm)) = (caps.name("ch"), caps.name("cm")) {
+        let hour = ch.as_str().parse::<u32>().ok()?;
+        let minute = cm.as_str().parse::<u32>().ok()?;
+        if minute > 59 {
+            return None;
+        }
+        let hour = apply_cn_meridiem(hour, meridiem)?;
+        let start = caps.name("meridiem").map_or(ch.start(), |m| m.start());
+        return Some((hour, minute, start));
+    }
+    if let Some(zh) = caps.name("zh") {
+        let hour = parse_cn_or_arabic_hour(zh.as_str())?;
+        let minute = if caps.name("half").is_some() {
+            30
+        } else if caps.name("q1").is_some() {
+            15
+        } else if caps.name("q3").is_some() {
+            45
+        } else if let Some(zm) = caps.name("zm") {
+            let value = zm.as_str().parse::<u32>().ok()?;
+            if value > 59 {
+                return None;
+            }
+            value
+        } else {
+            0
+        };
+        let hour = apply_cn_meridiem(hour, meridiem)?;
+        let start = caps.name("meridiem").map_or(zh.start(), |m| m.start());
+        return Some((hour, minute, start));
+    }
+    None
+}
+
+fn is_valid_calendar_day(year: Option<i32>, month: u32, day: u32) -> bool {
+    if !(1..=12).contains(&month) || day == 0 {
+        return false;
+    }
+    if let Some(y) = year {
+        return (2020..=2100).contains(&y) && NaiveDate::from_ymd_opt(y, month, day).is_some();
+    }
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => 29,
+        _ => return false,
+    };
+    day <= max_day
+}
+
+fn extract_interview_time(text: &str) -> Option<String> {
+    let cleaned = strip_urls(text);
+
+    static FULL_DATE_RE: OnceLock<Regex> = OnceLock::new();
+    let full_date_re = FULL_DATE_RE.get_or_init(|| {
+        Regex::new(
+            r"(?P<year>20\d{2})[-/.年](?P<month>\d{1,2})[-/.月](?P<day>\d{1,2})[日号]?(?:\s*[（(]?(?:星期|礼拜|周)[一二三四五六日天][）)]?)?[T\s]*(?:(?P<meridiem>凌晨|早上|早晨|早|上午|中午|下午|傍晚|晚上|晚间|晚)\s*)?(?:(?P<ch>\d{1,2})[:：](?P<cm>\d{2})(?:[:：]\d{2})?|(?P<zh>\d{1,2}|十二|十一|十|[一二两三四五六七八九])[点时](?:(?P<half>半)|(?P<q1>一刻)|(?P<q3>三刻)|(?P<zm>\d{1,2})分?)?)",
+        )
+        .expect("valid full date regex")
+    });
+    for caps in full_date_re.captures_iter(&cleaned) {
+        let Some(day_match) = caps.name("day") else {
+            continue;
+        };
+        let Some((hour, minute, time_start)) = parse_time_captures(&caps) else {
+            continue;
+        };
+        if time_start <= day_match.end() {
+            continue;
+        }
+        let year = caps["year"].parse::<i32>().ok()?;
+        let month = caps["month"].parse::<u32>().ok()?;
+        let day = day_match.as_str().parse::<u32>().ok()?;
+        if is_valid_calendar_day(Some(year), month, day) {
+            return Some(format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}"));
+        }
+    }
+
+    static CN_MONTH_DAY_RE: OnceLock<Regex> = OnceLock::new();
+    let cn_month_day_re = CN_MONTH_DAY_RE.get_or_init(|| {
+        Regex::new(
+            r"(?P<month>\d{1,2})月(?P<day>\d{1,2})[日号]?(?:\s*[（(]?(?:星期|礼拜|周)[一二三四五六日天][）)]?)?\s*(?:(?P<meridiem>凌晨|早上|早晨|早|上午|中午|下午|傍晚|晚上|晚间|晚)\s*)?(?:(?P<ch>\d{1,2})[:：](?P<cm>\d{2})(?:[:：]\d{2})?|(?P<zh>\d{1,2}|十二|十一|十|[一二两三四五六七八九])[点时](?:(?P<half>半)|(?P<q1>一刻)|(?P<q3>三刻)|(?P<zm>\d{1,2})分?)?)",
+        )
+        .expect("valid cn month day regex")
+    });
+    for caps in cn_month_day_re.captures_iter(&cleaned) {
+        let Some(day_match) = caps.name("day") else {
+            continue;
+        };
+        let Some((hour, minute, time_start)) = parse_time_captures(&caps) else {
+            continue;
+        };
+        if time_start <= day_match.end() {
+            continue;
+        }
+        let month = caps["month"].parse::<u32>().ok()?;
+        let day = day_match.as_str().parse::<u32>().ok()?;
+        if is_valid_calendar_day(None, month, day) {
+            return Some(format!("{month}月{day}日 {hour:02}:{minute:02}"));
+        }
+    }
+
+    static SHORT_NUMERIC_DATE_RE: OnceLock<Regex> = OnceLock::new();
+    let short_numeric_date_re = SHORT_NUMERIC_DATE_RE.get_or_init(|| {
+        Regex::new(
+            r"(?:^|[^\d/.-])(?P<month>\d{1,2})[-/](?P<day>\d{1,2})(?:\s*[（(]?(?:星期|礼拜|周)[一二三四五六日天][）)]?)?\s*(?:(?P<meridiem>凌晨|早上|早晨|早|上午|中午|下午|傍晚|晚上|晚间|晚)\s*)?(?:(?P<ch>\d{1,2})[:：](?P<cm>\d{2})(?:[:：]\d{2})?|(?P<zh>\d{1,2}|十二|十一|十|[一二两三四五六七八九])[点时](?:(?P<half>半)|(?P<q1>一刻)|(?P<q3>三刻)|(?P<zm>\d{1,2})分?)?)",
+        )
+        .expect("valid short numeric date regex")
+    });
+    for caps in short_numeric_date_re.captures_iter(&cleaned) {
+        let Some(day_match) = caps.name("day") else {
+            continue;
+        };
+        let Some((hour, minute, time_start)) = parse_time_captures(&caps) else {
+            continue;
+        };
+        if time_start <= day_match.end() {
+            continue;
+        }
+        let month = caps["month"].parse::<u32>().ok()?;
+        let day = day_match.as_str().parse::<u32>().ok()?;
+        if is_valid_calendar_day(None, month, day) {
+            return Some(format!("{month}月{day}日 {hour:02}:{minute:02}"));
+        }
+    }
+
+    static RELATIVE_DAY_RE: OnceLock<Regex> = OnceLock::new();
+    let relative_day_re = RELATIVE_DAY_RE.get_or_init(|| {
+        Regex::new(
+            r"(?P<rel>大后天|今天|今日|明天|明日|后天)(?:\s*[（(]?(?:星期|礼拜|周)[一二三四五六日天][）)]?)?\s*(?:(?P<meridiem>凌晨|早上|早晨|早|上午|中午|下午|傍晚|晚上|晚间|晚)\s*)?(?:(?P<ch>\d{1,2})[:：](?P<cm>\d{2})(?:[:：]\d{2})?|(?P<zh>\d{1,2}|十二|十一|十|[一二两三四五六七八九])[点时](?:(?P<half>半)|(?P<q1>一刻)|(?P<q3>三刻)|(?P<zm>\d{1,2})分?)?)",
+        )
+        .expect("valid relative day regex")
+    });
+    for caps in relative_day_re.captures_iter(&cleaned) {
+        let Some((hour, minute, _)) = parse_time_captures(&caps) else {
+            continue;
+        };
+        let rel = match &caps["rel"] {
+            "今日" => "今天",
+            "明日" => "明天",
+            other => other,
+        };
+        return Some(format!("{rel} {hour:02}:{minute:02}"));
+    }
+
+    static WEEKDAY_RE: OnceLock<Regex> = OnceLock::new();
+    let weekday_re = WEEKDAY_RE.get_or_init(|| {
+        Regex::new(
+            r"(?P<prefix>本|这|下)?(?:星期|礼拜|周)(?P<wd>[一二三四五六日天])\s*(?:(?P<meridiem>凌晨|早上|早晨|早|上午|中午|下午|傍晚|晚上|晚间|晚)\s*)?(?:(?P<ch>\d{1,2})[:：](?P<cm>\d{2})(?:[:：]\d{2})?|(?P<zh>\d{1,2}|十二|十一|十|[一二两三四五六七八九])[点时](?:(?P<half>半)|(?P<q1>一刻)|(?P<q3>三刻)|(?P<zm>\d{1,2})分?)?)",
+        )
+        .expect("valid weekday regex")
+    });
+    for caps in weekday_re.captures_iter(&cleaned) {
+        let Some((hour, minute, _)) = parse_time_captures(&caps) else {
+            continue;
+        };
+        let prefix = match caps.name("prefix").map(|m| m.as_str()) {
+            Some("这") => "本",
+            Some(p) => p,
+            None => "",
+        };
+        let wd = match &caps["wd"] {
+            "天" => "日",
+            other => other,
+        };
+        return Some(format!("{prefix}周{wd} {hour:02}:{minute:02}"));
+    }
+
+    static BARE_TIME_RE: OnceLock<Regex> = OnceLock::new();
+    let bare_time_re = BARE_TIME_RE.get_or_init(|| {
+        Regex::new(
+            r"(?:(?P<meridiem>凌晨|早上|早晨|早|上午|中午|下午|傍晚|晚上|晚间|晚)\s*(?:(?P<ch>\d{1,2})[:：](?P<cm>\d{2})(?:[:：]\d{2})?|(?P<zh>\d{1,2}|十二|十一|十|[一二两三四五六七八九])[点时](?:(?P<half>半)|(?P<q1>一刻)|(?P<q3>三刻)|(?P<zm>\d{1,2})分?)?)|(?:^|[^\d:])(?P<ch2>\d{1,2})[:：](?P<cm2>\d{2})(?:[:：]\d{2})?)",
+        )
+        .expect("valid bare time regex")
+    });
+    for caps in bare_time_re.captures_iter(&cleaned) {
+        if let Some((hour, minute, _)) = parse_time_captures(&caps) {
+            return Some(format!("{hour:02}:{minute:02}"));
+        }
+        if let (Some(ch2), Some(cm2)) = (caps.name("ch2"), caps.name("cm2")) {
+            if let (Ok(hour), Ok(minute)) =
+                (ch2.as_str().parse::<u32>(), cm2.as_str().parse::<u32>())
+            {
+                if hour <= 23 && minute <= 59 {
+                    return Some(format!("{hour:02}:{minute:02}"));
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn compact_excerpt(text: &str) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = collapsed.chars();
+    let excerpt: String = chars.by_ref().take(120).collect();
+    if chars.next().is_some() {
+        format!("{excerpt}…")
+    } else {
+        excerpt
+    }
+}
+
+pub(crate) fn extract_interview_hint_from_text(text: &str) -> Option<ExtractedInterviewHint> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || is_explicit_rejection(trimmed) {
+        return None;
+    }
+    let invite = is_interview_invite(trimmed);
+    let meeting_indicator = contains_meeting_indicator(trimmed);
+    if !invite && !meeting_indicator {
+        return None;
+    }
+
+    let meeting_link = extract_meeting_link(trimmed, invite);
+    let suggested_time = extract_interview_time(trimmed).unwrap_or_default();
+    if suggested_time.is_empty() && meeting_link.is_none() {
+        return None;
+    }
+
+    Some(ExtractedInterviewHint {
+        suggested_time,
+        meeting_link,
+        source_excerpt: compact_excerpt(trimmed),
+    })
+}
+
+/// 零 LLM 成本地从招聘方最新沟通消息中提取面试时间与会议链接。
+///
+/// 仅在存在明确约面话术或会议平台链接时触发；若最新招聘方消息已明确婉拒则返回 `None`。
+pub(crate) fn extract_interview_hint_from_messages(
+    messages: &[ChatMessageRecord],
+) -> Option<ExtractedInterviewHint> {
+    let mut incoming: Vec<&ChatMessageRecord> = messages
+        .iter()
+        .filter(|message| message.received && !message.text.trim().is_empty())
+        .collect();
+    if incoming.is_empty() {
+        return None;
+    }
+    incoming.sort_by(|left, right| (right.time, right.mid).cmp(&(left.time, left.mid)));
+
+    // 若招聘方最新消息已明确婉拒，不再提示历史约面信息
+    if is_explicit_rejection(&incoming[0].text) {
+        return None;
+    }
+
+    let mut primary: Option<ExtractedInterviewHint> = None;
+    for message in incoming.into_iter().take(10) {
+        if is_explicit_rejection(&message.text) {
+            break;
+        }
+        let Some(hint) = extract_interview_hint_from_text(&message.text) else {
+            continue;
+        };
+        match primary.as_mut() {
+            None => {
+                let complete = !hint.suggested_time.is_empty() && hint.meeting_link.is_some();
+                primary = Some(hint);
+                if complete {
+                    break;
+                }
+            }
+            Some(current) => {
+                if current.suggested_time.is_empty() && !hint.suggested_time.is_empty() {
+                    current.suggested_time = hint.suggested_time;
+                }
+                if current.meeting_link.is_none() && hint.meeting_link.is_some() {
+                    current.meeting_link = hint.meeting_link;
+                }
+                if !current.suggested_time.is_empty() && current.meeting_link.is_some() {
+                    break;
+                }
+            }
+        }
+    }
+
+    primary
 }
 
 fn stage_progress_rank(stage: JobPipelineStage) -> Option<u8> {
@@ -271,6 +735,7 @@ fn build_job_list_items_with_signals(
     let mut latest_interview_at: HashMap<String, (i64, i64)> = HashMap::new();
     let mut latest_received_ts_by_job_id: HashMap<String, i64> = HashMap::new();
     let mut latest_messages_by_job_id: HashMap<String, ChatMessageRecord> = HashMap::new();
+    let mut received_messages_by_job_id: HashMap<String, Vec<ChatMessageRecord>> = HashMap::new();
 
     for message in messages
         .into_iter()
@@ -278,6 +743,10 @@ fn build_job_list_items_with_signals(
     {
         if message.received {
             replied_job_ids.insert(message.job_id.clone());
+            received_messages_by_job_id
+                .entry(message.job_id.clone())
+                .or_default()
+                .push(message.clone());
             let key = (message.time, message.mid);
             latest_received_ts_by_job_id
                 .entry(message.job_id.clone())
@@ -403,6 +872,48 @@ fn build_job_list_items_with_signals(
 
             let platform_status_tag = signal.and_then(|s| s.platform_status_tag.clone());
             let canonical_company = crate::verify::normalize_company_name(&job.company_name);
+            let extracted_interview_hint = if job
+                .interview_at
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+                && communication_status != CommunicationStatus::Rejected
+                && !matches!(
+                    effective_stage,
+                    JobPipelineStage::Rejected | JobPipelineStage::Archived
+                )
+            {
+                let job_received = received_messages_by_job_id
+                    .get(&job.id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let msg_hint = extract_interview_hint_from_messages(job_received);
+                let signal_hint = signal_replied
+                    .then_some(signal_preview)
+                    .flatten()
+                    .and_then(extract_interview_hint_from_text);
+                let (primary, fallback) = if sig_ts > latest_received_msg_ts {
+                    (signal_hint, msg_hint)
+                } else {
+                    (msg_hint, signal_hint)
+                };
+                match (primary, fallback) {
+                    (Some(mut p), Some(f)) => {
+                        if p.suggested_time.is_empty() && !f.suggested_time.is_empty() {
+                            p.suggested_time = f.suggested_time;
+                        }
+                        if p.meeting_link.is_none() && f.meeting_link.is_some() {
+                            p.meeting_link = f.meeting_link;
+                        }
+                        Some(p)
+                    }
+                    (Some(p), None) => Some(p),
+                    (None, Some(f)) => Some(f),
+                    (None, None) => None,
+                }
+            } else {
+                None
+            };
 
             JobListItem {
                 job,
@@ -416,6 +927,7 @@ fn build_job_list_items_with_signals(
                 canonical_company,
                 cross_platform_siblings: Vec::new(),
                 company_reply_stats: None,
+                extracted_interview_hint,
             }
         })
         .collect::<Vec<_>>();
@@ -569,6 +1081,8 @@ mod communication_status_tests {
             pipeline_stage: None,
             notes: None,
             interview_at: None,
+            interview_rounds: Vec::new(),
+            offer_package: None,
             recruiter_active_time: None,
             pre_match_score: None,
             pre_match_reason: None,
@@ -1326,6 +1840,7 @@ mod communication_status_tests {
                     chat_context: String::new(),
                     raw_response: String::new(),
                     parse_error: None,
+                    prep_pack: None,
                 })
                 .unwrap();
             processed_jobs
@@ -1478,6 +1993,466 @@ mod communication_status_tests {
         assert_eq!(tencent_item.canonical_company, "腾讯");
         assert!(tencent_item.cross_platform_siblings.is_empty());
         assert!(tencent_item.company_reply_stats.is_none());
+    }
+
+    #[test]
+    fn interview_hint_extractor_parses_chinese_numeric_relative_dates_and_meeting_links() {
+        let cases = [
+            (
+                "您好，邀请您参加 2026-12-05 14:30 的视频面试，腾讯会议 https://meeting.tencent.com/dm/abc12345。",
+                "2026-12-05 14:30",
+                Some("https://meeting.tencent.com/dm/abc12345"),
+            ),
+            (
+                "您好，安排一面时间在 12月5日 下午2点半，方便吗？",
+                "12月5日 14:30",
+                None,
+            ),
+            (
+                "约一下面试：12/05 15:00 飞书会议 https://vc.feishu.cn/j/987654321）",
+                "12月5日 15:00",
+                Some("https://vc.feishu.cn/j/987654321"),
+            ),
+            (
+                "您好，明天下午2点半方便视频面试吗？",
+                "明天 14:30",
+                None,
+            ),
+            (
+                "发您腾讯会议链接，明天下午3点准时开始",
+                "明天 15:00",
+                None,
+            ),
+            (
+                "邀请你参加后天上午10:30的一轮技术面试",
+                "后天 10:30",
+                None,
+            ),
+            (
+                "咱们约个面试，本周四下午2点可以吗",
+                "本周四 14:00",
+                None,
+            ),
+            (
+                "安排初面：下周一 14:00 线上沟通",
+                "下周一 14:00",
+                None,
+            ),
+            (
+                "https://vc.feishu.cn/j/555666777",
+                "",
+                Some("https://vc.feishu.cn/j/555666777"),
+            ),
+        ];
+
+        for (text, expected_time, expected_link) in cases {
+            let msgs = vec![message("j-1", 1, true, text, 1_000)];
+            let hint = super::extract_interview_hint_from_messages(&msgs)
+                .unwrap_or_else(|| panic!("expected hint for: {text}"));
+            assert_eq!(hint.suggested_time, expected_time, "text: {text}");
+            assert_eq!(hint.meeting_link.as_deref(), expected_link, "text: {text}");
+            assert!(!hint.source_excerpt.is_empty());
+        }
+    }
+
+    #[test]
+    fn interview_hint_extractor_combines_adjacent_hr_messages_and_ignores_non_invites_and_unsafe_urls() {
+        // 两条相邻招聘方消息分别发送时间和腾讯会议链接，应合并提取
+        let combined = super::extract_interview_hint_from_messages(&[
+            message("j-1", 1, true, "您好，邀请您参加明天下午2点半的一面", 1_000),
+            message("j-1", 2, true, "会议链接：https://meeting.tencent.com/dm/xyz999", 2_000),
+        ])
+        .expect("should combine time and link from consecutive HR messages");
+        assert_eq!(combined.suggested_time, "明天 14:30");
+        assert_eq!(
+            combined.meeting_link.as_deref(),
+            Some("https://meeting.tencent.com/dm/xyz999")
+        );
+
+        // 非约面消息（即使包含时间或普通链接）返回 None
+        assert!(super::extract_interview_hint_from_messages(&[message(
+            "j-2",
+            1,
+            true,
+            "您好，明天下午3点前发一份最新简历看看，官网 https://example.com",
+            1_000,
+        )])
+        .is_none());
+
+        // 仅自己发送的消息返回 None
+        assert!(super::extract_interview_hint_from_messages(&[message(
+            "j-3",
+            1,
+            false,
+            "好的，我明天下午3点参加视频面试 https://meeting.tencent.com/dm/abc",
+            1_000,
+        )])
+        .is_none());
+
+        // 仅有约面话术但无具体时间与会议链接返回 None
+        assert!(super::extract_interview_hint_from_messages(&[message(
+            "j-4",
+            1,
+            true,
+            "您好，方便约一下面试吗？",
+            1_000,
+        )])
+        .is_none());
+
+        // 最新消息为明确婉拒时返回 None
+        assert!(super::extract_interview_hint_from_messages(&[
+            message("j-5", 1, true, "邀请您参加明天下午3点视频面试", 1_000),
+            message("j-5", 2, true, "不好意思，这个岗位已招满，暂不考虑", 2_000),
+        ])
+        .is_none());
+
+        // 非 http/https 链接会被过滤，绝不回传危险 scheme
+        let unsafe_url = super::extract_interview_hint_from_messages(&[message(
+            "j-6",
+            1,
+            true,
+            "邀请您参加面试 javascript:alert(1) file:///etc/passwd",
+            1_000,
+        )]);
+        assert!(unsafe_url.is_none());
+    }
+
+    #[test]
+    fn job_list_populates_extracted_interview_hint_only_when_interview_at_is_blank() {
+        let blank_job = job("j-need-hint");
+        let mut scheduled_job = job("j-already-set");
+        scheduled_job.interview_at = Some("2026-12-06 10:00".into());
+
+        let items = build_job_list_items(
+            vec![blank_job, scheduled_job],
+            vec![
+                message(
+                    "j-need-hint",
+                    1,
+                    true,
+                    "您好，邀请您参加12月5日 下午2点半视频面试 https://meeting.tencent.com/dm/room1",
+                    1_000,
+                ),
+                message(
+                    "j-already-set",
+                    2,
+                    true,
+                    "您好，邀请您参加明天下午3点视频面试 https://meeting.tencent.com/dm/room2",
+                    2_000,
+                ),
+            ],
+        );
+
+        let need_hint = items.iter().find(|i| i.job.id == "j-need-hint").unwrap();
+        let hint = need_hint
+            .extracted_interview_hint
+            .as_ref()
+            .expect("interview_at 为空时必须填充约面提示");
+        assert_eq!(hint.suggested_time, "12月5日 14:30");
+        assert_eq!(
+            hint.meeting_link.as_deref(),
+            Some("https://meeting.tencent.com/dm/room1")
+        );
+
+        let already_set = items.iter().find(|i| i.job.id == "j-already-set").unwrap();
+        assert!(
+            already_set.extracted_interview_hint.is_none(),
+            "已填写 interview_at 时不应重复提示"
+        );
+    }
+
+    #[test]
+    fn batch_update_stage_updates_jobs_and_records_company_rejection_history() {
+        use crate::dao::company_history_dao::CompanyHistoryRecord;
+        use crate::dao::store::JsonStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let jobs_store = JsonStore::<JobDetail>::new(dir.path(), "job_details.json").unwrap();
+        let history_store =
+            JsonStore::<CompanyHistoryRecord>::new(dir.path(), "company_history.json").unwrap();
+
+        let mut j1 = job("boss-r1");
+        j1.company_name = "北京字节跳动科技有限公司".into();
+        j1.title = "Rust 后端".into();
+        let mut j2 = job("liepin:r2");
+        j2.platform = "liepin".into();
+        j2.company_name = "星辰科技".into();
+        j2.title = "系统架构师".into();
+        let j3 = job("boss-keep");
+
+        jobs_store.insert(j1).unwrap();
+        jobs_store.insert(j2).unwrap();
+        jobs_store.insert(j3).unwrap();
+
+        let updated = super::batch_update_stage_in_stores(
+            &jobs_store,
+            &history_store,
+            &["boss-r1".into(), "liepin:r2".into(), "non-existent".into()],
+            super::JobPipelineStage::Rejected,
+            "2026-12-02 15:00:00",
+            1_760_000_000_000,
+        )
+        .unwrap();
+        assert_eq!(updated, 2);
+
+        let loaded_r1 = jobs_store.get_by_id("boss-r1").unwrap().unwrap();
+        assert_eq!(
+            loaded_r1.pipeline_stage,
+            Some(super::JobPipelineStage::Rejected)
+        );
+        assert_eq!(loaded_r1.updated_at, "2026-12-02 15:00:00");
+
+        let loaded_keep = jobs_store.get_by_id("boss-keep").unwrap().unwrap();
+        assert_eq!(loaded_keep.pipeline_stage, None);
+
+        let history = history_store.load_all().unwrap();
+        assert_eq!(history.len(), 2);
+        assert!(history
+            .iter()
+            .any(|rec| rec.job_id == "boss-r1" && rec.rejected_at == Some(1_760_000_000_000)));
+        assert!(history.iter().any(|rec| rec.job_id == "liepin:r2"
+            && rec.platform == "liepin"
+            && rec.rejected_at == Some(1_760_000_000_000)));
+    }
+
+    #[test]
+    fn archive_stale_archives_only_old_pending_and_applied_jobs_never_replied_or_interview() {
+        use crate::dao::store::JsonStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let jobs_store = JsonStore::<JobDetail>::new(dir.path(), "job_details.json").unwrap();
+        let now = super::parse_local_datetime("2026-12-02 15:00:00").unwrap();
+
+        let make = |id: &str, updated_at: &str| {
+            let mut j = job(id);
+            j.created_at = updated_at.into();
+            j.updated_at = updated_at.into();
+            j
+        };
+
+        // 1. 超过 14 天的 Pending（未回复）-> 应归档
+        let stale_pending = make("stale-pending", "2026-11-10 09:00:00");
+        // 2. 超过 14 天的 Applied（已发简历未回复）-> 应归档
+        let mut stale_applied = make("stale-applied", "2026-11-12 09:00:00");
+        stale_applied.is_send_resume = true;
+        stale_applied.pipeline_stage = Some(super::JobPipelineStage::Applied);
+        // 3. 仅 5 天前的 Pending -> 不应归档
+        let fresh_pending = make("fresh-pending", "2026-11-28 09:00:00");
+        // 4. 超过 20 天但已回复（is_reply=true）-> 绝不归档
+        let mut old_replied = make("old-replied", "2026-11-01 09:00:00");
+        old_replied.is_reply = true;
+        // 5. 超过 20 天、is_reply=false 但有招聘方消息 -> 绝不归档
+        let old_msg_replied = make("old-msg-replied", "2026-11-01 09:00:00");
+        // 6. 超过 20 天且在面试阶段 -> 绝不归档
+        let mut old_interview = make("old-interview", "2026-11-01 09:00:00");
+        old_interview.pipeline_stage = Some(super::JobPipelineStage::InterviewScheduled);
+        // 7. 超过 20 天但已填写 interview_at -> 绝不归档
+        let mut old_with_time = make("old-with-time", "2026-11-01 09:00:00");
+        old_with_time.interview_at = Some("2026-12-05 14:00".into());
+        // 8. 已经归档或婉拒 -> 绝不重复计数或改写
+        let mut already_rejected = make("already-rejected", "2026-11-01 09:00:00");
+        already_rejected.pipeline_stage = Some(super::JobPipelineStage::Rejected);
+        let mut already_archived = make("already-archived", "2026-11-01 09:00:00");
+        already_archived.pipeline_stage = Some(super::JobPipelineStage::Archived);
+
+        for item in [
+            stale_pending,
+            stale_applied,
+            fresh_pending,
+            old_replied,
+            old_msg_replied,
+            old_interview,
+            old_with_time,
+            already_rejected,
+            already_archived,
+        ] {
+            jobs_store.insert(item).unwrap();
+        }
+
+        let messages = vec![message("old-msg-replied", 1, true, "可以聊聊吗", 1_000)];
+        let archived_count = super::archive_stale_in_store(
+            &jobs_store,
+            &messages,
+            &std::collections::HashMap::new(),
+            Some(14),
+            now,
+        )
+        .unwrap();
+        assert_eq!(archived_count, 2);
+
+        assert_eq!(
+            jobs_store.get_by_id("stale-pending").unwrap().unwrap().pipeline_stage,
+            Some(super::JobPipelineStage::Archived)
+        );
+        assert_eq!(
+            jobs_store.get_by_id("stale-applied").unwrap().unwrap().pipeline_stage,
+            Some(super::JobPipelineStage::Archived)
+        );
+        assert_eq!(
+            jobs_store.get_by_id("fresh-pending").unwrap().unwrap().pipeline_stage,
+            None
+        );
+        assert_eq!(
+            jobs_store.get_by_id("old-replied").unwrap().unwrap().pipeline_stage,
+            None
+        );
+        assert_eq!(
+            jobs_store.get_by_id("old-msg-replied").unwrap().unwrap().pipeline_stage,
+            None
+        );
+        assert_eq!(
+            jobs_store.get_by_id("old-interview").unwrap().unwrap().pipeline_stage,
+            Some(super::JobPipelineStage::InterviewScheduled)
+        );
+        assert_eq!(
+            jobs_store.get_by_id("old-with-time").unwrap().unwrap().pipeline_stage,
+            None
+        );
+        assert_eq!(
+            jobs_store.get_by_id("already-rejected").unwrap().unwrap().pipeline_stage,
+            Some(super::JobPipelineStage::Rejected)
+        );
+    }
+
+    #[test]
+    fn batch_blacklist_companies_deduplicates_normalized_entities_and_existing_entries() {
+        let mut j1 = job("j1");
+        j1.company_name = "北京字节跳动科技有限公司".into();
+        let mut j2 = job("j2");
+        j2.company_name = "字节跳动(上海)".into();
+        let mut j3 = job("j3");
+        j3.company_name = "某外包科技有限公司".into();
+        let mut j4 = job("j4");
+        j4.company_name = "  ".into();
+        let mut j5 = job("j5");
+        j5.company_name = "未选中公司".into();
+
+        let mut blacklist = vec!["字节跳动".to_string()];
+        let added = super::merge_companies_into_blacklist(
+            &mut blacklist,
+            &[j1, j2, j3, j4, j5],
+            &["j1".into(), "j2".into(), "j3".into(), "j4".into()],
+        );
+
+        assert_eq!(added, 1);
+        assert_eq!(
+            blacklist,
+            vec!["字节跳动".to_string(), "某外包科技有限公司".to_string()]
+        );
+
+        // 重复调用同一批岗位不应新增任何条目
+        let added_again = super::merge_companies_into_blacklist(
+            &mut blacklist,
+            &[job("j-dup-1"), {
+                let mut x = job("j-dup-2");
+                x.company_name = "上海某外包科技集团有限公司".into();
+                x
+            }],
+            &["j-dup-2".into()],
+        );
+        assert_eq!(added_again, 0);
+        assert_eq!(blacklist.len(), 2);
+    }
+
+    #[test]
+    fn persist_prep_pack_creates_shell_and_updates_existing_without_inflating_overview() {
+        use crate::dao::model::{InterviewJobAnalysis, InterviewPrepPack, InterviewRound};
+        use crate::dao::store::JsonStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let analyses_store =
+            JsonStore::<InterviewJobAnalysis>::new(dir.path(), "interview_analyses.json").unwrap();
+
+        let pack = InterviewPrepPack {
+            generated_at: "2026-12-02 15:30:00".into(),
+            target_round: "二面".into(),
+            salary_anchor: "建议锚定 42K*15 薪".into(),
+            next_round_focus: vec!["分布式一致性".into()],
+            interviewer_questions: vec!["团队今年重点技术债是什么？".into()],
+            prior_round_feedback_used: true,
+            ..Default::default()
+        };
+
+        // 1. 尚无分析记录时，自动创建壳记录承载 prep_pack
+        super::persist_prep_pack_in(&analyses_store, "j-shell", &pack).unwrap();
+        let shell = analyses_store.get_by_id("j-shell").unwrap().unwrap();
+        assert_eq!(shell.prep_pack.as_ref(), Some(&pack));
+        assert!(shell.fit_summary.is_empty());
+
+        // 壳记录不应被计入总览已分析数
+        let now = super::parse_local_datetime("2026-12-02 16:00:00").unwrap();
+        let mut shell_job = job("j-shell");
+        shell_job.created_at = "2026-12-02 10:00:00".into();
+        shell_job.updated_at = "2026-12-02 10:00:00".into();
+        let overview = super::build_job_search_overview_from(
+            &[shell_job],
+            &[],
+            &[shell],
+            &std::collections::HashMap::new(),
+            7,
+            80,
+            now,
+        );
+        assert_eq!(overview.metrics.analyzed_jobs, 0);
+        assert_eq!(overview.metrics.high_match_jobs, 0);
+
+        // 2. 已有完整分析记录时，仅更新 prep_pack，完整保留原匹配分与总结
+        analyses_store
+            .insert(InterviewJobAnalysis {
+                job_id: "j-existing".into(),
+                analyzed_at: "2026-12-02 11:00:00".into(),
+                fit_summary: "核心经历高度契合".into(),
+                match_score: 91,
+                strengths: vec!["Rust".into()],
+                risks: vec![],
+                skill_matrix: vec![],
+                likely_questions: vec![],
+                questions_to_ask_interviewer: vec![],
+                search_summary: String::new(),
+                search_sources: vec![],
+                chat_context: String::new(),
+                raw_response: "{}".into(),
+                parse_error: None,
+                prep_pack: None,
+            })
+            .unwrap();
+        super::persist_prep_pack_in(&analyses_store, "j-existing", &pack).unwrap();
+        let updated = analyses_store.get_by_id("j-existing").unwrap().unwrap();
+        assert_eq!(updated.match_score, 91);
+        assert_eq!(updated.fit_summary, "核心经历高度契合");
+        assert_eq!(updated.prep_pack.as_ref(), Some(&pack));
+
+        // 3. 验证历史轮次反馈格式化与目标轮次推断
+        let mut round_job = job("j-rounds");
+        round_job.interview_rounds = vec![
+            InterviewRound {
+                id: "r1".into(),
+                round_name: "一面".into(),
+                scheduled_at: Some("2026-12-01 14:00".into()),
+                interviewer: Some("李工".into()),
+                meeting_link: None,
+                outcome: Some("passed".into()),
+                notes: Some("深入追问了异步运行时与内存模型".into()),
+            },
+            InterviewRound {
+                id: "r2".into(),
+                round_name: "二面架构".into(),
+                scheduled_at: Some("2026-12-03 15:00".into()),
+                interviewer: None,
+                meeting_link: None,
+                outcome: Some("scheduled".into()),
+                notes: None,
+            },
+        ];
+        let feedback = super::format_prior_rounds_feedback(&round_job.interview_rounds);
+        assert!(feedback.contains("一面"));
+        assert!(feedback.contains("异步运行时与内存模型"));
+        assert!(!feedback.contains("二面架构"));
+        assert_eq!(super::resolve_target_round(&round_job, None), "二面架构");
+        assert_eq!(
+            super::resolve_target_round(&round_job, Some("HR面")),
+            "HR面"
+        );
     }
 }
 
@@ -2285,11 +3260,16 @@ fn build_job_search_overview_from(
 ) -> JobSearchOverview {
     let high_match_ids: HashSet<&str> = analyses
         .iter()
-        .filter(|analysis| analysis.match_score >= high_match_score)
+        .filter(|analysis| {
+            analysis.parse_error.is_none()
+                && !analysis.fit_summary.trim().is_empty()
+                && analysis.match_score >= high_match_score
+        })
         .map(|analysis| analysis.job_id.as_str())
         .collect();
     let analyzed_ids: HashSet<&str> = analyses
         .iter()
+        .filter(|analysis| !analysis.fit_summary.trim().is_empty())
         .map(|analysis| analysis.job_id.as_str())
         .collect();
 
@@ -2687,6 +3667,256 @@ pub fn job_batch_delete(ids: Vec<String>) -> CommandResult<usize> {
     }
 }
 
+fn job_latest_activity(job: &JobDetail) -> Option<chrono::DateTime<Local>> {
+    [
+        job.updated_at.as_str(),
+        job.created_at.as_str(),
+        job.resume_sent_at.as_deref().unwrap_or(""),
+    ]
+    .into_iter()
+    .filter_map(parse_local_datetime)
+    .max()
+}
+
+fn find_stale_job_ids(
+    jobs: &[JobDetail],
+    messages: &[ChatMessageRecord],
+    signals: &HashMap<String, SyncedJobSignal>,
+    stale_days: u32,
+    now: chrono::DateTime<Local>,
+) -> Vec<String> {
+    let days = stale_days.clamp(1, 365);
+    let cutoff = now - Duration::days(i64::from(days));
+    let effective_stages = compute_effective_stages(jobs, messages, signals);
+
+    jobs.iter()
+        .filter(|job| {
+            if job.is_reply {
+                return false;
+            }
+            if !matches!(
+                job.pipeline_stage,
+                None | Some(JobPipelineStage::Pending) | Some(JobPipelineStage::Applied)
+            ) {
+                return false;
+            }
+            if job
+                .interview_at
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|value| !value.is_empty())
+                || !job.interview_rounds.is_empty()
+            {
+                return false;
+            }
+            if let Some(&effective) = effective_stages.get(&job.id) {
+                if !matches!(
+                    effective,
+                    JobPipelineStage::Pending | JobPipelineStage::Applied
+                ) {
+                    return false;
+                }
+            }
+            job_latest_activity(job).is_some_and(|ts| ts < cutoff)
+        })
+        .map(|job| job.id.clone())
+        .collect()
+}
+
+fn merge_companies_into_blacklist(
+    blacklist: &mut Vec<String>,
+    jobs: &[JobDetail],
+    job_ids: &[String],
+) -> usize {
+    let id_set: HashSet<&str> = job_ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .collect();
+    if id_set.is_empty() {
+        return 0;
+    }
+
+    let mut seen_normalized: HashSet<String> = blacklist
+        .iter()
+        .filter_map(|entry| {
+            let norm = crate::verify::normalize_company_name(entry);
+            if !norm.is_empty() {
+                Some(norm)
+            } else {
+                let fallback = entry.trim().to_lowercase();
+                (!fallback.is_empty()).then_some(fallback)
+            }
+        })
+        .collect();
+
+    let mut added = 0usize;
+    for job in jobs {
+        if !id_set.contains(job.id.as_str()) {
+            continue;
+        }
+        let raw_name = job.company_name.trim();
+        if raw_name.is_empty() {
+            continue;
+        }
+        let norm = crate::verify::normalize_company_name(raw_name);
+        let dedup_key = if norm.is_empty() {
+            raw_name.to_lowercase()
+        } else {
+            norm
+        };
+        if seen_normalized.insert(dedup_key) {
+            blacklist.push(raw_name.to_string());
+            added += 1;
+        }
+    }
+    added
+}
+
+#[cfg(test)]
+fn batch_update_stage_in_stores(
+    jobs_store: &crate::dao::store::JsonStore<JobDetail>,
+    history_store: &crate::dao::store::JsonStore<
+        crate::dao::company_history_dao::CompanyHistoryRecord,
+    >,
+    job_ids: &[String],
+    stage: JobPipelineStage,
+    now_str: &str,
+    now_ms: i64,
+) -> anyhow::Result<usize> {
+    let updated = job_detail_dao::batch_update_stage_in(jobs_store, job_ids, stage, now_str)?;
+    if stage == JobPipelineStage::Rejected {
+        for job in &updated {
+            crate::dao::company_history_dao::mark_rejected_in(
+                history_store,
+                &job.id,
+                &job.company_name,
+                normalized_job_platform(job),
+                &job.title,
+                now_ms,
+            )?;
+        }
+    }
+    Ok(updated.len())
+}
+
+#[cfg(test)]
+fn archive_stale_in_store(
+    jobs_store: &crate::dao::store::JsonStore<JobDetail>,
+    messages: &[ChatMessageRecord],
+    signals: &HashMap<String, SyncedJobSignal>,
+    stale_days: Option<u32>,
+    now: chrono::DateTime<Local>,
+) -> anyhow::Result<usize> {
+    let jobs = jobs_store.load_all()?;
+    let stale_ids = find_stale_job_ids(
+        &jobs,
+        messages,
+        signals,
+        stale_days.unwrap_or(14),
+        now,
+    );
+    if stale_ids.is_empty() {
+        return Ok(0);
+    }
+    let now_str = now.format("%Y-%m-%d %H:%M:%S").to_string();
+    let updated = job_detail_dao::batch_update_stage_in(
+        jobs_store,
+        &stale_ids,
+        JobPipelineStage::Archived,
+        &now_str,
+    )?;
+    Ok(updated.len())
+}
+
+#[tauri::command]
+pub fn job_batch_update_stage(
+    job_ids: Vec<String>,
+    stage: JobPipelineStage,
+) -> CommandResult<usize> {
+    let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    match job_detail_dao::batch_update_stage(&job_ids, stage, &now) {
+        Ok(updated) => {
+            if stage == JobPipelineStage::Rejected {
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                for job in &updated {
+                    let _ = crate::dao::company_history_dao::mark_rejected(
+                        &job.id,
+                        &job.company_name,
+                        normalized_job_platform(job),
+                        &job.title,
+                        now_ms,
+                    );
+                }
+            }
+            CommandResult::ok(updated.len())
+        }
+        Err(error) => CommandResult::err(error.to_string()),
+    }
+}
+
+#[tauri::command]
+pub fn job_archive_stale(stale_days: Option<u32>) -> CommandResult<usize> {
+    let result = (|| -> anyhow::Result<usize> {
+        let jobs = job_detail_dao::list()?;
+        let messages = chat_message_dao::list().unwrap_or_default();
+        let signals = sync_state_dao::list_signals();
+        let now = Local::now();
+        let stale_ids = find_stale_job_ids(
+            &jobs,
+            &messages,
+            &signals,
+            stale_days.unwrap_or(14),
+            now,
+        );
+        if stale_ids.is_empty() {
+            return Ok(0);
+        }
+        let now_str = now.format("%Y-%m-%d %H:%M:%S").to_string();
+        let updated = job_detail_dao::batch_update_stage(
+            &stale_ids,
+            JobPipelineStage::Archived,
+            &now_str,
+        )?;
+        Ok(updated.len())
+    })();
+
+    match result {
+        Ok(count) => CommandResult::ok(count),
+        Err(error) => CommandResult::err(error.to_string()),
+    }
+}
+
+#[tauri::command]
+pub fn job_batch_blacklist_companies(
+    app_handle: tauri::AppHandle,
+    job_ids: Vec<String>,
+) -> CommandResult<usize> {
+    if job_ids.is_empty() {
+        return CommandResult::ok(0);
+    }
+    let result = (|| -> anyhow::Result<usize> {
+        let jobs = job_detail_dao::list()?;
+        let mut app_config = config::load_app_config_inner(app_handle.clone())
+            .map_err(|error| anyhow::anyhow!("加载配置失败: {error}"))?;
+        let added = merge_companies_into_blacklist(
+            &mut app_config.global_company_blacklist,
+            &jobs,
+            &job_ids,
+        );
+        if added > 0 {
+            config::save_app_config_inner(app_handle, app_config)
+                .map_err(|error| anyhow::anyhow!("保存屏蔽名单失败: {error}"))?;
+        }
+        Ok(added)
+    })();
+
+    match result {
+        Ok(count) => CommandResult::ok(count),
+        Err(error) => CommandResult::err(error.to_string()),
+    }
+}
+
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct TodayGreetCounts {
     pub boss: u32,
@@ -2905,7 +4135,9 @@ pub fn job_export(
 
         let scores_by_job_id: HashMap<&str, u8> = analyses
             .iter()
-            .filter(|analysis| analysis.parse_error.is_none())
+            .filter(|analysis| {
+                analysis.parse_error.is_none() && !analysis.fit_summary.trim().is_empty()
+            })
             .map(|analysis| (analysis.job_id.as_str(), analysis.match_score))
             .collect();
 
@@ -3066,7 +4298,10 @@ pub async fn job_analyze_batch(
             }
         };
         if skip_analyzed
-            && matches!(analysis_dao::get_by_job_id(&job_id), Ok(Some(existing)) if existing.parse_error.is_none())
+            && matches!(
+                analysis_dao::get_by_job_id(&job_id),
+                Ok(Some(existing)) if existing.parse_error.is_none() && !existing.fit_summary.trim().is_empty()
+            )
         {
             result.skipped += 1;
             continue;
@@ -3129,6 +4364,8 @@ pub async fn analyze_job(
         Err(e) => anyhow::bail!("生成分析失败: {}", e),
     };
     let analyzed_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let existing = analysis_dao::get_by_job_id(&job_id).ok().flatten();
+    let existing_prep_pack = existing.as_ref().and_then(|item| item.prep_pack.clone());
     let output = outcome.output;
     let analysis = InterviewJobAnalysis {
         job_id: job_id.clone(),
@@ -3145,18 +4382,220 @@ pub async fn analyze_job(
         chat_context,
         raw_response: outcome.raw,
         parse_error: None,
+        prep_pack: existing_prep_pack,
     };
 
-    let save_result = match analysis_dao::get_by_job_id(&job_id) {
-        Ok(Some(_)) => analysis_dao::update(&job_id, analysis.clone()).map(|_| ()),
-        Ok(None) => analysis_dao::create(analysis.clone()),
-        Err(e) => Err(e),
+    let save_result = match existing {
+        Some(_) => analysis_dao::update(&job_id, analysis.clone()).map(|_| ()),
+        None => analysis_dao::create(analysis.clone()),
     };
     if let Err(e) = save_result {
         anyhow::bail!("保存分析结果失败: {}", e);
     }
 
     Ok(analysis)
+}
+
+fn format_prior_rounds_feedback(rounds: &[InterviewRound]) -> String {
+    rounds
+        .iter()
+        .filter_map(|round| {
+            let notes = round.notes.as_deref().map(str::trim).unwrap_or("");
+            let outcome = round.outcome.as_deref().map(str::trim).unwrap_or("");
+            let interviewer = round.interviewer.as_deref().map(str::trim).unwrap_or("");
+            let scheduled_at = round.scheduled_at.as_deref().map(str::trim).unwrap_or("");
+            let has_feedback = !notes.is_empty() || matches!(outcome, "passed" | "rejected");
+            if !has_feedback {
+                return None;
+            }
+            let round_name = if round.round_name.trim().is_empty() {
+                "历史轮次"
+            } else {
+                round.round_name.trim()
+            };
+            let mut parts = vec![format!("轮次：{round_name}")];
+            if !scheduled_at.is_empty() {
+                parts.push(format!("时间：{scheduled_at}"));
+            }
+            if !interviewer.is_empty() {
+                parts.push(format!("面试官：{interviewer}"));
+            }
+            if !outcome.is_empty() {
+                parts.push(format!("结果：{outcome}"));
+            }
+            if !notes.is_empty() {
+                parts.push(format!("复盘笔记：{notes}"));
+            }
+            Some(parts.join("｜"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn resolve_target_round(job: &JobDetail, requested: Option<&str>) -> String {
+    if let Some(explicit) = requested.map(str::trim).filter(|value| !value.is_empty()) {
+        return explicit.to_string();
+    }
+    if let Some(upcoming) = job.interview_rounds.iter().find(|round| {
+        matches!(
+            round.outcome.as_deref().map(str::trim),
+            None | Some("") | Some("scheduled") | Some("pending")
+        ) && !round.round_name.trim().is_empty()
+    }) {
+        return upcoming.round_name.trim().to_string();
+    }
+    let passed_count = job
+        .interview_rounds
+        .iter()
+        .filter(|round| round.outcome.as_deref().map(str::trim) == Some("passed"))
+        .count();
+    match passed_count {
+        0 => "一面".to_string(),
+        1 => "二面".to_string(),
+        2 => "三面".to_string(),
+        _ => "终面 / HR面".to_string(),
+    }
+}
+
+#[cfg(test)]
+fn persist_prep_pack_in(
+    store: &crate::dao::store::JsonStore<InterviewJobAnalysis>,
+    job_id: &str,
+    pack: &InterviewPrepPack,
+) -> anyhow::Result<()> {
+    if let Some(mut existing) = store.get_by_id(job_id)? {
+        existing.prep_pack = Some(pack.clone());
+        store.update_by_id(job_id, existing)?;
+    } else {
+        let shell = InterviewJobAnalysis {
+            job_id: job_id.to_string(),
+            analyzed_at: pack.generated_at.clone(),
+            fit_summary: String::new(),
+            match_score: 0,
+            strengths: Vec::new(),
+            risks: Vec::new(),
+            skill_matrix: Vec::new(),
+            likely_questions: Vec::new(),
+            questions_to_ask_interviewer: Vec::new(),
+            search_summary: String::new(),
+            search_sources: Vec::new(),
+            chat_context: String::new(),
+            raw_response: String::new(),
+            parse_error: None,
+            prep_pack: Some(pack.clone()),
+        };
+        store.insert(shell)?;
+    }
+    Ok(())
+}
+
+fn persist_prep_pack(job_id: &str, pack: &InterviewPrepPack) -> anyhow::Result<()> {
+    if let Some(mut existing) = analysis_dao::get_by_job_id(job_id)? {
+        existing.prep_pack = Some(pack.clone());
+        analysis_dao::update(job_id, existing)?;
+    } else {
+        let shell = InterviewJobAnalysis {
+            job_id: job_id.to_string(),
+            analyzed_at: pack.generated_at.clone(),
+            fit_summary: String::new(),
+            match_score: 0,
+            strengths: Vec::new(),
+            risks: Vec::new(),
+            skill_matrix: Vec::new(),
+            likely_questions: Vec::new(),
+            questions_to_ask_interviewer: Vec::new(),
+            search_summary: String::new(),
+            search_sources: Vec::new(),
+            chat_context: String::new(),
+            raw_response: String::new(),
+            parse_error: None,
+            prep_pack: Some(pack.clone()),
+        };
+        analysis_dao::create(shell)?;
+    }
+    crate::dao::notify_job_data_changed();
+    Ok(())
+}
+
+/// 按需为指定岗位和面试轮次生成 AI 面试准备包，并持久化到 `InterviewJobAnalysis.prep_pack`。
+#[tauri::command]
+pub async fn job_generate_interview_prep(
+    app_handle: tauri::AppHandle,
+    job_id: String,
+    target_round: Option<String>,
+) -> CommandResult<InterviewPrepPack> {
+    let job = match job_detail_dao::get_by_id(&job_id) {
+        Ok(Some(job)) => job,
+        Ok(None) => return CommandResult::err(format!("岗位不存在: {}", job_id)),
+        Err(error) => return CommandResult::err(error.to_string()),
+    };
+
+    let app_config = match config::load_app_config_inner(app_handle) {
+        Ok(cfg) => cfg,
+        Err(error) => return CommandResult::err(format!("加载配置失败: {}", error)),
+    };
+
+    let (resume_config, replay_config) = resolve_job_profile_configs(&job, &app_config);
+    let resume_context = resume_config.resume_content.clone().unwrap_or_default();
+    let mut background_context = replay_config.background_context.clone().unwrap_or_default();
+    if let Some(notes) = job.notes.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !background_context.trim().is_empty() {
+            background_context.push_str("\n\n");
+        }
+        background_context.push_str("岗位个人备注：");
+        background_context.push_str(notes);
+    }
+
+    let mut chat_messages = chat_message_dao::find_by_job_id(&job_id).unwrap_or_default();
+    chat_messages.sort_by_key(|message| (message.time, message.mid));
+    let recent_start = chat_messages.len().saturating_sub(20);
+    let mut chat_context = format_chat_context(&chat_messages[recent_start..]);
+    if chat_context.trim().is_empty() {
+        if let Some(preview) = sync_state_dao::list_signals()
+            .get(&job_id)
+            .and_then(|s| s.last_message_preview.as_deref())
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
+            chat_context = format!("最近同步消息预览：{preview}");
+        }
+    }
+
+    let prior_notes = format_prior_rounds_feedback(&job.interview_rounds);
+    let prior_round_feedback_used = !prior_notes.is_empty();
+    let resolved_round = resolve_target_round(&job, target_round.as_deref());
+
+    let task = crate::agent::tasks::InterviewPrepTask::new(
+        &job,
+        &resolved_round,
+        &resume_context,
+        &background_context,
+        &chat_context,
+        &prior_notes,
+    );
+    let outcome = match crate::agent::run(&task, &app_config).await {
+        Ok(outcome) => outcome,
+        Err(error) => return CommandResult::err(format!("生成面试准备包失败: {}", error)),
+    };
+
+    let generated_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let output = outcome.output;
+    let pack = InterviewPrepPack {
+        generated_at,
+        target_round: resolved_round,
+        resume_tailor_diffs: output.resume_tailor_diffs,
+        star_pitches: output.star_pitches,
+        salary_anchor: output.salary_anchor,
+        next_round_focus: output.next_round_focus,
+        interviewer_questions: output.interviewer_questions,
+        prior_round_feedback_used,
+    };
+
+    if let Err(error) = persist_prep_pack(&job_id, &pack) {
+        return CommandResult::err(format!("保存面试准备包失败: {}", error));
+    }
+
+    CommandResult::ok(pack)
 }
 
 fn followup_style_instruction(style: &str) -> (&'static str, &'static str) {

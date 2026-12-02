@@ -125,6 +125,8 @@ mod tests {
             pipeline_stage: None,
             notes: None,
             interview_at: None,
+            interview_rounds: Vec::new(),
+            offer_package: None,
             created_at: String::new(),
             resume_sent_at: None,
             updated_at: String::new(),

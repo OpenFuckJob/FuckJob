@@ -34,6 +34,7 @@ pub fn canonical_task_kind(task_name: &str) -> &str {
         "打招呼决策" | "greet" => "greet",
         "自动回复决策" | "reply_decision" => "reply_decision",
         "岗位面试分析" | "job_analysis" => "job_analysis",
+        "面试准备包" | "interview_prep" => "interview_prep",
         "生成跟进草稿" | "followup_draft" => "followup_draft",
         "岗位筛选规则生成" | "job_filter_rules" => "job_filter_rules",
         "筛选关键词提取" | "keyword_filter" => "keyword_filter",

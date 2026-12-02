@@ -1,6 +1,13 @@
-import { createContext, useContext, useState } from "react";
-import { Alert, Button, Checkbox, Input, Select, Space, Typography } from "antd";
-import { BellOutlined, DesktopOutlined, NotificationOutlined, SendOutlined } from "@ant-design/icons";
+import { createContext, useContext, useMemo, useState } from "react";
+import { Alert, Button, Checkbox, Input, InputNumber, Select, Space, Typography } from "antd";
+import {
+  BellOutlined,
+  CalendarOutlined,
+  ClockCircleOutlined,
+  DesktopOutlined,
+  NotificationOutlined,
+  SendOutlined,
+} from "@ant-design/icons";
 import { invoke } from "@tauri-apps/api/core";
 import { commandErrorMessage, type CommandResult } from "@/types/command";
 import type { NotificationConfig, NotificationProvider } from "@/types/app-config";
@@ -52,6 +59,22 @@ const PROVIDER_OPTIONS: Array<{ value: NotificationProvider; label: string; plac
   },
 ];
 
+const MIN_INTERVIEW_REMINDER_MINUTES = 5;
+const MAX_INTERVIEW_REMINDER_MINUTES = 120;
+const DEFAULT_INTERVIEW_REMINDER_MINUTES = 30;
+const DEFAULT_DAILY_DIGEST_TIME = "21:00";
+
+const BASE_DIGEST_TIME_OPTIONS: Array<{ value: string; label: string }> = Array.from(
+  { length: 32 },
+  (_, index) => {
+    const totalMinutes = 8 * 60 + index * 30;
+    const hour = String(Math.floor(totalMinutes / 60)).padStart(2, "0");
+    const minute = String(totalMinutes % 60).padStart(2, "0");
+    const value = `${hour}:${minute}`;
+    return { value, label: value };
+  },
+);
+
 interface Props {
   config: NotificationConfig;
   onChange: (next: Partial<NotificationConfig>) => void;
@@ -78,7 +101,52 @@ export default function NotificationSection({
 
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ type: "success" | "error"; text: string } | null>(null);
+  const [sendingDigest, setSendingDigest] = useState(false);
+  const [digestResult, setDigestResult] = useState<{
+    type: "success" | "error";
+    title: string;
+    preview?: string;
+  } | null>(null);
   const currentProvider = PROVIDER_OPTIONS.find((item) => item.value === config.provider) ?? PROVIDER_OPTIONS[0];
+  const interviewReminderEnabled = config.enable_interview_reminder ?? true;
+  const interviewReminderMinutes =
+    config.interview_reminder_minutes ?? DEFAULT_INTERVIEW_REMINDER_MINUTES;
+  const dailyDigestEnabled = config.enable_daily_digest ?? false;
+  const dailyDigestTime = config.daily_digest_time?.trim() || DEFAULT_DAILY_DIGEST_TIME;
+
+  const digestTimeOptions = useMemo(() => {
+    if (BASE_DIGEST_TIME_OPTIONS.some((opt) => opt.value === dailyDigestTime)) {
+      return BASE_DIGEST_TIME_OPTIONS;
+    }
+    return [{ value: dailyDigestTime, label: dailyDigestTime }, ...BASE_DIGEST_TIME_OPTIONS];
+  }, [dailyDigestTime]);
+
+  const handleSendDigestNow = async () => {
+    setSendingDigest(true);
+    setDigestResult(null);
+    try {
+      const result = await invoke<CommandResult<string>>("send_daily_digest_now");
+      if (!result.success) {
+        setDigestResult({
+          type: "error",
+          title: commandErrorMessage(result.error, "发送日报失败"),
+        });
+        return;
+      }
+      setDigestResult({
+        type: "success",
+        title: "日报已发送",
+        preview: result.data?.trim() || undefined,
+      });
+    } catch (error) {
+      setDigestResult({
+        type: "error",
+        title: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      setSendingDigest(false);
+    }
+  };
 
   const handleTest = async () => {
     setTesting(true);
@@ -128,6 +196,86 @@ export default function NotificationSection({
           checked={closeToTray}
           onChange={(checked) => updateDesktopPrefs?.({ close_to_tray: checked })}
         />
+      </SettingGroup>
+
+      <SettingGroup>
+        <SettingToggle
+          icon={<ClockCircleOutlined />}
+          title="面试前提醒"
+          checked={interviewReminderEnabled}
+          onChange={(checked) => onChange({ enable_interview_reminder: checked })}
+        >
+          {interviewReminderEnabled && (
+            <div className="flex flex-wrap items-center gap-3 pt-1">
+              <Text className="text-xs font-medium text-[var(--of-text-secondary)]">提前分钟</Text>
+              <InputNumber
+                aria-label="提前分钟"
+                size="small"
+                min={MIN_INTERVIEW_REMINDER_MINUTES}
+                max={MAX_INTERVIEW_REMINDER_MINUTES}
+                step={5}
+                precision={0}
+                value={interviewReminderMinutes}
+                style={{ width: 92 }}
+                onChange={(val) => {
+                  if (typeof val === "number" && Number.isFinite(val)) {
+                    const clamped = Math.min(
+                      MAX_INTERVIEW_REMINDER_MINUTES,
+                      Math.max(MIN_INTERVIEW_REMINDER_MINUTES, Math.round(val)),
+                    );
+                    onChange({ interview_reminder_minutes: clamped });
+                  }
+                }}
+              />
+              <Text type="secondary" className="text-xs">分钟</Text>
+            </div>
+          )}
+        </SettingToggle>
+
+        <SettingToggle
+          icon={<CalendarOutlined />}
+          title="每日求职日报"
+          checked={dailyDigestEnabled}
+          onChange={(checked) => onChange({ enable_daily_digest: checked })}
+        >
+          <div className="space-y-3 pt-1">
+            <div className="flex flex-wrap items-center gap-3">
+              <Text className="text-xs font-medium text-[var(--of-text-secondary)]">发送时间</Text>
+              <Select<string>
+                aria-label="发送时间"
+                size="small"
+                virtual={false}
+                value={dailyDigestTime}
+                disabled={!dailyDigestEnabled}
+                style={{ width: 108 }}
+                options={digestTimeOptions}
+                onChange={(value) => onChange({ daily_digest_time: value })}
+              />
+              <Button
+                size="small"
+                icon={<SendOutlined />}
+                loading={sendingDigest}
+                onClick={() => void handleSendDigestNow()}
+              >
+                立即发送日报
+              </Button>
+            </div>
+            {digestResult && (
+              <Alert
+                type={digestResult.type}
+                showIcon
+                title={digestResult.title}
+                description={
+                  digestResult.preview ? (
+                    <pre className="mt-1 mb-0 max-h-48 overflow-auto whitespace-pre-wrap font-sans text-xs leading-relaxed">
+                      {digestResult.preview}
+                    </pre>
+                  ) : undefined
+                }
+              />
+            )}
+          </div>
+        </SettingToggle>
       </SettingGroup>
 
       <SettingGroup>

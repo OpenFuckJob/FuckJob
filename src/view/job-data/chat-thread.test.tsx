@@ -155,4 +155,45 @@ describe("ChatThreadModal", () => {
     fireEvent.click(screen.getByRole("button", { name: "礼貌婉拒" }));
     await waitFor(() => expect(screen.getByText("本地模板")).toBeInTheDocument());
   });
+
+  it("生成草稿后展示「换一版」按钮并可按当前风格重新生成，保持只读不自动发送", async () => {
+    vi.mocked(invoke).mockClear();
+    let draftCall = 0;
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === "chat_messages_by_job") {
+        return { success: true, data: [], error: null };
+      }
+      if (command === "draft_followup_message") {
+        draftCall += 1;
+        return {
+          success: true,
+          data: {
+            text: draftCall === 1 ? "第一版 AI 跟进话术" : "第二版换表达 AI 跟进话术",
+            used_llm: true,
+          },
+          error: null,
+        };
+      }
+      return { success: true, data: null, error: null };
+    });
+
+    render(<ChatThreadPanel job={job} inline />);
+
+    fireEvent.click(screen.getByRole("button", { name: "补充亮点" }));
+    await waitFor(() =>
+      expect(screen.getByDisplayValue("第一版 AI 跟进话术")).toBeInTheDocument(),
+    );
+
+    const regenBtn = screen.getByRole("button", { name: /换一版/ });
+    fireEvent.click(regenBtn);
+
+    await waitFor(() =>
+      expect(screen.getByDisplayValue("第二版换表达 AI 跟进话术")).toBeInTheDocument(),
+    );
+    expect(invoke).toHaveBeenCalledWith("draft_followup_message", {
+      jobId: job.id,
+      style: "highlight",
+    });
+    expect(draftCall).toBe(2);
+  });
 });

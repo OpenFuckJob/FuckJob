@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button, Empty, Input, Modal, Spin, Tag, message } from "antd";
-import { CopyOutlined, LinkOutlined, LoadingOutlined } from "@ant-design/icons";
+import { CopyOutlined, LinkOutlined, LoadingOutlined, ReloadOutlined } from "@ant-design/icons";
 import { invoke } from "@tauri-apps/api/core";
 import type { CommandResult } from "../../types/command";
 import { commandErrorMessage } from "../../types/command";
 import type { ChatMessageRecord, JobDetail } from "../../types/job-detail";
+import { copyTextToClipboard } from "../../lib/clipboard";
 import {
   FOLLOW_UP_STYLES,
   buildLocalFollowUpDraft,
@@ -101,33 +102,6 @@ const ChatBubble = ({ message: msg }: { message: ChatMessageRecord }) => {
     </div>
   );
 };
-
-async function copyTextToClipboard(text: string): Promise<boolean> {
-  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-      // Fallback below
-    }
-  }
-  if (typeof document !== "undefined") {
-    try {
-      const textarea = document.createElement("textarea");
-      textarea.value = text;
-      textarea.style.position = "fixed";
-      textarea.style.opacity = "0";
-      document.body.appendChild(textarea);
-      textarea.select();
-      const copied = document.execCommand("copy");
-      document.body.removeChild(textarea);
-      return copied;
-    } catch {
-      return false;
-    }
-  }
-  return false;
-}
 
 export interface ChatThreadPanelProps {
   job: JobDetail;
@@ -318,12 +292,25 @@ export const ChatThreadPanel = ({
             <span className="chat-followup-title-wrap">
               <span className="chat-followup-title">跟进话术</span>
               {draftSource && !draftLoading && (
-                <Tag
-                  color={draftSource === "ai" ? "purple" : "default"}
-                  style={{ margin: 0, fontSize: 11, lineHeight: "18px" }}
-                >
-                  {draftSource === "ai" ? "AI 起草" : "本地模板"}
-                </Tag>
+                <>
+                  <Tag
+                    color={draftSource === "ai" ? "purple" : "default"}
+                    style={{ margin: 0, fontSize: 11, lineHeight: "18px" }}
+                  >
+                    {draftSource === "ai" ? "AI 起草" : "本地模板"}
+                  </Tag>
+                  {activeStyle && (
+                    <Button
+                      size="small"
+                      type="link"
+                      icon={<ReloadOutlined />}
+                      onClick={() => void handleGenerateDraft(activeStyle)}
+                      style={{ padding: "0 4px", height: 20, fontSize: 12 }}
+                    >
+                      换一版
+                    </Button>
+                  )}
+                </>
               )}
             </span>
             <div className="chat-followup-pills">
