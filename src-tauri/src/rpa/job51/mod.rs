@@ -1473,6 +1473,8 @@ fn build_record(
         pipeline_stage: None,
         notes: None,
         interview_at: None,
+        interview_rounds: Vec::new(),
+        offer_package: None,
         recruiter_active_time: job.recruiter_active_time.clone(),
         pre_match_score: pre_match.map(|m| m.score),
         pre_match_reason: pre_match.map(|m| m.reason.clone()),

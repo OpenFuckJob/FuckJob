@@ -1475,3 +1475,317 @@
 [data-theme="dark"] .insights-bar-track {
   background: var(--of-surface-hover);
 }
+
+/* ── Unified batch CRM bar & Kanban card selection ── */
+.job-batch-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--of-accent-ring, rgba(79, 70, 229, 0.25));
+  background: var(--of-accent-soft, rgba(79, 70, 229, 0.08));
+  flex-shrink: 0;
+}
+
+.job-batch-count {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--of-accent, #4f46e5);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.job-batch-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.job-batch-meta {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.job-card.is-selected {
+  border-color: var(--of-accent, #4f46e5);
+  box-shadow: 0 0 0 2px var(--of-accent-ring, rgba(79, 70, 229, 0.18));
+  background: var(--of-accent-soft, rgba(79, 70, 229, 0.04));
+}
+
+.job-card-select {
+  display: inline-flex;
+  align-items: center;
+  padding-top: 2px;
+  flex-shrink: 0;
+}
+
+/* ── JobBrief: extracted interview hint, note templates, multi-round log & offer ── */
+.brief-interview-hint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--of-accent-ring, rgba(79, 70, 229, 0.24));
+  background: var(--of-accent-soft, rgba(79, 70, 229, 0.08));
+}
+
+.brief-interview-hint-text {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--of-accent, #4f46e5);
+}
+
+.brief-crm-notes-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 2px;
+}
+
+.brief-note-templates {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.brief-note-tpl-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--of-border, #e2e8f0);
+  background: var(--of-surface, #ffffff);
+  color: var(--of-text-secondary, #475569);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+
+.brief-note-tpl-pill:hover {
+  border-color: var(--of-accent, #4f46e5);
+  color: var(--of-accent, #4f46e5);
+  background: var(--of-accent-soft, rgba(79, 70, 229, 0.08));
+}
+
+.brief-crm-status-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.brief-rounds,
+.brief-offer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--of-border, #e2e8f0);
+}
+
+.brief-subblock-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.brief-subblock-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--of-text, #0f172a);
+}
+
+.brief-rounds-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.brief-round-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--of-border, #e2e8f0);
+  background: var(--of-surface, #ffffff);
+}
+
+.brief-round-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.brief-offer-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 10px;
+}
+
+.brief-offer-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+/* ── AnalysisReport: inline Collapse & Interview Prep Pack ── */
+.analysis-inline-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.analysis-inline-toolbar {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.analysis-collapse-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+
+.analysis-collapse-title {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.analysis-collapse-preview {
+  max-width: 42%;
+  font-size: 12px;
+  flex-shrink: 1;
+}
+
+.analysis-detail-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.analysis-detail-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.analysis-detail-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--of-text-muted, #64748b);
+}
+
+.prep-pack-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.prep-pack-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.prep-pack-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.prep-diff-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.prep-diff-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--of-border, #e2e8f0);
+  background: var(--of-surface-subtle, #f8fafc);
+}
+
+.prep-diff-head,
+.prep-star-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.prep-diff-block {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  border-left: 3px solid var(--of-border-strong, #cbd5e1);
+  background: var(--of-surface, #ffffff);
+}
+
+.prep-diff-block.is-before {
+  border-left-color: #f43f5e;
+  background: rgba(244, 63, 94, 0.05);
+}
+
+.prep-diff-block.is-after {
+  border-left-color: #10b981;
+  background: rgba(16, 185, 129, 0.06);
+}
+
+.prep-diff-tag {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--of-text-muted, #64748b);
+}
+
+.prep-diff-rationale {
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--of-text-secondary, #475569);
+}
+
+.prep-star-script {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--of-accent-ring, rgba(79, 70, 229, 0.2));
+  background: var(--of-accent-soft, rgba(79, 70, 229, 0.06));
+}
+
+[data-theme="dark"] .prep-diff-block.is-before {
+  background: rgba(244, 63, 94, 0.12);
+}
+
+[data-theme="dark"] .prep-diff-block.is-after {
+  background: rgba(16, 185, 129, 0.12);
+}

@@ -72,6 +72,92 @@ pub enum JobPipelineStage {
     Archived,
 }
 
+/// 单轮面试记录（支持多轮面试进度与复盘追踪）
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct InterviewRound {
+    pub id: String,
+    pub round_name: String,
+    #[serde(default)]
+    pub scheduled_at: Option<String>,
+    #[serde(default)]
+    pub interviewer: Option<String>,
+    #[serde(default)]
+    pub meeting_link: Option<String>,
+    #[serde(default)]
+    pub outcome: Option<String>, // "scheduled" | "passed" | "rejected" | "pending"
+    #[serde(default)]
+    pub notes: Option<String>,
+}
+
+/// Offer 方案详情（用于多 Offer 横向对比与谈薪决策）
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct OfferPackage {
+    #[serde(default)]
+    pub base_monthly_k: Option<f64>,
+    #[serde(default)]
+    pub months: Option<f64>,
+    #[serde(default)]
+    pub bonus_note: Option<String>,
+    #[serde(default)]
+    pub equity_note: Option<String>,
+    #[serde(default)]
+    pub sign_on_note: Option<String>,
+    #[serde(default)]
+    pub commute_note: Option<String>,
+    #[serde(default)]
+    pub deadline: Option<String>,
+}
+
+/// 针对特定岗位 JD 的简历定向改写对比
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct ResumeTailorDiff {
+    #[serde(default)]
+    pub section: String,
+    #[serde(default)]
+    pub before: String,
+    #[serde(default)]
+    pub after: String,
+    #[serde(default)]
+    pub rationale: String,
+}
+
+/// 项目经历 STAR 讲述脚本
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct StarPitch {
+    #[serde(default)]
+    pub topic: String,
+    #[serde(default)]
+    pub situation: String,
+    #[serde(default)]
+    pub task: String,
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub result: String,
+    #[serde(default)]
+    pub pitch_2min: String,
+}
+
+/// 按需生成的 AI 面试准备包
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct InterviewPrepPack {
+    pub generated_at: String,
+    #[serde(default)]
+    pub target_round: String,
+    #[serde(default)]
+    pub resume_tailor_diffs: Vec<ResumeTailorDiff>,
+    #[serde(default)]
+    pub star_pitches: Vec<StarPitch>,
+    #[serde(default)]
+    pub salary_anchor: String,
+    #[serde(default)]
+    pub next_round_focus: Vec<String>,
+    #[serde(default)]
+    pub interviewer_questions: Vec<String>,
+    #[serde(default)]
+    pub prior_round_feedback_used: bool,
+}
+
 /// 岗位详情表
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct JobDetail {
@@ -147,6 +233,14 @@ pub struct JobDetail {
     #[serde(default)]
     pub interview_at: Option<String>,
 
+    /// 多轮面试记录（轮次、时间、面试官、会议链接、结果与复盘笔记）
+    #[serde(default)]
+    pub interview_rounds: Vec<InterviewRound>,
+
+    /// Offer 方案详情（月薪、月数、奖金/期权/签字费/通勤与截止日期）
+    #[serde(default)]
+    pub offer_package: Option<OfferPackage>,
+
     /// 招聘者活跃度文本（例如：刚刚活跃 / 本周活跃 / 2天前在线）
     #[serde(default)]
     pub recruiter_active_time: Option<String>,
@@ -218,6 +312,10 @@ pub struct InterviewJobAnalysis {
     /// 解析错误信息
     /// 解析成功则为 None
     pub parse_error: Option<String>,
+
+    /// 按需生成的 AI 面试准备包
+    #[serde(default)]
+    pub prep_pack: Option<InterviewPrepPack>,
 }
 
 /// 联网搜索来源
@@ -477,5 +575,27 @@ mod tests {
         assert!(detail.recruiter_active_time.is_none());
         assert!(detail.pre_match_score.is_none());
         assert!(detail.pre_match_reason.is_none());
+        assert!(detail.interview_rounds.is_empty());
+        assert!(detail.offer_package.is_none());
+    }
+
+    #[test]
+    fn interview_analysis_deserializes_without_prep_pack() {
+        let analysis: InterviewJobAnalysis = serde_json::from_value(serde_json::json!({
+            "job_id": "boss-1",
+            "analyzed_at": "2026-12-01 10:00:00",
+            "fit_summary": "匹配度高",
+            "match_score": 88,
+            "strengths": [],
+            "risks": [],
+            "skill_matrix": [],
+            "likely_questions": [],
+            "questions_to_ask_interviewer": [],
+            "raw_response": "{}",
+            "parse_error": null
+        }))
+        .expect("旧格式 InterviewJobAnalysis 必须向后兼容");
+
+        assert!(analysis.prep_pack.is_none());
     }
 }

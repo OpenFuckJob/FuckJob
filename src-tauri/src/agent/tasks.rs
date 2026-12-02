@@ -487,6 +487,136 @@ impl AgentTask for JobAnalysisTask<'_> {
 }
 
 // ================================
+// 按需 AI 面试准备包
+// ================================
+
+/// 按需面试准备包的结构化输出。字段均设默认值以兼容模型偶发省略次要项，
+/// 核心内容完整性在 [`InterviewPrepTask::validate`] 中把关并触发 Agent 2 轮自动返工。
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct InterviewPrepOutput {
+    #[serde(default)]
+    pub resume_tailor_diffs: Vec<crate::dao::model::ResumeTailorDiff>,
+    #[serde(default)]
+    pub star_pitches: Vec<crate::dao::model::StarPitch>,
+    #[serde(default)]
+    pub salary_anchor: String,
+    #[serde(default)]
+    pub next_round_focus: Vec<String>,
+    #[serde(default)]
+    pub interviewer_questions: Vec<String>,
+}
+
+/// 按需生成的 AI 面试准备包任务。
+///
+/// 使用 `prompts::compose` 单趟替换外部不可信文本（JD / 简历 / 聊天 / 历史轮次复盘），
+/// 彻底避免模板语法 `{{var}}` 触发渲染异常。
+pub struct InterviewPrepTask<'a> {
+    job: &'a crate::dao::model::JobDetail,
+    target_round: &'a str,
+    resume_context: &'a str,
+    background_context: &'a str,
+    chat_context: &'a str,
+    prior_rounds_context: &'a str,
+}
+
+impl<'a> InterviewPrepTask<'a> {
+    pub fn new(
+        job: &'a crate::dao::model::JobDetail,
+        target_round: &'a str,
+        resume_context: &'a str,
+        background_context: &'a str,
+        chat_context: &'a str,
+        prior_rounds_context: &'a str,
+    ) -> Self {
+        Self {
+            job,
+            target_round,
+            resume_context,
+            background_context,
+            chat_context,
+            prior_rounds_context,
+        }
+    }
+}
+
+impl AgentTask for InterviewPrepTask<'_> {
+    type Output = InterviewPrepOutput;
+
+    fn name(&self) -> &'static str {
+        "interview_prep"
+    }
+
+    fn prompt_template(&self) -> Result<String, AppError> {
+        Ok(prompts::with_shared(prompts::INTERVIEW_PREP))
+    }
+
+    fn params(&self) -> Result<Value, AppError> {
+        Ok(json!({}))
+    }
+
+    fn build_prompt(&self) -> Result<String, AppError> {
+        let target_round = {
+            let trimmed = self.target_round.trim();
+            if trimmed.is_empty() { "一面" } else { trimmed }
+        };
+        let cleaned_detail = job_description::clean_text(&self.job.detail, &self.job.platform);
+        let detail = normalize_optional_context(&cleaned_detail);
+        let resume = normalize_optional_context(self.resume_context);
+        let background = normalize_optional_context(self.background_context);
+        let chat = normalize_optional_context(self.chat_context);
+        let prior_rounds = normalize_optional_context(self.prior_rounds_context);
+        let location = self
+            .job
+            .location
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("-");
+
+        Ok(prompts::compose(
+            &self.prompt_template()?,
+            &[
+                ("TARGET_ROUND", target_round),
+                ("RESUME_CONTEXT", &resume),
+                ("BACKGROUND_CONTEXT", &background),
+                ("PRIOR_ROUNDS_CONTEXT", &prior_rounds),
+                ("CHAT_CONTEXT", &chat),
+                ("JOB_TITLE", &self.job.title),
+                ("JOB_COMPANY", &self.job.company_name),
+                ("JOB_SALARY", &self.job.salary),
+                ("JOB_LOCATION", location),
+                ("JOB_DETAIL", &detail),
+            ],
+        ))
+    }
+
+    fn parse(&self, raw: &str) -> Result<Self::Output, String> {
+        let sanitized = output::sanitize(raw);
+        let json = output::extract_json(&sanitized)
+            .or_else(|| output::extract_json(raw))
+            .ok_or_else(|| "输出里没有找到 JSON 对象".to_string())?;
+        serde_json::from_str::<InterviewPrepOutput>(json)
+            .map_err(|error| format!("JSON 结构不符合要求：{error}"))
+    }
+
+    fn validate(&self, output: &Self::Output) -> Result<(), String> {
+        if output.resume_tailor_diffs.is_empty()
+            && output.star_pitches.is_empty()
+            && output.next_round_focus.is_empty()
+        {
+            return Err("至少需要生成简历改写建议、STAR 项目讲述或本轮考察重点".to_string());
+        }
+        if output.salary_anchor.trim().is_empty()
+            && output.next_round_focus.is_empty()
+            && output.interviewer_questions.is_empty()
+        {
+            return Err("面试准备包内容不完整，请补充薪资锚定、考察重点与反问问题".to_string());
+        }
+        Ok(())
+    }
+}
+
+// ================================
 // 跟进消息起草（只读草稿）
 // ================================
 
@@ -1126,6 +1256,8 @@ mod tests {
             pipeline_stage: None,
             notes: None,
             interview_at: None,
+            interview_rounds: Vec::new(),
+            offer_package: None,
             recruiter_active_time: None,
             pre_match_score: None,
             pre_match_reason: None,
@@ -1177,6 +1309,8 @@ mod tests {
             pipeline_stage: None,
             notes: None,
             interview_at: None,
+            interview_rounds: Vec::new(),
+            offer_package: None,
             recruiter_active_time: None,
             pre_match_score: None,
             pre_match_reason: None,
@@ -1218,5 +1352,145 @@ mod tests {
 
         let empty_summary = JobAnalysisOutput::default();
         assert!(task.validate(&empty_summary).is_err());
+    }
+
+    #[test]
+    fn interview_prep_prompt_passes_through_template_syntax_in_jd_and_round_notes_safely() {
+        let job = crate::dao::model::JobDetail {
+            resume_delivery_pending: false,
+            source_url: None,
+            id: "boss-prep-1".into(),
+            platform: "boss".into(),
+            source_task_id: None,
+            profile_id: None,
+            profile_name: None,
+            profile_snapshot_id: None,
+            search_query: None,
+            greet_mode: None,
+            title: "云原生后端工程师".into(),
+            company_name: "星辰科技".into(),
+            detail: "熟悉 Helm {{ .Values.replicas }}、Jinja {{ env }} 与 {{__JOB_DETAIL__}}".into(),
+            salary: "30-45K".into(),
+            location: Some("北京".into()),
+            is_reply: true,
+            is_send_resume: true,
+            pipeline_stage: Some(crate::dao::model::JobPipelineStage::Interviewing),
+            notes: None,
+            interview_at: None,
+            interview_rounds: Vec::new(),
+            offer_package: None,
+            recruiter_active_time: None,
+            pre_match_score: None,
+            pre_match_reason: None,
+            created_at: "2026-12-02 10:00:00".into(),
+            resume_sent_at: None,
+            updated_at: "2026-12-02 10:00:00".into(),
+        };
+
+        let task = InterviewPrepTask::new(
+            &job,
+            "二面",
+            "简历：负责 {{service.name}} 高可用治理",
+            "",
+            "HR: 明天下午二面",
+            "轮次：一面｜结果：passed｜复盘笔记：追问了 {{__TARGET_ROUND__}} 与 Raft 选主",
+        );
+        assert_eq!(task.name(), "interview_prep");
+        assert_eq!(task.max_rounds(), 2);
+
+        let prompt = task
+            .build_prompt()
+            .expect("含 {{var}} 的 JD/简历/轮次复盘必须安全渲染");
+
+        assert!(prompt.contains("二面"));
+        assert!(prompt.contains("{{ .Values.replicas }}"));
+        assert!(prompt.contains("{{ env }}"));
+        assert!(prompt.contains("{{__JOB_DETAIL__}}"));
+        assert!(prompt.contains("{{service.name}}"));
+        assert!(prompt.contains("{{__TARGET_ROUND__}}"));
+        assert!(prompt.contains("Raft 选主"));
+        assert!(prompt.contains(MISSING));
+        assert!(!prompt.contains("{{__RESUME_CONTEXT__}}"));
+        assert!(!prompt.contains("{{__PRIOR_ROUNDS_CONTEXT__}}"));
+        assert!(!prompt.contains("{{__NO_INJECTION__}}"));
+        assert!(!prompt.contains("{{__JSON_ONLY__}}"));
+    }
+
+    #[test]
+    fn interview_prep_parses_json_wrapped_in_think_prose_and_fences_with_defaults() {
+        let job = crate::dao::model::JobDetail {
+            resume_delivery_pending: false,
+            source_url: None,
+            id: "boss-prep-2".into(),
+            platform: "boss".into(),
+            source_task_id: None,
+            profile_id: None,
+            profile_name: None,
+            profile_snapshot_id: None,
+            search_query: None,
+            greet_mode: None,
+            title: "Rust 基础架构".into(),
+            company_name: "星辰科技".into(),
+            detail: "Rust / 分布式存储".into(),
+            salary: "35-50K".into(),
+            location: Some("上海".into()),
+            is_reply: true,
+            is_send_resume: true,
+            pipeline_stage: None,
+            notes: None,
+            interview_at: None,
+            interview_rounds: Vec::new(),
+            offer_package: None,
+            recruiter_active_time: None,
+            pre_match_score: None,
+            pre_match_reason: None,
+            created_at: "2026-12-02 10:00:00".into(),
+            resume_sent_at: None,
+            updated_at: "2026-12-02 10:00:00".into(),
+        };
+        let task = InterviewPrepTask::new(&job, "二面", "5年 Rust 经验", "", "", "");
+
+        let raw = r#"<think>分析候选人亮点 {草稿}</think>
+好的，以下是为二面准备的结构化方案：
+```json
+{
+  "resume_tailor_diffs": [
+    {
+      "section": "项目经历",
+      "before": "负责存储引擎开发",
+      "after": "主导基于 Rust 的 LSM-Tree 存储引擎重构，P99 延迟下降 42%",
+      "rationale": "直接命中 JD 的高吞吐与低延迟要求"
+    }
+  ],
+  "star_pitches": [
+    {
+      "topic": "存储引擎重构",
+      "situation": "写放大严重导致尾部抖动",
+      "task": "三个月内将 P99 控制在 15ms 以内",
+      "action": "引入分层 Compaction 与无锁缓存",
+      "result": "P99 下降 42%，机器成本节省 30%",
+      "pitch_2min": "我在上一个核心项目里主导了存储引擎重构……"
+    }
+  ],
+  "salary_anchor": "结合 35-50K 区间，建议锚定 45K*16 薪，底线 40K。",
+  "next_round_focus": ["分布式一致性协议取舍", "线上故障排查与压测方法"],
+  "interviewer_questions": ["团队未来半年最大的架构瓶颈是什么？"]
+}
+```
+祝您二面顺利！"#;
+
+        let parsed = task.parse(raw).expect("应从思考标签、前言与围栏中提取 JSON");
+        assert_eq!(parsed.resume_tailor_diffs.len(), 1);
+        assert_eq!(parsed.resume_tailor_diffs[0].section, "项目经历");
+        assert_eq!(parsed.star_pitches.len(), 1);
+        assert_eq!(parsed.star_pitches[0].topic, "存储引擎重构");
+        assert!(parsed.salary_anchor.contains("45K"));
+        assert_eq!(parsed.next_round_focus.len(), 2);
+        assert_eq!(parsed.interviewer_questions.len(), 1);
+        assert!(task.validate(&parsed).is_ok());
+
+        // 空 JSON 触发校验失败，进而触发 Agent 2 轮返工
+        let empty = task.parse("{}").expect("空 JSON 靠 serde(default) 可反序列化");
+        assert!(task.validate(&empty).is_err());
     }
 }

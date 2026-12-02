@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Button,
+  Checkbox,
   Drawer,
   Dropdown,
   Empty,
@@ -21,6 +22,7 @@ import type { InputRef, MenuProps } from "antd";
 import {
   BarChartOutlined,
   CalendarOutlined,
+  CheckSquareOutlined,
   DeleteOutlined,
   DownOutlined,
   DownloadOutlined,
@@ -370,7 +372,98 @@ function comparePriorityLaneJobs(a: JobListItem, b: JobListItem, now: Date): num
   return b.created_at.localeCompare(a.created_at);
 }
 
-function groupByLane(jobs: JobListItem[]): Array<KanbanLane & { jobs: JobListItem[] }> {
+export type KanbanSortMode =
+  | "default"
+  | "match_score"
+  | "latest_message"
+  | "salary"
+  | "silent_longest";
+
+const KANBAN_SORT_OPTIONS: Array<{ value: KanbanSortMode; label: string }> = [
+  { value: "default", label: "默认排序" },
+  { value: "match_score", label: "匹配分优先" },
+  { value: "latest_message", label: "最新沟通" },
+  { value: "salary", label: "薪资优先" },
+  { value: "silent_longest", label: "沉默最久" },
+];
+
+export function parseSalaryMonthlyK(raw?: string | null): number {
+  if (!raw) return -1;
+  const text = raw.trim();
+  if (!text || /面议/.test(text)) return -1;
+
+  const monthsMatch = /([1-9]\d?(?:\.\d+)?)\s*薪/.exec(text);
+  const monthsFactor = monthsMatch ? Number(monthsMatch[1]) / 12 : 1;
+
+  const kMatch = /(\d+(?:\.\d+)?)\s*(?:[-~至]\s*(\d+(?:\.\d+)?))?\s*[kK千]/i.exec(text);
+  if (kMatch) {
+    const low = Number(kMatch[1]);
+    const high = kMatch[2] ? Number(kMatch[2]) : low;
+    if (Number.isFinite(low) && Number.isFinite(high)) {
+      return ((low + high) / 2) * monthsFactor;
+    }
+  }
+
+  const wanMatch = /(\d+(?:\.\d+)?)\s*(?:[-~至]\s*(\d+(?:\.\d+)?))?\s*[万wW]/.exec(text);
+  if (wanMatch) {
+    const low = Number(wanMatch[1]);
+    const high = wanMatch[2] ? Number(wanMatch[2]) : low;
+    if (Number.isFinite(low) && Number.isFinite(high)) {
+      const mid = (low + high) / 2;
+      const isAnnual = /年/.test(text) || (!/月/.test(text) && mid >= 10);
+      return isAnnual ? (mid * 10) / 12 : mid * 10 * monthsFactor;
+    }
+  }
+
+  const dayMatch = /(\d+(?:\.\d+)?)\s*(?:[-~至]\s*(\d+(?:\.\d+)?))?\s*元?\s*\/\s*[天日]/.exec(text);
+  if (dayMatch) {
+    const low = Number(dayMatch[1]);
+    const high = dayMatch[2] ? Number(dayMatch[2]) : low;
+    if (Number.isFinite(low) && Number.isFinite(high)) {
+      return (((low + high) / 2) * 22) / 1000;
+    }
+  }
+
+  const yuanMatch = /(\d{4,6})\s*(?:[-~至]\s*(\d{4,6}))?/.exec(text);
+  if (yuanMatch) {
+    const low = Number(yuanMatch[1]);
+    const high = yuanMatch[2] ? Number(yuanMatch[2]) : low;
+    if (Number.isFinite(low) && Number.isFinite(high)) {
+      return (((low + high) / 2) / 1000) * monthsFactor;
+    }
+  }
+
+  return -1;
+}
+
+function getEffectiveMatchScore(
+  job: JobListItem,
+  analyses: Record<string, InterviewJobAnalysis>,
+): number {
+  const analysis = analyses[job.id];
+  if (analysis && !analysis.parse_error) {
+    return analysis.match_score;
+  }
+  return job.pre_match_score ?? -1;
+}
+
+function compareDefaultGeneralLane(a: JobListItem, b: JobListItem): number {
+  const unreadA = a.unread_count ?? 0;
+  const unreadB = b.unread_count ?? 0;
+  if (unreadA > 0 !== unreadB > 0) {
+    return unreadB > 0 ? 1 : -1;
+  }
+  if (unreadA !== unreadB) {
+    return unreadB - unreadA;
+  }
+  return b.created_at.localeCompare(a.created_at);
+}
+
+function groupByLane(
+  jobs: JobListItem[],
+  analyses: Record<string, InterviewJobAnalysis>,
+  sortMode: KanbanSortMode,
+): Array<KanbanLane & { jobs: JobListItem[] }> {
   const lanes = KANBAN_LANES.map((lane) => ({ ...lane, jobs: [] as JobListItem[] }));
   for (const job of jobs) {
     const stage = resolveEffectiveStage(job);
@@ -378,9 +471,43 @@ function groupByLane(jobs: JobListItem[]): Array<KanbanLane & { jobs: JobListIte
     lane.jobs.push(job);
   }
   const now = new Date();
+  const nowMs = now.getTime();
   for (const lane of lanes) {
-    if (lane.key === "replied" || lane.key === "interview") {
-      lane.jobs.sort((a, b) => comparePriorityLaneJobs(a, b, now));
+    if (sortMode === "default") {
+      if (lane.key === "replied" || lane.key === "interview") {
+        lane.jobs.sort((a, b) => comparePriorityLaneJobs(a, b, now));
+      } else {
+        lane.jobs.sort(compareDefaultGeneralLane);
+      }
+    } else if (sortMode === "match_score") {
+      lane.jobs.sort((a, b) => {
+        const diff = getEffectiveMatchScore(b, analyses) - getEffectiveMatchScore(a, analyses);
+        if (diff !== 0) return diff;
+        const msgDiff = (b.latest_message_at ?? 0) - (a.latest_message_at ?? 0);
+        if (msgDiff !== 0) return msgDiff;
+        return b.created_at.localeCompare(a.created_at);
+      });
+    } else if (sortMode === "latest_message") {
+      lane.jobs.sort((a, b) => {
+        const msgDiff = (b.latest_message_at ?? 0) - (a.latest_message_at ?? 0);
+        if (msgDiff !== 0) return msgDiff;
+        const updDiff = b.updated_at.localeCompare(a.updated_at);
+        if (updDiff !== 0) return updDiff;
+        return b.created_at.localeCompare(a.created_at);
+      });
+    } else if (sortMode === "salary") {
+      lane.jobs.sort((a, b) => {
+        const salDiff = parseSalaryMonthlyK(b.salary) - parseSalaryMonthlyK(a.salary);
+        if (salDiff !== 0) return salDiff;
+        return b.created_at.localeCompare(a.created_at);
+      });
+    } else if (sortMode === "silent_longest") {
+      lane.jobs.sort((a, b) => {
+        const silentA = getSilentHours(a, nowMs) ?? -1;
+        const silentB = getSilentHours(b, nowMs) ?? -1;
+        if (silentB !== silentA) return silentB - silentA;
+        return b.created_at.localeCompare(a.created_at);
+      });
     }
   }
   return lanes;
@@ -400,7 +527,10 @@ function JobKanbanCard({
   job,
   analysis,
   dragging,
+  selectMode,
+  selected,
   silentThreshold,
+  onToggleSelect,
   onDragStart,
   onDragEnd,
   onOpenCard,
@@ -413,7 +543,10 @@ function JobKanbanCard({
   job: JobListItem;
   analysis?: InterviewJobAnalysis;
   dragging: boolean;
+  selectMode: boolean;
+  selected: boolean;
   silentThreshold: SilentThreshold;
+  onToggleSelect: (jobId: string) => void;
   onDragStart: (jobId: string) => void;
   onDragEnd: () => void;
   onOpenCard: (job: JobListItem) => void;
@@ -454,28 +587,50 @@ function JobKanbanCard({
     },
   ];
 
+  const handleCardActivate = () => {
+    if (selectMode) {
+      onToggleSelect(job.id);
+    } else {
+      onOpenCard(job);
+    }
+  };
+
   return (
     <div
-      className={`job-card${dragging ? " is-dragging" : ""}`}
+      className={`job-card${dragging ? " is-dragging" : ""}${selected ? " is-selected" : ""}`}
       role="button"
       tabIndex={0}
-      draggable
-      title="点击打开详情，拖拽卡片切换阶段"
+      draggable={!selectMode}
+      title={selectMode ? "点击切换选中状态" : "点击打开详情，拖拽卡片切换阶段"}
       onDragStart={(event) => {
+        if (selectMode) return;
         event.dataTransfer.setData("text/plain", job.id);
         event.dataTransfer.effectAllowed = "move";
         onDragStart(job.id);
       }}
       onDragEnd={onDragEnd}
-      onClick={() => onOpenCard(job)}
+      onClick={handleCardActivate}
       onKeyDown={(event) => {
         if (event.key === "Enter" || event.key === " ") {
           event.preventDefault();
-          onOpenCard(job);
+          handleCardActivate();
         }
       }}
     >
       <div className="job-card-top">
+        {selectMode && (
+          <span
+            className="job-card-select"
+            onClick={(event) => event.stopPropagation()}
+            onKeyDown={(event) => event.stopPropagation()}
+          >
+            <Checkbox
+              checked={selected}
+              aria-label={`选择 ${job.title}`}
+              onChange={() => onToggleSelect(job.id)}
+            />
+          </span>
+        )}
         <div className="job-card-title">{job.title}</div>
         {(job.unread_count ?? 0) > 0 && (
           <span className="job-card-unread">未读 {job.unread_count}</span>
@@ -600,8 +755,12 @@ function JobKanbanCard({
 function KanbanView({
   jobs,
   analyses,
+  sortMode,
+  selectMode,
+  selectedIdSet,
   hideEmptyLanes,
   silentThreshold,
+  onToggleSelect,
   onResetFilters,
   onOpenCard,
   onOpenChat,
@@ -612,8 +771,12 @@ function KanbanView({
 }: {
   jobs: JobListItem[];
   analyses: Record<string, InterviewJobAnalysis>;
+  sortMode: KanbanSortMode;
+  selectMode: boolean;
+  selectedIdSet: ReadonlySet<string>;
   hideEmptyLanes: boolean;
   silentThreshold: SilentThreshold;
+  onToggleSelect: (jobId: string) => void;
   onResetFilters: () => void;
   onOpenCard: (job: JobListItem) => void;
   onOpenChat: (job: JobListItem) => void;
@@ -622,7 +785,10 @@ function KanbanView({
   onDelete: (job: JobListItem) => void;
   onChangeStage: (job: JobListItem, stage: JobPipelineStage) => void;
 }) {
-  const allLanes = useMemo(() => groupByLane(jobs), [jobs]);
+  const allLanes = useMemo(
+    () => groupByLane(jobs, analyses, sortMode),
+    [analyses, jobs, sortMode],
+  );
   const visibleLanes = useMemo(
     () => (hideEmptyLanes ? allLanes.filter((lane) => lane.jobs.length > 0) : allLanes),
     [allLanes, hideEmptyLanes],
@@ -732,7 +898,10 @@ function KanbanView({
                     job={job}
                     analysis={analyses[job.id]}
                     dragging={draggingId === job.id}
+                    selectMode={selectMode}
+                    selected={selectedIdSet.has(job.id)}
                     silentThreshold={silentThreshold}
+                    onToggleSelect={onToggleSelect}
                     onDragStart={setDraggingId}
                     onDragEnd={() => {
                       setDraggingId(null);
@@ -777,6 +946,8 @@ export interface JobDataPageProps {
   onInspectHandled?: () => void;
   /** 将最新未读数与岗位列表同步给外层导航栏与命令面板 */
   onJobsSummaryChange?: (summary: { unreadTotal: number; jobs: JobListItem[] }) => void;
+  /** 批量拉黑公司等写回配置后通知外层刷新本地配置 */
+  onConfigRefresh?: () => void | Promise<void>;
 }
 
 /** 跨 tab 卸载/重挂载记住已消费的 openInsightsToken，避免从工作台跳转首次不触发，也避免切回页签重复弹出 */
@@ -794,6 +965,7 @@ const JobDataPage = ({
   inspectJobId,
   onInspectHandled,
   onJobsSummaryChange,
+  onConfigRefresh,
 }: JobDataPageProps) => {
   const [jobs, setJobs] = useState<JobListItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -810,9 +982,14 @@ const JobDataPage = ({
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("detail");
   const [insightsOpen, setInsightsOpen] = useState(false);
   const [viewMode, setViewMode] = useState<"table" | "kanban">("kanban");
+  const [kanbanSort, setKanbanSort] = useState<KanbanSortMode>("default");
+  const [kanbanSelectMode, setKanbanSelectMode] = useState(false);
   const [selectedJobIds, setSelectedJobIds] = useState<React.Key[]>([]);
   const [batchAnalyzing, setBatchAnalyzing] = useState(false);
+  const [batchUpdatingStage, setBatchUpdatingStage] = useState(false);
+  const [batchBlacklisting, setBatchBlacklisting] = useState(false);
   const [batchDeleting, setBatchDeleting] = useState(false);
+  const [archivingStale, setArchivingStale] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [syncMetaList, setSyncMetaList] = useState<PlatformSyncMeta[]>([]);
@@ -1073,6 +1250,99 @@ const JobDataPage = ({
     }
   }, [loadJobs, messageApi, selectedJobIds]);
 
+  const handleBatchUpdateStage = useCallback(
+    async (stage: JobPipelineStage) => {
+      const jobIds = selectedJobIds.map(String);
+      if (jobIds.length === 0) return;
+      setBatchUpdatingStage(true);
+      try {
+        const result = await invoke<CommandResult<number>>("job_batch_update_stage", {
+          jobIds,
+          stage,
+        });
+        if (!result.success) {
+          messageApi.error(commandErrorMessage(result.error, "批量更新阶段失败"));
+          return;
+        }
+        messageApi.success(
+          `已将 ${result.data ?? jobIds.length} 条岗位更新为「${STAGE_META[stage].label}」`,
+        );
+        setSelectedJobIds([]);
+        void loadJobs(false);
+      } catch (error: unknown) {
+        messageApi.error(error instanceof Error ? error.message : "批量更新阶段失败");
+      } finally {
+        setBatchUpdatingStage(false);
+      }
+    },
+    [loadJobs, messageApi, selectedJobIds],
+  );
+
+  const handleBatchBlacklist = useCallback(async () => {
+    const jobIds = selectedJobIds.map(String);
+    if (jobIds.length === 0) return;
+    setBatchBlacklisting(true);
+    try {
+      const result = await invoke<CommandResult<number>>("job_batch_blacklist_companies", {
+        jobIds,
+      });
+      if (!result.success) {
+        messageApi.error(commandErrorMessage(result.error, "批量拉黑公司失败"));
+        return;
+      }
+      messageApi.success(`已拉黑 ${result.data ?? 0} 家公司`);
+      setSelectedJobIds([]);
+      await Promise.all([loadJobs(false), Promise.resolve(onConfigRefresh?.())]);
+    } catch (error: unknown) {
+      messageApi.error(error instanceof Error ? error.message : "批量拉黑公司失败");
+    } finally {
+      setBatchBlacklisting(false);
+    }
+  }, [loadJobs, messageApi, onConfigRefresh, selectedJobIds]);
+
+  const handleArchiveStale = useCallback(async () => {
+    setArchivingStale(true);
+    try {
+      const result = await invoke<CommandResult<number>>("job_archive_stale", {
+        staleDays: 14,
+      });
+      if (!result.success) {
+        messageApi.error(commandErrorMessage(result.error, "归档过期岗位失败"));
+        return;
+      }
+      const count = result.data ?? 0;
+      messageApi.success(`已归档 ${count} 条过期岗位`);
+      if (count > 0) {
+        void loadJobs(false);
+      }
+    } catch (error: unknown) {
+      messageApi.error(error instanceof Error ? error.message : "归档过期岗位失败");
+    } finally {
+      setArchivingStale(false);
+    }
+  }, [loadJobs, messageApi]);
+
+  const selectedIdSet = useMemo(
+    () => new Set(selectedJobIds.map(String)),
+    [selectedJobIds],
+  );
+
+  const handleToggleSelectJob = useCallback((jobId: string) => {
+    setSelectedJobIds((prev) => {
+      const exists = prev.some((key) => String(key) === jobId);
+      return exists ? prev.filter((key) => String(key) !== jobId) : [...prev, jobId];
+    });
+  }, []);
+
+  const handleToggleKanbanSelectMode = useCallback(() => {
+    setKanbanSelectMode((prev) => {
+      if (prev) {
+        setSelectedJobIds([]);
+      }
+      return !prev;
+    });
+  }, []);
+
   const handleChangeStage = useCallback(
     async (job: JobListItem, nextStage: JobPipelineStage) => {
       const {
@@ -1086,6 +1356,7 @@ const JobDataPage = ({
         canonical_company: _cc,
         cross_platform_siblings: _cps,
         company_reply_stats: _crs,
+        extracted_interview_hint: _eih,
         ...detail
       } = job;
       const updated: JobDetail = { ...detail, pipeline_stage: nextStage };
@@ -1726,32 +1997,6 @@ const JobDataPage = ({
               ]}
             />
           )}
-
-          {viewMode === "table" && selectedJobIds.length > 0 && (
-            <>
-              <Button
-                size="small"
-                type="primary"
-                icon={<ThunderboltOutlined />}
-                loading={batchAnalyzing}
-                onClick={() => void handleBatchAnalyze()}
-              >
-                批量分析 · {selectedJobIds.length}
-              </Button>
-              <Popconfirm
-                title={`确定批量删除已选的 ${selectedJobIds.length} 条岗位？`}
-                description="删除后无法恢复。"
-                okText="确认删除"
-                cancelText="取消"
-                okButtonProps={{ danger: true }}
-                onConfirm={() => void handleBatchDelete()}
-              >
-                <Button size="small" danger icon={<DeleteOutlined />} loading={batchDeleting}>
-                  批量删除
-                </Button>
-              </Popconfirm>
-            </>
-          )}
         </div>
 
         <div className="job-toolbar-right">
@@ -1781,6 +2026,39 @@ const JobDataPage = ({
               {activeSecondaryFilterCount > 0 && <span className="job-filter-dot" />}
             </Button>
           </Popover>
+
+          {viewMode === "kanban" && (
+            <>
+              <Select<KanbanSortMode>
+                size="small"
+                aria-label="看板排序"
+                style={{ width: 108 }}
+                value={kanbanSort}
+                options={KANBAN_SORT_OPTIONS}
+                onChange={setKanbanSort}
+              />
+              <Button
+                size="small"
+                type={kanbanSelectMode ? "primary" : "default"}
+                icon={<CheckSquareOutlined />}
+                aria-pressed={kanbanSelectMode}
+                onClick={handleToggleKanbanSelectMode}
+              >
+                {kanbanSelectMode ? "退出多选" : "批量选择"}
+              </Button>
+            </>
+          )}
+
+          <Popconfirm
+            title="归档 14 天未回复的待跟进岗位？"
+            okText="确认归档"
+            cancelText="取消"
+            onConfirm={() => void handleArchiveStale()}
+          >
+            <Button size="small" icon={<InboxOutlined />} loading={archivingStale}>
+              归档 14 天未回复
+            </Button>
+          </Popconfirm>
 
           <Button
             size="small"
@@ -1920,6 +2198,97 @@ const JobDataPage = ({
         </div>
       </div>
 
+      {/* ── Unified batch CRM bar (Kanban & Table) ── */}
+      {selectedJobIds.length > 0 && (
+        <div className="job-batch-bar" role="region" aria-label="批量操作">
+          <span className="job-batch-count">已选 · {selectedJobIds.length}</span>
+          <div className="job-batch-actions">
+            <Dropdown
+              trigger={["click"]}
+              menu={{
+                items: STAGE_OPTIONS.map((opt) => ({
+                  key: opt.value,
+                  label: opt.label,
+                  onClick: () => void handleBatchUpdateStage(opt.value),
+                })),
+              }}
+            >
+              <Button size="small" loading={batchUpdatingStage}>
+                批量改阶段 <DownOutlined />
+              </Button>
+            </Dropdown>
+            <Button
+              size="small"
+              icon={<InboxOutlined />}
+              loading={batchUpdatingStage}
+              onClick={() => void handleBatchUpdateStage("archived")}
+            >
+              批量归档
+            </Button>
+            <Popconfirm
+              title={`将已选 ${selectedJobIds.length} 条岗位对应的公司加入全局黑名单？`}
+              okText="确认拉黑"
+              cancelText="取消"
+              okButtonProps={{ danger: true }}
+              onConfirm={() => void handleBatchBlacklist()}
+            >
+              <Button
+                size="small"
+                danger
+                icon={<StopOutlined />}
+                loading={batchBlacklisting}
+              >
+                批量拉黑公司
+              </Button>
+            </Popconfirm>
+            <Button
+              size="small"
+              type="primary"
+              icon={<ThunderboltOutlined />}
+              loading={batchAnalyzing}
+              onClick={() => void handleBatchAnalyze()}
+            >
+              批量分析 · {selectedJobIds.length}
+            </Button>
+            <Popconfirm
+              title={`确定批量删除已选的 ${selectedJobIds.length} 条岗位？`}
+              description="删除后无法恢复。"
+              okText="确认删除"
+              cancelText="取消"
+              okButtonProps={{ danger: true }}
+              onConfirm={() => void handleBatchDelete()}
+            >
+              <Button size="small" danger icon={<DeleteOutlined />} loading={batchDeleting}>
+                批量删除
+              </Button>
+            </Popconfirm>
+          </div>
+          <div className="job-batch-meta">
+            {viewMode === "kanban" && filteredJobs.length > selectedJobIds.length && (
+              <Button
+                size="small"
+                type="link"
+                onClick={() => setSelectedJobIds(filteredJobs.map((item) => item.id))}
+                style={{ padding: "0 4px" }}
+              >
+                全选当前 · {filteredJobs.length}
+              </Button>
+            )}
+            <Button
+              size="small"
+              type="link"
+              onClick={() => {
+                setSelectedJobIds([]);
+                setKanbanSelectMode(false);
+              }}
+              style={{ padding: "0 4px" }}
+            >
+              取消选择
+            </Button>
+          </div>
+        </div>
+      )}
+
       {/* ── Upcoming interview countdown strip ── */}
       {nextUpcomingInterview && (
         <div className="interview-countdown-strip">
@@ -1956,8 +2325,12 @@ const JobDataPage = ({
         <KanbanView
           jobs={filteredJobs}
           analyses={analyses}
+          sortMode={kanbanSort}
+          selectMode={kanbanSelectMode}
+          selectedIdSet={selectedIdSet}
           hideEmptyLanes={FOCUSED_FILTERS.has(quickFilter)}
           silentThreshold={silentHours}
+          onToggleSelect={handleToggleSelectJob}
           onResetFilters={resetAllFilters}
           onOpenCard={(job) => openInspector(job)}
           onOpenChat={(job) => openInspector(job, "chat")}
@@ -1981,7 +2354,7 @@ const JobDataPage = ({
             rowKey="id"
             columns={columns}
             dataSource={filteredJobs}
-            loading={loading || batchAnalyzing || batchDeleting}
+            loading={loading || batchAnalyzing || batchDeleting || batchUpdatingStage || batchBlacklisting}
             rowSelection={{
               selectedRowKeys: selectedJobIds,
               onChange: setSelectedJobIds,

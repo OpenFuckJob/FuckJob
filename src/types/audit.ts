@@ -116,6 +116,7 @@ const LLM_TASK_KIND_MAP: Record<string, string> = {
   job_analysis: "岗位分析",
   analysis: "岗位分析",
   interview_analysis: "岗位分析",
+  interview_prep: "面试冲刺",
   followup_draft: "破冰起草",
   follow_up: "破冰起草",
   followup: "破冰起草",

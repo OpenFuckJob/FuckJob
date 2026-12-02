@@ -1,6 +1,7 @@
-use crate::dao::model::JobDetail;
+use crate::dao::model::{JobDetail, JobPipelineStage};
 use crate::dao::store::{BatchResult, JsonStore};
 use anyhow::Result;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -200,14 +201,98 @@ pub fn find_resume_sent() -> Result<Vec<JobDetail>> {
     store().query(|j| j.is_send_resume)
 }
 
-pub fn batch_upsert<F>(mut items: Vec<JobDetail>, should_update: F) -> Result<BatchResult>
+fn merge_upsert_into_slice<F>(
+    items: &mut Vec<JobDetail>,
+    incoming: Vec<JobDetail>,
+    should_update: F,
+) -> BatchResult
 where
     F: Fn(&JobDetail, &JobDetail) -> bool,
 {
-    for job in &mut items { fill_source_url(job); }
-    let result=store().batch_upsert(items, should_update)?;
-    super::notify_job_data_changed();
+    let mut index_map: HashMap<String, usize> = items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| (item.id.clone(), i))
+        .collect();
+    let mut result = BatchResult::default();
+    for mut incoming_item in incoming {
+        fill_source_url(&mut incoming_item);
+        if let Some(&idx) = index_map.get(&incoming_item.id) {
+            if should_update(&items[idx], &incoming_item) {
+                if incoming_item.interview_rounds.is_empty()
+                    && !items[idx].interview_rounds.is_empty()
+                {
+                    incoming_item.interview_rounds = items[idx].interview_rounds.clone();
+                }
+                if incoming_item.offer_package.is_none() && items[idx].offer_package.is_some() {
+                    incoming_item.offer_package = items[idx].offer_package.clone();
+                }
+                items[idx] = incoming_item;
+                result.updated += 1;
+            }
+        } else {
+            index_map.insert(incoming_item.id.clone(), items.len());
+            items.push(incoming_item);
+            result.added += 1;
+        }
+    }
+    result
+}
+
+pub fn batch_upsert<F>(items: Vec<JobDetail>, should_update: F) -> Result<BatchResult>
+where
+    F: Fn(&JobDetail, &JobDetail) -> bool,
+{
+    let result = store().transaction(|existing| {
+        let res = merge_upsert_into_slice(existing, items, &should_update);
+        let changed = res.added > 0 || res.updated > 0;
+        Ok((res, changed))
+    })?;
+    if result.added > 0 || result.updated > 0 {
+        super::notify_job_data_changed();
+    }
     Ok(result)
+}
+
+pub(crate) fn batch_update_stage_in(
+    store: &JsonStore<JobDetail>,
+    ids: &[String],
+    stage: JobPipelineStage,
+    updated_at: &str,
+) -> Result<Vec<JobDetail>> {
+    let id_set: HashSet<&str> = ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .collect();
+    if id_set.is_empty() {
+        return Ok(Vec::new());
+    }
+    store.transaction(|jobs| {
+        let mut updated = Vec::new();
+        for job in jobs.iter_mut() {
+            if id_set.contains(job.id.as_str()) {
+                job.pipeline_stage = Some(stage);
+                job.updated_at = updated_at.to_string();
+                fill_source_url(job);
+                updated.push(job.clone());
+            }
+        }
+        let changed = !updated.is_empty();
+        Ok((updated, changed))
+    })
+}
+
+pub fn batch_update_stage(
+    ids: &[String],
+    stage: JobPipelineStage,
+    updated_at: &str,
+) -> Result<Vec<JobDetail>> {
+    let updated = batch_update_stage_in(store(), ids, stage, updated_at)?;
+    if !updated.is_empty() {
+        super::notify_job_data_changed();
+    }
+    Ok(updated)
 }
 
 pub fn replace_all(mut items: Vec<JobDetail>) -> Result<()> {
@@ -303,6 +388,20 @@ mod tests {
         item.pipeline_stage = Some(crate::dao::model::JobPipelineStage::InterviewScheduled);
         item.notes = Some("二面准备系统设计".into());
         item.interview_at = Some("2026-12-01 14:00".into());
+        item.interview_rounds = vec![crate::dao::model::InterviewRound {
+            id: "r1".into(),
+            round_name: "一面".into(),
+            scheduled_at: Some("2026-12-01 14:00".into()),
+            interviewer: Some("张工".into()),
+            meeting_link: Some("https://meeting.tencent.com/dm/abc".into()),
+            outcome: Some("passed".into()),
+            notes: Some("问了 Tokio 调度".into()),
+        }];
+        item.offer_package = Some(crate::dao::model::OfferPackage {
+            base_monthly_k: Some(35.0),
+            months: Some(15.0),
+            ..Default::default()
+        });
         let mut jobs = vec![item];
 
         let (patched, changed) = patch_in_slice(&mut jobs, "boss-1", &mut |job| {
@@ -318,10 +417,48 @@ mod tests {
         );
         assert_eq!(patched.notes.as_deref(), Some("二面准备系统设计"));
         assert_eq!(patched.interview_at.as_deref(), Some("2026-12-01 14:00"));
+        assert_eq!(patched.interview_rounds.len(), 1);
+        assert_eq!(patched.interview_rounds[0].round_name, "一面");
+        assert_eq!(
+            patched.offer_package.as_ref().and_then(|p| p.base_monthly_k),
+            Some(35.0)
+        );
 
         let (missing, missing_changed) = patch_in_slice(&mut jobs, "nope", &mut |_| true);
         assert!(missing.is_none());
         assert!(!missing_changed);
+    }
+
+    #[test]
+    fn merge_upsert_preserves_existing_interview_rounds_and_offer_package_when_incoming_empty() {
+        let mut existing = job("boss-1", "boss");
+        existing.interview_rounds = vec![crate::dao::model::InterviewRound {
+            id: "r1".into(),
+            round_name: "技术一面".into(),
+            outcome: Some("passed".into()),
+            ..Default::default()
+        }];
+        existing.offer_package = Some(crate::dao::model::OfferPackage {
+            base_monthly_k: Some(40.0),
+            months: Some(16.0),
+            ..Default::default()
+        });
+
+        let mut incoming = job("boss-1", "boss");
+        incoming.is_reply = true;
+        incoming.updated_at = "2026-12-02 12:00:00".into();
+
+        let mut items = vec![existing];
+        let res = merge_upsert_into_slice(&mut items, vec![incoming], |_, _| true);
+        assert_eq!(res.updated, 1);
+        assert_eq!(res.added, 0);
+        assert!(items[0].is_reply);
+        assert_eq!(items[0].interview_rounds.len(), 1);
+        assert_eq!(items[0].interview_rounds[0].round_name, "技术一面");
+        assert_eq!(
+            items[0].offer_package.as_ref().and_then(|o| o.base_monthly_k),
+            Some(40.0)
+        );
     }
 
     #[test]

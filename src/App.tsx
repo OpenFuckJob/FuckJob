@@ -827,6 +827,7 @@ function MainShell({
           inspectJobId={inspectJobId}
           onInspectHandled={clearInspectJob}
           onJobsSummaryChange={handleJobsSummaryChange}
+          onConfigRefresh={onConfigImported}
         />
       </Suspense>
     ) : (

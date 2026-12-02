@@ -78,6 +78,8 @@ pub enum NotificationEvent {
     RiskAlert,
     HrReply,
     InterviewInvite,
+    InterviewReminder,
+    DailyDigest,
     Test,
 }
 
@@ -88,26 +90,35 @@ impl NotificationEvent {
             Self::RiskAlert => "风控/异常提醒",
             Self::HrReply => "收到 HR 回复",
             Self::InterviewInvite => "收到约面邀请",
+            Self::InterviewReminder => "面试即将开始",
+            Self::DailyDigest => "今日求职日报",
             Self::Test => "连接测试",
         }
     }
 }
 
-/// 发送零配置系统原生桌面通知，并向前端广播通知事件。失败时静默忽略，绝不阻断 RPA。
-pub fn send_desktop_notification(event: NotificationEvent, title: &str, body: &str) {
-    if event == NotificationEvent::Test {
-        return;
+/// 判断系统原生桌面通知在当前配置下是否应当触发。
+pub fn should_send_desktop(
+    desktop_enabled: bool,
+    config: &NotificationConfig,
+    event: NotificationEvent,
+) -> bool {
+    if !desktop_enabled || event == NotificationEvent::Test {
+        return false;
     }
-    let Some(handle) = APP_HANDLE.get() else {
-        return;
-    };
-    let enabled = crate::config::load_app_config_inner(handle.clone())
-        .map(|cfg| cfg.desktop_notifications_enabled)
-        .unwrap_or(true);
-    if !enabled {
-        return;
+    match event {
+        NotificationEvent::InterviewReminder => config.enable_interview_reminder,
+        NotificationEvent::DailyDigest => config.enable_daily_digest,
+        _ => true,
     }
+}
 
+fn show_desktop_notification(
+    handle: &tauri::AppHandle,
+    event: NotificationEvent,
+    title: &str,
+    body: &str,
+) {
     let trimmed_title = title.trim();
     let trimmed_body = body.trim();
     let display_title = if trimmed_title.is_empty() {
@@ -136,6 +147,49 @@ pub fn send_desktop_notification(event: NotificationEvent, title: &str, body: &s
             "body": trimmed_body,
         }),
     );
+}
+
+/// 发送零配置系统原生桌面通知，并向前端广播通知事件。失败时静默忽略，绝不阻断 RPA。
+pub fn send_desktop_notification(event: NotificationEvent, title: &str, body: &str) {
+    if event == NotificationEvent::Test {
+        return;
+    }
+    let Some(handle) = APP_HANDLE.get() else {
+        return;
+    };
+    let allowed = match crate::config::load_app_config_inner(handle.clone()) {
+        Ok(cfg) => should_send_desktop(
+            cfg.desktop_notifications_enabled,
+            &cfg.notification_config,
+            event,
+        ),
+        Err(_) => should_send_desktop(true, &NotificationConfig::default(), event),
+    };
+    if !allowed {
+        return;
+    }
+
+    show_desktop_notification(handle, event, title, body);
+}
+
+/// 手动触发类桌面通知（如用户主动点击立即发送日报），仅受 `desktop_notifications_enabled` 总开关控制。
+pub fn send_desktop_notification_direct(
+    handle: &tauri::AppHandle,
+    event: NotificationEvent,
+    title: &str,
+    body: &str,
+) {
+    if event == NotificationEvent::Test {
+        return;
+    }
+    let enabled = crate::config::load_app_config_inner(handle.clone())
+        .map(|cfg| cfg.desktop_notifications_enabled)
+        .unwrap_or(true);
+    if !enabled {
+        return;
+    }
+
+    show_desktop_notification(handle, event, title, body);
 }
 
 /// 按提供商拼装 Webhook 请求体。纯函数，便于单测验证各平台格式。
@@ -181,15 +235,22 @@ pub fn build_webhook_payload(
 
 /// 判断该事件在当前通知配置下是否应当发送。
 pub fn should_send(config: &NotificationConfig, event: NotificationEvent) -> bool {
-    if !config.enabled || config.webhook_url.trim().is_empty() {
+    if !should_send_webhook_direct(config) {
         return false;
     }
     match event {
         NotificationEvent::ManualReview => config.notify_manual_review,
         NotificationEvent::RiskAlert => config.notify_risk_alert,
         NotificationEvent::HrReply | NotificationEvent::InterviewInvite => config.notify_hr_reply,
+        NotificationEvent::InterviewReminder => config.enable_interview_reminder,
+        NotificationEvent::DailyDigest => config.enable_daily_digest,
         NotificationEvent::Test => true,
     }
+}
+
+/// 判断手动触发类通知（例如立即发送日报）是否具备可用的 Webhook 配置。
+pub fn should_send_webhook_direct(config: &NotificationConfig) -> bool {
+    config.enabled && !config.webhook_url.trim().is_empty()
 }
 
 /// 校验 Webhook URL 合法性（只允许 http/https，拒绝无效地址）。
@@ -330,22 +391,18 @@ pub async fn send_webhook(
     Ok(())
 }
 
-/// 在后台线程中非阻塞地触发通知；失败只打警告日志，绝不阻断求职主流程。
-pub fn notify_async(
+fn enqueue_webhook(
     config: &NotificationConfig,
     event: NotificationEvent,
-    title: impl Into<String>,
-    body: impl Into<String>,
+    title: String,
+    body: String,
 ) {
-    if !should_send(config, event) {
-        return;
-    }
     let job = NotifyJob {
         provider: config.provider,
         url: config.webhook_url.clone(),
         event,
-        title: title.into(),
-        body: body.into(),
+        title,
+        body,
         log_ctx: crate::logger::current_context(),
     };
     match notify_worker().try_send(job) {
@@ -357,6 +414,42 @@ pub fn notify_async(
             let _ = crate::logger::warning("实时通知后台线程不可用，已跳过一条待推送通知");
         }
     }
+}
+
+/// 在后台线程中非阻塞地触发通知；失败只打警告日志，绝不阻断求职主流程。
+pub fn notify_async(
+    config: &NotificationConfig,
+    event: NotificationEvent,
+    title: impl Into<String>,
+    body: impl Into<String>,
+) {
+    if !should_send(config, event) {
+        return;
+    }
+    enqueue_webhook(config, event, title.into(), body.into());
+}
+
+/// 按当前通知配置异步推送一条 Webhook 事件（遵守各事件分项开关）。
+pub fn notify_webhook_event(
+    config: &NotificationConfig,
+    event: NotificationEvent,
+    title: impl Into<String>,
+    body: impl Into<String>,
+) {
+    notify_async(config, event, title, body);
+}
+
+/// 手动触发 Webhook 推送（只要启用了 Webhook 且地址非空即推送，不受定时分项开关限制）。
+pub fn notify_webhook_direct(
+    config: &NotificationConfig,
+    event: NotificationEvent,
+    title: impl Into<String>,
+    body: impl Into<String>,
+) {
+    if !should_send_webhook_direct(config) {
+        return;
+    }
+    enqueue_webhook(config, event, title.into(), body.into());
 }
 
 thread_local! {
@@ -608,5 +701,72 @@ mod tests {
     #[test]
     fn shared_http_client_reuses_single_instance() {
         assert!(std::ptr::eq(shared_http_client(), shared_http_client()));
+    }
+
+    #[test]
+    fn interview_reminder_and_daily_digest_tags_payloads_and_toggles() {
+        assert_eq!(NotificationEvent::InterviewReminder.tag(), "面试即将开始");
+        assert_eq!(NotificationEvent::DailyDigest.tag(), "今日求职日报");
+
+        let reminder_feishu = build_webhook_payload(
+            NotificationProvider::Feishu,
+            NotificationEvent::InterviewReminder,
+            "星辰科技 · Rust 后端工程师",
+            "距离一面开始还有约 25 分钟（14:30）",
+        );
+        let reminder_text = reminder_feishu["content"]["text"].as_str().unwrap();
+        assert!(reminder_text.contains("【OfferFlow · 面试即将开始】星辰科技 · Rust 后端工程师"));
+        assert!(reminder_text.contains("距离一面开始还有约 25 分钟"));
+
+        let digest_generic = build_webhook_payload(
+            NotificationProvider::Generic,
+            NotificationEvent::DailyDigest,
+            "2026-12-02",
+            "投递打招呼：10 次",
+        );
+        assert_eq!(digest_generic["event"], "今日求职日报");
+        assert_eq!(digest_generic["title"], "2026-12-02");
+        assert!(digest_generic["text"]
+            .as_str()
+            .unwrap()
+            .contains("【OfferFlow · 今日求职日报】2026-12-02"));
+
+        let mut config = NotificationConfig::default();
+        assert!(should_send_desktop(
+            true,
+            &config,
+            NotificationEvent::InterviewReminder
+        ));
+        assert!(!should_send_desktop(
+            false,
+            &config,
+            NotificationEvent::InterviewReminder
+        ));
+        assert!(!should_send_desktop(
+            true,
+            &config,
+            NotificationEvent::DailyDigest
+        ));
+
+        config.enabled = true;
+        config.webhook_url = "https://open.feishu.cn/open-apis/bot/v2/hook/test".to_string();
+        assert!(should_send(&config, NotificationEvent::InterviewReminder));
+        assert!(!should_send(&config, NotificationEvent::DailyDigest));
+        assert!(should_send_webhook_direct(&config));
+
+        config.enable_interview_reminder = false;
+        config.enable_daily_digest = true;
+        assert!(!should_send(&config, NotificationEvent::InterviewReminder));
+        assert!(!should_send_desktop(
+            true,
+            &config,
+            NotificationEvent::InterviewReminder
+        ));
+        assert!(should_send(&config, NotificationEvent::DailyDigest));
+        assert!(should_send_desktop(
+            true,
+            &config,
+            NotificationEvent::DailyDigest
+        ));
     }
 }

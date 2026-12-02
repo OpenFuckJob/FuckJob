@@ -542,6 +542,8 @@ mod tests {
             pipeline_stage: None,
             notes: None,
             interview_at: None,
+            interview_rounds: Vec::new(),
+            offer_package: None,
             recruiter_active_time: None,
             pre_match_score: None,
             pre_match_reason: None,

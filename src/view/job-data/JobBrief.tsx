@@ -4,6 +4,7 @@ import {
   DatePicker,
   Empty,
   Input,
+  InputNumber,
   Popconfirm,
   Select,
   Skeleton,
@@ -17,24 +18,30 @@ import { commandErrorMessage, type CommandResult } from "../../types/command";
 import {
   CalendarOutlined,
   CheckOutlined,
+  DeleteOutlined,
   DownloadOutlined,
   EnvironmentOutlined,
   FileTextOutlined,
+  LinkOutlined,
   LoadingOutlined,
+  PlusOutlined,
   SaveOutlined,
   StopOutlined,
   UserOutlined,
 } from "@ant-design/icons";
 import { fetchJobDescription } from "../../lib/job-description";
+import { isSafeExternalUrl, openExternalUrl } from "../../lib/external-link";
 import {
   combineInterviewAt,
   exportInterviewIcsFile,
   parseInterviewDateTime,
 } from "../../lib/ics";
 import type {
+  InterviewRound,
   JobDetail,
   JobListItem,
   JobPipelineStage,
+  OfferPackage,
   ParsedJobDescription,
 } from "../../types/job-detail";
 import type { InterviewJobAnalysis } from "../../types/analysis";
@@ -285,11 +292,114 @@ function MetaItem({ label, value }: { label: string; value: React.ReactNode }) {
   );
 }
 
+const ROUND_NAME_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: "一面", label: "一面" },
+  { value: "二面", label: "二面" },
+  { value: "HR 面", label: "HR 面" },
+  { value: "终面", label: "终面" },
+];
+
+const ROUND_OUTCOME_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: "scheduled", label: "待进行" },
+  { value: "passed", label: "通过" },
+  { value: "rejected", label: "未通过" },
+  { value: "pending", label: "待定" },
+];
+
+const NOTE_TEMPLATES: ReadonlyArray<{ key: string; label: string; body: string }> = [
+  {
+    key: "round1_review",
+    label: "一面复盘",
+    body: "### 一面复盘\n- 考察重点：\n- 回答亮点：\n- 待补强问题：\n- 后续跟进：",
+  },
+  {
+    key: "salary_compare",
+    label: "薪资对比",
+    body: "### 薪资对比\n- 基本月薪：\n- 年终与期权：\n- 签字费与补贴：\n- 通勤与节奏：",
+  },
+  {
+    key: "questions",
+    label: "反问清单",
+    body: "### 反问清单\n- 团队当前核心业务目标与技术挑战？\n- 该岗位入职前三个月的期望产出？\n- 团队架构与日常协作节奏？",
+  },
+];
+
+function createRoundId(): string {
+  return `round-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function nextDefaultRoundName(existingCount: number): string {
+  const sequence = ["一面", "二面", "HR 面", "终面"];
+  return sequence[Math.min(existingCount, sequence.length - 1)];
+}
+
+function normalizeRounds(rounds?: InterviewRound[] | null): InterviewRound[] {
+  if (!rounds || rounds.length === 0) return [];
+  return rounds.map((round) => ({
+    id: round.id,
+    round_name: round.round_name.trim() || "一面",
+    scheduled_at: round.scheduled_at?.trim() || null,
+    interviewer: round.interviewer?.trim() || null,
+    meeting_link: round.meeting_link?.trim() || null,
+    outcome: round.outcome?.trim() || "scheduled",
+    notes: round.notes?.trim() || null,
+  }));
+}
+
+function normalizeOfferPackage(pkg?: OfferPackage | null): OfferPackage | null {
+  if (!pkg) return null;
+  const base_monthly_k =
+    typeof pkg.base_monthly_k === "number" &&
+    Number.isFinite(pkg.base_monthly_k) &&
+    pkg.base_monthly_k > 0
+      ? pkg.base_monthly_k
+      : null;
+  const months =
+    typeof pkg.months === "number" && Number.isFinite(pkg.months) && pkg.months > 0
+      ? pkg.months
+      : null;
+  const bonus_note = pkg.bonus_note?.trim() || null;
+  const equity_note = pkg.equity_note?.trim() || null;
+  const sign_on_note = pkg.sign_on_note?.trim() || null;
+  const commute_note = pkg.commute_note?.trim() || null;
+  const deadline = pkg.deadline?.trim() || null;
+  if (
+    base_monthly_k === null &&
+    months === null &&
+    bonus_note === null &&
+    equity_note === null &&
+    sign_on_note === null &&
+    commute_note === null &&
+    deadline === null
+  ) {
+    return null;
+  }
+  return {
+    base_monthly_k,
+    months,
+    bonus_note,
+    equity_note,
+    sign_on_note,
+    commute_note,
+    deadline,
+  };
+}
+
+function serializeRounds(rounds?: InterviewRound[] | null): string {
+  return JSON.stringify(normalizeRounds(rounds));
+}
+
+function serializeOfferPackage(pkg?: OfferPackage | null): string {
+  return JSON.stringify(normalizeOfferPackage(pkg));
+}
+
 interface SavedCrmSnapshot {
   jobId: string;
   pipeline_stage: JobPipelineStage | null;
   interview_at: string;
   notes: string;
+  rounds_json: string;
+  offer_json: string;
 }
 
 interface PendingCrmPersist {
@@ -297,6 +407,8 @@ interface PendingCrmPersist {
   pipeline_stage: JobPipelineStage | null;
   interview_at: string;
   notes: string;
+  interview_rounds: InterviewRound[];
+  offer_package: OfferPackage | null;
 }
 
 /**
@@ -310,7 +422,11 @@ type JobBriefInput = JobDetail &
   Partial<
     Pick<
       JobListItem,
-      "canonical_company" | "cross_platform_siblings" | "company_reply_stats"
+      | "canonical_company"
+      | "cross_platform_siblings"
+      | "company_reply_stats"
+      | "extracted_interview_hint"
+      | "effective_stage"
     >
   >;
 
@@ -343,6 +459,11 @@ const JobBrief = ({
   const [interviewDateDraft, setInterviewDateDraft] = useState<Date | null>(initialSplit.date);
   const [interviewNoteDraft, setInterviewNoteDraft] = useState<string>(initialSplit.note);
   const [notesDraft, setNotesDraft] = useState(job.notes ?? "");
+  const [roundsDraft, setRoundsDraft] = useState<InterviewRound[]>(
+    () => job.interview_rounds ?? [],
+  );
+  const [roundsExpanded, setRoundsExpanded] = useState(false);
+  const [offerDraft, setOfferDraft] = useState<OfferPackage>(() => job.offer_package ?? {});
   const [saveState, setSaveState] = useState<"idle" | "saving" | "saved">("idle");
 
   const savedSnapshotRef = useRef<SavedCrmSnapshot>({
@@ -350,6 +471,8 @@ const JobBrief = ({
     pipeline_stage: job.pipeline_stage ?? null,
     interview_at: (job.interview_at ?? "").trim(),
     notes: (job.notes ?? "").trim(),
+    rounds_json: serializeRounds(job.interview_rounds),
+    offer_json: serializeOfferPackage(job.offer_package),
   });
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const prevJobIdRef = useRef(job.id);
@@ -364,6 +487,11 @@ const JobBrief = ({
     [interviewDateDraft, interviewNoteDraft],
   );
 
+  const normalizedRounds = useMemo(() => normalizeRounds(roundsDraft), [roundsDraft]);
+  const normalizedOffer = useMemo(() => normalizeOfferPackage(offerDraft), [offerDraft]);
+  const roundsJson = useMemo(() => JSON.stringify(normalizedRounds), [normalizedRounds]);
+  const offerJson = useMemo(() => JSON.stringify(normalizedOffer), [normalizedOffer]);
+
   const resolvedInterview = useMemo(() => {
     if (interviewDateDraft && !Number.isNaN(interviewDateDraft.getTime())) {
       return { date: interviewDateDraft, note: interviewNoteDraft.trim() };
@@ -375,6 +503,10 @@ const JobBrief = ({
     stageDraft,
     interviewAtCombined,
     notesDraft,
+    normalizedRounds,
+    normalizedOffer,
+    roundsJson,
+    offerJson,
   });
 
   // Only keep loadedJobRef / pendingPersistRef synced while rendering the same job;
@@ -386,6 +518,10 @@ const JobBrief = ({
       stageDraft,
       interviewAtCombined,
       notesDraft,
+      normalizedRounds,
+      normalizedOffer,
+      roundsJson,
+      offerJson,
     };
     const snap = savedSnapshotRef.current;
     const nextStage = stageDraft ?? null;
@@ -395,13 +531,17 @@ const JobBrief = ({
       snap.jobId === job.id &&
       (snap.pipeline_stage !== nextStage ||
         snap.interview_at !== nextInterviewAt ||
-        snap.notes !== nextNotes)
+        snap.notes !== nextNotes ||
+        snap.rounds_json !== roundsJson ||
+        snap.offer_json !== offerJson)
     ) {
       pendingPersistRef.current = {
         job,
         pipeline_stage: nextStage,
         interview_at: nextInterviewAt,
         notes: nextNotes,
+        interview_rounds: normalizedRounds,
+        offer_package: normalizedOffer,
       };
     } else {
       pendingPersistRef.current = null;
@@ -413,13 +553,15 @@ const JobBrief = ({
     return (
       (current.stageDraft ?? null) !== snapshot.pipeline_stage ||
       current.interviewAtCombined.trim() !== snapshot.interview_at ||
-      current.notesDraft.trim() !== snapshot.notes
+      current.notesDraft.trim() !== snapshot.notes ||
+      current.roundsJson !== snapshot.rounds_json ||
+      current.offerJson !== snapshot.offer_json
     );
   }, []);
 
   const persistCrm = useCallback(
     async (silent = false, explicitPending?: PendingCrmPersist) => {
-      if (!explicitPending && debounceTimerRef.current) {
+      if (debounceTimerRef.current) {
         clearTimeout(debounceTimerRef.current);
         debounceTimerRef.current = null;
       }
@@ -434,6 +576,14 @@ const JobBrief = ({
       const nextNotes = explicitPending
         ? explicitPending.notes
         : draftRef.current.notesDraft.trim();
+      const nextRounds = explicitPending
+        ? normalizeRounds(explicitPending.interview_rounds)
+        : draftRef.current.normalizedRounds;
+      const nextOffer = explicitPending
+        ? normalizeOfferPackage(explicitPending.offer_package)
+        : draftRef.current.normalizedOffer;
+      const nextRoundsJson = JSON.stringify(nextRounds);
+      const nextOfferJson = JSON.stringify(nextOffer);
 
       const isCurrentJob = prevJobIdRef.current === targetJob.id;
       const snap = savedSnapshotRef.current;
@@ -442,7 +592,9 @@ const JobBrief = ({
           snap.jobId === targetJob.id &&
           snap.pipeline_stage === nextStage &&
           snap.interview_at === nextInterviewAt &&
-          snap.notes === nextNotes
+          snap.notes === nextNotes &&
+          snap.rounds_json === nextRoundsJson &&
+          snap.offer_json === nextOfferJson
         ) {
           pendingPersistRef.current = null;
           return;
@@ -453,6 +605,8 @@ const JobBrief = ({
           pipeline_stage: nextStage,
           interview_at: nextInterviewAt,
           notes: nextNotes,
+          rounds_json: nextRoundsJson,
+          offer_json: nextOfferJson,
         };
         pendingPersistRef.current = null;
         if (mountedRef.current) {
@@ -466,6 +620,12 @@ const JobBrief = ({
           pipeline_stage: nextStage,
           interview_at: nextInterviewAt || null,
           notes: nextNotes || null,
+          ...(nextRounds.length > 0 || targetJob.interview_rounds !== undefined
+            ? { interview_rounds: nextRounds }
+            : {}),
+          ...(nextOffer !== null || targetJob.offer_package !== undefined
+            ? { offer_package: nextOffer }
+            : {}),
         };
         const result = await invoke<CommandResult<void>>("job_update", {
           id: targetJob.id,
@@ -515,12 +675,17 @@ const JobBrief = ({
       setInterviewDateDraft(split.date);
       setInterviewNoteDraft(split.note);
       setNotesDraft(job.notes ?? "");
+      setRoundsDraft(job.interview_rounds ?? []);
+      setRoundsExpanded(false);
+      setOfferDraft(job.offer_package ?? {});
       setSaveState("idle");
       savedSnapshotRef.current = {
         jobId: job.id,
         pipeline_stage: job.pipeline_stage ?? null,
         interview_at: (job.interview_at ?? "").trim(),
         notes: (job.notes ?? "").trim(),
+        rounds_json: serializeRounds(job.interview_rounds),
+        offer_json: serializeOfferPackage(job.offer_package),
       };
 
       if (pendingToFlush) {
@@ -540,6 +705,8 @@ const JobBrief = ({
     if (!isDirtyAgainstSnapshot(savedSnapshotRef.current)) {
       const incomingInterview = (job.interview_at ?? "").trim();
       const incomingNotes = (job.notes ?? "").trim();
+      const incomingRoundsJson = serializeRounds(job.interview_rounds);
+      const incomingOfferJson = serializeOfferPackage(job.offer_package);
       if (incomingInterview !== savedSnapshotRef.current.interview_at) {
         const split = splitInterviewDraft(job.interview_at);
         setInterviewDateDraft(split.date);
@@ -556,16 +723,42 @@ const JobBrief = ({
           notes: incomingNotes,
         };
       }
+      if (incomingRoundsJson !== savedSnapshotRef.current.rounds_json) {
+        setRoundsDraft(job.interview_rounds ?? []);
+        savedSnapshotRef.current = {
+          ...savedSnapshotRef.current,
+          rounds_json: incomingRoundsJson,
+        };
+      }
+      if (incomingOfferJson !== savedSnapshotRef.current.offer_json) {
+        setOfferDraft(job.offer_package ?? {});
+        savedSnapshotRef.current = {
+          ...savedSnapshotRef.current,
+          offer_json: incomingOfferJson,
+        };
+      }
     }
-  }, [isDirtyAgainstSnapshot, job, job.id, job.interview_at, job.notes, job.pipeline_stage, persistCrm]);
+  }, [
+    isDirtyAgainstSnapshot,
+    job,
+    job.id,
+    job.interview_at,
+    job.interview_rounds,
+    job.notes,
+    job.offer_package,
+    job.pipeline_stage,
+    persistCrm,
+  ]);
 
   const crmDirty =
     prevJobIdRef.current === job.id &&
     ((stageDraft ?? null) !== savedSnapshotRef.current.pipeline_stage ||
       interviewAtCombined.trim() !== savedSnapshotRef.current.interview_at ||
-      notesDraft.trim() !== savedSnapshotRef.current.notes);
+      notesDraft.trim() !== savedSnapshotRef.current.notes ||
+      roundsJson !== savedSnapshotRef.current.rounds_json ||
+      offerJson !== savedSnapshotRef.current.offer_json);
 
-  // 600ms debounced auto-save for notes, interview_at, and stage
+  // 600ms debounced auto-save for CRM fields
   useEffect(() => {
     if (!crmDirty) return;
     setSaveState("idle");
@@ -579,7 +772,144 @@ const JobBrief = ({
         debounceTimerRef.current = null;
       }
     };
-  }, [crmDirty, interviewAtCombined, notesDraft, persistCrm, stageDraft]);
+  }, [crmDirty, interviewAtCombined, notesDraft, offerJson, persistCrm, roundsJson, stageDraft]);
+
+  const activeStage = stageDraft ?? job.effective_stage ?? job.pipeline_stage ?? null;
+  const isInterviewOrOfferStage =
+    activeStage === "interview_scheduled" ||
+    activeStage === "interviewing" ||
+    activeStage === "offer";
+  const shouldShowRounds = roundsDraft.length > 0 || isInterviewOrOfferStage || roundsExpanded;
+  const shouldShowOffer = activeStage === "offer" || normalizedOffer !== null;
+
+  const estimatedAnnualWan = useMemo(() => {
+    const base = offerDraft.base_monthly_k;
+    const months = offerDraft.months;
+    if (
+      typeof base === "number" &&
+      Number.isFinite(base) &&
+      base > 0 &&
+      typeof months === "number" &&
+      Number.isFinite(months) &&
+      months > 0
+    ) {
+      return ((base * months) / 10).toFixed(1);
+    }
+    return null;
+  }, [offerDraft.base_monthly_k, offerDraft.months]);
+
+  const extractedHint =
+    job.extracted_interview_hint?.suggested_time?.trim() && !interviewAtCombined.trim()
+      ? job.extracted_interview_hint
+      : null;
+
+  const handleApplyInterviewHint = () => {
+    if (!extractedHint) return;
+    const suggested = extractedHint.suggested_time.trim();
+    const split = splitInterviewDraft(suggested);
+    const nextInterviewAt = combineInterviewAt(split.date, split.note).trim() || suggested;
+
+    let nextRounds = roundsDraft;
+    const meetingLink = extractedHint.meeting_link?.trim() || "";
+    if (meetingLink) {
+      const alreadyHasLink = roundsDraft.some(
+        (round) => (round.meeting_link ?? "").trim() === meetingLink,
+      );
+      if (!alreadyHasLink) {
+        const firstRoundIdx = roundsDraft.findIndex(
+          (round) => round.round_name.trim() === "一面" && !(round.meeting_link ?? "").trim(),
+        );
+        if (firstRoundIdx >= 0) {
+          nextRounds = roundsDraft.map((round, index) =>
+            index === firstRoundIdx
+              ? {
+                  ...round,
+                  scheduled_at: round.scheduled_at?.trim() || nextInterviewAt,
+                  meeting_link: meetingLink,
+                }
+              : round,
+          );
+        } else {
+          nextRounds = [
+            ...roundsDraft,
+            {
+              id: createRoundId(),
+              round_name: "一面",
+              scheduled_at: nextInterviewAt,
+              interviewer: null,
+              meeting_link: meetingLink,
+              outcome: "scheduled",
+              notes: null,
+            },
+          ];
+        }
+      }
+      setRoundsDraft(nextRounds);
+      setRoundsExpanded(true);
+    }
+
+    setInterviewDateDraft(split.date);
+    setInterviewNoteDraft(split.note);
+
+    const normalizedNextRounds = normalizeRounds(nextRounds);
+    draftRef.current = {
+      ...draftRef.current,
+      interviewAtCombined: nextInterviewAt,
+      normalizedRounds: normalizedNextRounds,
+      roundsJson: JSON.stringify(normalizedNextRounds),
+    };
+
+    void persistCrm(false, {
+      job,
+      pipeline_stage: stageDraft ?? null,
+      interview_at: nextInterviewAt,
+      notes: notesDraft.trim(),
+      interview_rounds: normalizedNextRounds,
+      offer_package: normalizedOffer,
+    });
+  };
+
+  const handleAppendNoteTemplate = (templateBody: string) => {
+    setNotesDraft((prev) => {
+      const trimmedEnd = prev.trimEnd();
+      return trimmedEnd ? `${trimmedEnd}\n\n${templateBody}` : templateBody;
+    });
+  };
+
+  const handleAddRound = () => {
+    const newRound: InterviewRound = {
+      id: createRoundId(),
+      round_name: nextDefaultRoundName(roundsDraft.length),
+      scheduled_at: roundsDraft.length === 0 ? interviewAtCombined.trim() || null : null,
+      interviewer: null,
+      meeting_link: null,
+      outcome: "scheduled",
+      notes: null,
+    };
+    setRoundsExpanded(true);
+    setRoundsDraft((prev) => [...prev, newRound]);
+  };
+
+  const handleUpdateRound = (roundId: string, patch: Partial<InterviewRound>) => {
+    setRoundsDraft((prev) =>
+      prev.map((round) => (round.id === roundId ? { ...round, ...patch } : round)),
+    );
+  };
+
+  const handleDeleteRound = (roundId: string) => {
+    setRoundsDraft((prev) => prev.filter((round) => round.id !== roundId));
+  };
+
+  const handleOpenMeetingLink = async (url: string) => {
+    const ok = await openExternalUrl(url);
+    if (!ok) {
+      message.warning("无法打开会议链接");
+    }
+  };
+
+  const handleUpdateOffer = (patch: Partial<OfferPackage>) => {
+    setOfferDraft((prev) => ({ ...prev, ...patch }));
+  };
 
   // Flush pending edits on unmount (e.g., pressing Esc before 600ms debounce finishes)
   useEffect(() => {
@@ -792,8 +1122,41 @@ const JobBrief = ({
               </Button>
             )}
           </div>
+          {extractedHint && (
+            <div
+              className="brief-interview-hint"
+              title={extractedHint.source_excerpt}
+            >
+              <span className="brief-interview-hint-text">
+                识别到约面 · {extractedHint.suggested_time}
+              </span>
+              <Button
+                size="small"
+                type="primary"
+                onClick={handleApplyInterviewHint}
+              >
+                填入面试时间
+              </Button>
+            </div>
+          )}
         </div>
+
         <div className="brief-crm-notes">
+          <div className="brief-crm-notes-head">
+            <span className="brief-meta-label">个人备注</span>
+            <div className="brief-note-templates">
+              {NOTE_TEMPLATES.map((tpl) => (
+                <button
+                  key={tpl.key}
+                  type="button"
+                  className="brief-note-tpl-pill"
+                  onClick={() => handleAppendNoteTemplate(tpl.body)}
+                >
+                  {tpl.label}
+                </button>
+              ))}
+            </div>
+          </div>
           <Input.TextArea
             autoSize={{ minRows: 2, maxRows: 5 }}
             placeholder="记录一面/二面复盘、面试官关注点、薪资期望或薪资包对比..."
@@ -814,19 +1177,248 @@ const JobBrief = ({
                 "待保存…"
               ) : null}
             </span>
-            {crmDirty && (
+            <div className="brief-crm-status-actions">
+              {!shouldShowRounds && (
+                <Button
+                  size="small"
+                  type="link"
+                  icon={<PlusOutlined />}
+                  onClick={handleAddRound}
+                  style={{ padding: "0 4px", height: 20, fontSize: 12 }}
+                >
+                  添加面试轮次
+                </Button>
+              )}
+              {crmDirty && (
+                <Button
+                  size="small"
+                  type="link"
+                  icon={<SaveOutlined />}
+                  onClick={() => void persistCrm(false)}
+                  style={{ padding: "0 4px", height: 20, fontSize: 12 }}
+                >
+                  保存进度
+                </Button>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* ── 多轮面试记录 ── */}
+        {shouldShowRounds && (
+          <div className="brief-rounds">
+            <div className="brief-subblock-head">
+              <span className="brief-subblock-title">
+                {roundsDraft.length > 0 ? `面试轮次 · ${roundsDraft.length}` : "面试轮次"}
+              </span>
               <Button
                 size="small"
                 type="link"
-                icon={<SaveOutlined />}
-                onClick={() => void persistCrm(false)}
-                style={{ padding: "0 4px", height: 20, fontSize: 12 }}
+                icon={<PlusOutlined />}
+                onClick={handleAddRound}
+                style={{ padding: "0 4px", height: 22, fontSize: 12 }}
               >
-                保存进度
+                添加面试轮次
               </Button>
+            </div>
+            {roundsDraft.length > 0 && (
+              <div className="brief-rounds-list">
+                {roundsDraft.map((round) => {
+                  const linkValid = Boolean(
+                    round.meeting_link && isSafeExternalUrl(round.meeting_link),
+                  );
+                  return (
+                    <div className="brief-round-card" key={round.id}>
+                      <div className="brief-round-row">
+                        <Select
+                          size="small"
+                          aria-label="轮次"
+                          style={{ width: 92 }}
+                          value={round.round_name}
+                          options={ROUND_NAME_OPTIONS}
+                          onChange={(val) => handleUpdateRound(round.id, { round_name: val })}
+                        />
+                        <Select
+                          size="small"
+                          aria-label="结果"
+                          style={{ width: 92 }}
+                          value={round.outcome ?? "scheduled"}
+                          options={ROUND_OUTCOME_OPTIONS}
+                          onChange={(val) => handleUpdateRound(round.id, { outcome: val })}
+                        />
+                        <Input
+                          size="small"
+                          aria-label="轮次时间"
+                          placeholder="面试时间"
+                          style={{ flex: 1, minWidth: 120 }}
+                          value={round.scheduled_at ?? ""}
+                          onChange={(event) =>
+                            handleUpdateRound(round.id, { scheduled_at: event.target.value })
+                          }
+                        />
+                        <Button
+                          size="small"
+                          type="text"
+                          danger
+                          icon={<DeleteOutlined />}
+                          aria-label="删除轮次"
+                          onClick={() => handleDeleteRound(round.id)}
+                        />
+                      </div>
+                      <div className="brief-round-row">
+                        <Input
+                          size="small"
+                          aria-label="面试官"
+                          placeholder="面试官"
+                          style={{ width: 132 }}
+                          value={round.interviewer ?? ""}
+                          onChange={(event) =>
+                            handleUpdateRound(round.id, { interviewer: event.target.value })
+                          }
+                        />
+                        <Input
+                          size="small"
+                          aria-label="会议链接"
+                          placeholder="会议链接"
+                          style={{ flex: 1, minWidth: 140 }}
+                          value={round.meeting_link ?? ""}
+                          onChange={(event) =>
+                            handleUpdateRound(round.id, { meeting_link: event.target.value })
+                          }
+                        />
+                        {linkValid && (
+                          <Button
+                            size="small"
+                            type="link"
+                            icon={<LinkOutlined />}
+                            aria-label="进入会议"
+                            onClick={() => void handleOpenMeetingLink(round.meeting_link!)}
+                            style={{ padding: "0 4px" }}
+                          >
+                            进入会议
+                          </Button>
+                        )}
+                      </div>
+                      <Input.TextArea
+                        size="small"
+                        aria-label="轮次复盘"
+                        autoSize={{ minRows: 1, maxRows: 4 }}
+                        placeholder="记录本轮考察点与复盘"
+                        value={round.notes ?? ""}
+                        onChange={(event) =>
+                          handleUpdateRound(round.id, { notes: event.target.value })
+                        }
+                      />
+                    </div>
+                  );
+                })}
+              </div>
             )}
           </div>
-        </div>
+        )}
+
+        {/* ── Offer 对比 ── */}
+        {shouldShowOffer && (
+          <div className="brief-offer">
+            <div className="brief-subblock-head">
+              <span className="brief-subblock-title">Offer 对比</span>
+              {estimatedAnnualWan && (
+                <Tag color="gold" style={{ margin: 0, fontWeight: 600 }}>
+                  预估年包 {estimatedAnnualWan} 万
+                </Tag>
+              )}
+            </div>
+            <div className="brief-offer-grid">
+              <div className="brief-offer-field">
+                <span className="brief-meta-label">月薪</span>
+                <InputNumber
+                  size="small"
+                  aria-label="月薪"
+                  min={0}
+                  step={1}
+                  placeholder="如 30"
+                  suffix="K"
+                  style={{ width: "100%" }}
+                  value={offerDraft.base_monthly_k ?? null}
+                  onChange={(val) =>
+                    handleUpdateOffer({
+                      base_monthly_k: typeof val === "number" ? val : null,
+                    })
+                  }
+                />
+              </div>
+              <div className="brief-offer-field">
+                <span className="brief-meta-label">薪资月数</span>
+                <InputNumber
+                  size="small"
+                  aria-label="薪资月数"
+                  min={1}
+                  max={36}
+                  step={0.5}
+                  placeholder="如 16"
+                  suffix="个月"
+                  style={{ width: "100%" }}
+                  value={offerDraft.months ?? null}
+                  onChange={(val) =>
+                    handleUpdateOffer({
+                      months: typeof val === "number" ? val : null,
+                    })
+                  }
+                />
+              </div>
+              <div className="brief-offer-field">
+                <span className="brief-meta-label">年终奖</span>
+                <Input
+                  size="small"
+                  aria-label="年终奖"
+                  placeholder="考核与发放说明"
+                  value={offerDraft.bonus_note ?? ""}
+                  onChange={(event) => handleUpdateOffer({ bonus_note: event.target.value })}
+                />
+              </div>
+              <div className="brief-offer-field">
+                <span className="brief-meta-label">期权股票</span>
+                <Input
+                  size="small"
+                  aria-label="期权股票"
+                  placeholder="归属周期与数量"
+                  value={offerDraft.equity_note ?? ""}
+                  onChange={(event) => handleUpdateOffer({ equity_note: event.target.value })}
+                />
+              </div>
+              <div className="brief-offer-field">
+                <span className="brief-meta-label">签字费</span>
+                <Input
+                  size="small"
+                  aria-label="签字费"
+                  placeholder="签字费或补贴"
+                  value={offerDraft.sign_on_note ?? ""}
+                  onChange={(event) => handleUpdateOffer({ sign_on_note: event.target.value })}
+                />
+              </div>
+              <div className="brief-offer-field">
+                <span className="brief-meta-label">通勤情况</span>
+                <Input
+                  size="small"
+                  aria-label="通勤情况"
+                  placeholder="通勤时长与办公方式"
+                  value={offerDraft.commute_note ?? ""}
+                  onChange={(event) => handleUpdateOffer({ commute_note: event.target.value })}
+                />
+              </div>
+              <div className="brief-offer-field">
+                <span className="brief-meta-label">截止日期</span>
+                <Input
+                  size="small"
+                  aria-label="截止日期"
+                  placeholder="YYYY-MM-DD"
+                  value={offerDraft.deadline ?? ""}
+                  onChange={(event) => handleUpdateOffer({ deadline: event.target.value })}
+                />
+              </div>
+            </div>
+          </div>
+        )}
       </div>
 
       {job.platform === "51job" && job.resume_delivery_pending && (

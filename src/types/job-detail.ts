@@ -10,6 +10,32 @@ export type JobPipelineStage =
   | "rejected"
   | "archived";
 
+export interface InterviewRound {
+  id: string;
+  round_name: string;
+  scheduled_at?: string | null;
+  interviewer?: string | null;
+  meeting_link?: string | null;
+  outcome?: "scheduled" | "passed" | "rejected" | "pending" | string | null;
+  notes?: string | null;
+}
+
+export interface OfferPackage {
+  base_monthly_k?: number | null;
+  months?: number | null;
+  bonus_note?: string | null;
+  equity_note?: string | null;
+  sign_on_note?: string | null;
+  commute_note?: string | null;
+  deadline?: string | null;
+}
+
+export interface ExtractedInterviewHint {
+  suggested_time: string;
+  meeting_link?: string | null;
+  source_excerpt: string;
+}
+
 export interface JobDetail {
   source_url?: string | null;
   resume_delivery_pending?: boolean;
@@ -30,6 +56,8 @@ export interface JobDetail {
   pipeline_stage?: JobPipelineStage | null;
   notes?: string | null;
   interview_at?: string | null;
+  interview_rounds?: InterviewRound[];
+  offer_package?: OfferPackage | null;
   recruiter_active_time?: string | null;
   pre_match_score?: number | null;
   pre_match_reason?: string | null;
@@ -71,6 +99,7 @@ export interface JobListItem extends JobDetail {
   canonical_company?: string;
   cross_platform_siblings?: CrossPlatformSibling[];
   company_reply_stats?: CompanyReplyStats | null;
+  extracted_interview_hint?: ExtractedInterviewHint | null;
 }
 
 export interface PlatformSyncMeta {

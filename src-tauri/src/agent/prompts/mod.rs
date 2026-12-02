@@ -27,6 +27,7 @@ pub const JOB_KEYWORD_FILTER: &str = include_str!("job_keyword_filter.md");
 pub const REPLY_DECISION_FRAME: &str = include_str!("reply_decision_frame.md");
 pub const GREET_DECISION_FRAME: &str = include_str!("greet_decision_frame.md");
 pub const JOB_ANALYSIS: &str = include_str!("job_analysis.md");
+pub const INTERVIEW_PREP: &str = include_str!("interview_prep.md");
 
 /// 把 `{{__NAME__}}` 记号替换成实际内容。
 ///
@@ -84,6 +85,7 @@ mod tests {
             REPLY_DECISION_FRAME,
             GREET_DECISION_FRAME,
             JOB_ANALYSIS,
+            INTERVIEW_PREP,
         ] {
             let composed = with_shared(template);
             assert!(!composed.contains("{{__NO_INJECTION__}}"));
@@ -102,6 +104,7 @@ mod tests {
             ("reply_decision_frame", REPLY_DECISION_FRAME),
             ("greet_decision_frame", GREET_DECISION_FRAME),
             ("job_analysis", JOB_ANALYSIS),
+            ("interview_prep", INTERVIEW_PREP),
         ] {
             assert!(
                 template.contains("{{__NO_INJECTION__}}"),

@@ -452,6 +452,10 @@ export interface NotificationConfig {
   notify_manual_review: boolean;
   notify_risk_alert: boolean;
   notify_hr_reply: boolean;
+  enable_interview_reminder?: boolean;
+  interview_reminder_minutes?: number;
+  enable_daily_digest?: boolean;
+  daily_digest_time?: string;
 }
 
 export const DEFAULT_NOTIFICATION_CONFIG: NotificationConfig = {
@@ -461,6 +465,10 @@ export const DEFAULT_NOTIFICATION_CONFIG: NotificationConfig = {
   notify_manual_review: true,
   notify_risk_alert: true,
   notify_hr_reply: true,
+  enable_interview_reminder: true,
+  interview_reminder_minutes: 30,
+  enable_daily_digest: false,
+  daily_digest_time: "21:00",
 };
 
 export function getNotificationConfig(
