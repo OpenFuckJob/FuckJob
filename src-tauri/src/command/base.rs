@@ -73,6 +73,12 @@ pub(crate) fn validate_export_text_path(raw: &str) -> Result<PathBuf, String> {
     if path.file_name().is_none() {
         return Err("导出路径必须指向有效文件".to_string());
     }
+    if path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err("导出路径不能包含上级目录跳转 (..)".to_string());
+    }
     let ext = path
         .extension()
         .and_then(|value| value.to_str())
@@ -204,6 +210,8 @@ mod tests {
             "payload.exe",
             "config.yaml",
             "index.html",
+            "../secret.csv",
+            "/tmp/../secret.md",
         ] {
             assert!(
                 super::validate_export_text_path(bad).is_err(),

@@ -19,6 +19,11 @@ pub mod utils;
 pub mod verify;
 use tauri::Manager;
 
+#[doc(hidden)]
+pub fn app_context() -> tauri::Context<tauri::Wry> {
+    tauri::generate_context!()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -78,6 +83,7 @@ pub fn run() {
             command::job::job_today_greet_counts,
             command::job::clear_platform_guard_state,
             command::job::job_update,
+            command::job::job_update_crm,
             command::job::job_delete,
             command::job::job_batch_delete,
             command::job::job_export,
@@ -86,6 +92,7 @@ pub fn run() {
             command::job::job_description_view,
             command::job::chat_messages_by_job,
             command::job::draft_followup_message,
+            command::job::draft_followup_result,
             command::job::job_generate_interview_prep,
             command::job::job_batch_update_stage,
             command::job::job_archive_stale,
@@ -123,7 +130,7 @@ pub fn run() {
             command::audit::list_agent_traces,
             command::audit::clear_agent_traces
         ])
-        .build(tauri::generate_context!())
+        .build(app_context())
         .expect("error while building tauri application");
 
     app.run(|app_handle, event| {

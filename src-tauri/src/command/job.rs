@@ -2,13 +2,14 @@ use crate::command::base::CommandResult;
 use crate::config;
 use crate::dao::model::{
     ChatMessageRecord, InterviewJobAnalysis, InterviewPrepPack, InterviewRound, JobDetail,
-    JobPipelineStage,
+    JobPipelineStage, OfferPackage,
 };
 use crate::dao::sync_state_dao::{self, PlatformSyncMeta, SyncedJobSignal};
 use crate::dao::{
     analysis_dao, auto_reply_log_dao, chat_message_dao, job_detail_dao, manual_review_dao,
     processed_job_dao,
 };
+use crate::error::AppError;
 use crate::job_description::ParsedJobDescription;
 use chrono::{Duration, Local, NaiveDate, NaiveDateTime, TimeZone};
 use regex::Regex;
@@ -2454,6 +2455,413 @@ mod communication_status_tests {
             "HR面"
         );
     }
+
+    #[test]
+    fn job_crm_patch_serde_distinguishes_omitted_null_clear_and_value() {
+        use crate::dao::company_history_dao::CompanyHistoryRecord;
+        use crate::dao::model::{InterviewRound, OfferPackage};
+        use crate::dao::store::JsonStore;
+
+        // 1. Omitted fields deserialize to None (no-op); explicit null -> Some(None) (clear)
+        let omitted: super::JobCrmPatch = serde_json::from_str("{}").unwrap();
+        assert_eq!(omitted.pipeline_stage, None);
+        assert_eq!(omitted.interview_at, None);
+        assert_eq!(omitted.notes, None);
+        assert_eq!(omitted.interview_rounds, None);
+        assert_eq!(omitted.offer_package, None);
+
+        let cleared: super::JobCrmPatch = serde_json::from_str(
+            r#"{
+                "pipeline_stage": null,
+                "interview_at": null,
+                "notes": null,
+                "interview_rounds": [],
+                "offer_package": null
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(cleared.pipeline_stage, Some(None));
+        assert_eq!(cleared.interview_at, Some(None));
+        assert_eq!(cleared.notes, Some(None));
+        assert_eq!(cleared.interview_rounds, Some(Vec::new()));
+        assert_eq!(cleared.offer_package, Some(None));
+
+        let dir = tempfile::tempdir().unwrap();
+        let jobs_store = JsonStore::<JobDetail>::new(dir.path(), "job_details.json").unwrap();
+        let history_store =
+            JsonStore::<CompanyHistoryRecord>::new(dir.path(), "company_history.json").unwrap();
+
+        let mut initial = job("crm-1");
+        initial.company_name = "星辰科技有限公司".into();
+        initial.title = "Rust 架构师".into();
+        initial.pipeline_stage = Some(super::JobPipelineStage::Offer);
+        initial.interview_at = Some("2026-12-05 14:00".into());
+        initial.notes = Some("HR面准备".into());
+        initial.interview_rounds = vec![InterviewRound {
+            id: "r1".into(),
+            round_name: "一面".into(),
+            ..Default::default()
+        }];
+        initial.offer_package = Some(OfferPackage {
+            base_monthly_k: Some(45.0),
+            months: Some(15.0),
+            ..Default::default()
+        });
+        jobs_store.insert(initial).unwrap();
+
+        // Empty patch leaves every CRM field untouched
+        let unchanged = super::apply_crm_patch_in(
+            &jobs_store,
+            &history_store,
+            "crm-1",
+            omitted,
+            "2026-12-02 16:00:00",
+            1_760_000_000_000,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(unchanged.pipeline_stage, Some(super::JobPipelineStage::Offer));
+        assert_eq!(unchanged.interview_at.as_deref(), Some("2026-12-05 14:00"));
+        assert_eq!(unchanged.notes.as_deref(), Some("HR面准备"));
+        assert_eq!(unchanged.interview_rounds.len(), 1);
+        assert!(unchanged.offer_package.is_some());
+
+        // Explicit null + [] clears every CRM field
+        let after_clear = super::apply_crm_patch_in(
+            &jobs_store,
+            &history_store,
+            "crm-1",
+            cleared,
+            "2026-12-02 16:01:00",
+            1_760_000_010_000,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(after_clear.pipeline_stage, None);
+        assert_eq!(after_clear.interview_at, None);
+        assert_eq!(after_clear.notes, None);
+        assert!(after_clear.interview_rounds.is_empty());
+        assert_eq!(after_clear.offer_package, None);
+
+        // Blank string clears interview_at & notes; Rejected triggers company_history::mark_rejected_in
+        let reject_and_blank: super::JobCrmPatch = serde_json::from_str(
+            r#"{
+                "pipeline_stage": "rejected",
+                "interview_at": "   ",
+                "notes": ""
+            }"#,
+        )
+        .unwrap();
+        let after_reject = super::apply_crm_patch_in(
+            &jobs_store,
+            &history_store,
+            "crm-1",
+            reject_and_blank,
+            "2026-12-02 16:02:00",
+            1_760_000_020_000,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            after_reject.pipeline_stage,
+            Some(super::JobPipelineStage::Rejected)
+        );
+        assert_eq!(after_reject.interview_at, None);
+        assert_eq!(after_reject.notes, None);
+        let history = history_store.load_all().unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].job_id, "crm-1");
+        assert_eq!(history[0].rejected_at, Some(1_760_000_020_000));
+    }
+
+    #[test]
+    fn concurrent_crm_patch_and_rpa_patch_do_not_clobber_each_other() {
+        use crate::dao::store::JsonStore;
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(JsonStore::<JobDetail>::new(dir.path(), "job_details.json").unwrap());
+        store.insert(job("race-crm-1")).unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+
+        let store_crm = Arc::clone(&store);
+        let barrier_crm = Arc::clone(&barrier);
+        let crm_handle = thread::spawn(move || {
+            let patch: super::JobCrmPatch = serde_json::from_str(
+                r#"{
+                    "pipeline_stage": "interview_scheduled",
+                    "interview_at": "2026-12-06 14:30",
+                    "notes": "一面准备分布式",
+                    "offer_package": { "base_monthly_k": 38.0, "months": 15.0 }
+                }"#,
+            )
+            .unwrap();
+            barrier_crm.wait();
+            job_detail_dao::patch_by_id_in(&store_crm, "race-crm-1", |j| {
+                super::apply_crm_patch_to_job(j, &patch, "2026-12-02 16:10:00")
+            })
+            .unwrap();
+        });
+
+        let store_rpa = Arc::clone(&store);
+        let barrier_rpa = Arc::clone(&barrier);
+        let rpa_handle = thread::spawn(move || {
+            barrier_rpa.wait();
+            job_detail_dao::patch_by_id_in(&store_rpa, "race-crm-1", |j| {
+                j.is_reply = true;
+                j.is_send_resume = true;
+                j.resume_sent_at = Some("2026-12-02 16:09:59".into());
+                true
+            })
+            .unwrap();
+        });
+
+        crm_handle.join().unwrap();
+        rpa_handle.join().unwrap();
+
+        let saved = store.get_by_id("race-crm-1").unwrap().unwrap();
+        assert!(saved.is_reply);
+        assert!(saved.is_send_resume);
+        assert_eq!(saved.resume_sent_at.as_deref(), Some("2026-12-02 16:09:59"));
+        assert_eq!(
+            saved.pipeline_stage,
+            Some(super::JobPipelineStage::InterviewScheduled)
+        );
+        assert_eq!(saved.interview_at.as_deref(), Some("2026-12-06 14:30"));
+        assert_eq!(saved.notes.as_deref(), Some("一面准备分布式"));
+        assert_eq!(
+            saved.offer_package.as_ref().and_then(|o| o.base_monthly_k),
+            Some(38.0)
+        );
+    }
+
+    #[test]
+    fn finalize_followup_result_reports_llm_vs_template_accurately() {
+        let fallback = "模板兜底内容".to_string();
+
+        let from_llm = super::finalize_followup_result(
+            fallback.clone(),
+            Some("  您好，关于贵司 Rust 岗位，想确认一下后续安排。  "),
+        );
+        assert_eq!(
+            from_llm,
+            super::DraftFollowUpResult {
+                text: "您好，关于贵司 Rust 岗位，想确认一下后续安排。".to_string(),
+                used_llm: true,
+                source: "llm".to_string(),
+            }
+        );
+        let json = serde_json::to_value(&from_llm).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "text": "您好，关于贵司 Rust 岗位，想确认一下后续安排。",
+                "used_llm": true,
+                "source": "llm",
+            })
+        );
+
+        for invalid in [
+            None,
+            Some(""),
+            Some("   \n "),
+            Some("抱歉，我无法提供该回复。"),
+            Some("您好，我在[公司名]看到您的岗位"),
+        ] {
+            let res = super::finalize_followup_result(fallback.clone(), invalid);
+            assert_eq!(
+                res,
+                super::DraftFollowUpResult {
+                    text: fallback.clone(),
+                    used_llm: false,
+                    source: "template".to_string(),
+                },
+                "invalid output should fall back to template: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn draft_followup_with_config_returns_template_when_llm_inactive_or_missing() {
+        let mut record = job("draft-res-1");
+        record.company_name = "星辰科技".into();
+        record.title = "Rust 工程师".into();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let missing_cfg =
+            rt.block_on(super::draft_followup_with_config(&record, "highlight", None));
+        assert!(!missing_cfg.used_llm);
+        assert_eq!(missing_cfg.source, "template");
+        assert!(missing_cfg.text.contains("星辰科技"));
+        assert!(missing_cfg.text.contains("Rust 工程师"));
+
+        let mut inactive_cfg = crate::config::default_app_config();
+        inactive_cfg.llm_enabled = Some(false);
+        let inactive = rt.block_on(super::draft_followup_with_config(
+            &record,
+            "gentle_ping",
+            Some(&inactive_cfg),
+        ));
+        assert!(!inactive.used_llm);
+        assert_eq!(inactive.source, "template");
+        assert!(inactive.text.contains("星辰科技"));
+        assert!(inactive.text.contains("招聘进度"));
+    }
+
+    #[test]
+    fn exports_csv_and_markdown_include_interview_rounds_and_offer_package_with_formula_guard() {
+        use crate::dao::model::{InterviewRound, OfferPackage};
+
+        let mut record = job("boss-rich-export");
+        record.title = "高级 Rust 工程师".into();
+        record.company_name = "星辰科技".into();
+        record.salary = "35-50K".into();
+        record.pipeline_stage = Some(super::JobPipelineStage::Offer);
+        record.interview_rounds = vec![
+            InterviewRound {
+                id: "r1".into(),
+                round_name: "技术一面".into(),
+                scheduled_at: Some("2026-12-01 14:00".into()),
+                interviewer: Some("张工".into()),
+                meeting_link: Some("https://meeting.tencent.com/dm/123".into()),
+                outcome: Some("passed".into()),
+                notes: Some("=SUM(A1)".into()),
+            },
+            InterviewRound {
+                id: "r2".into(),
+                round_name: "HR面".into(),
+                scheduled_at: Some("2026-12-03 16:00".into()),
+                interviewer: None,
+                meeting_link: None,
+                outcome: Some("scheduled".into()),
+                notes: None,
+            },
+        ];
+        record.offer_package = Some(OfferPackage {
+            base_monthly_k: Some(40.0),
+            months: Some(15.0),
+            bonus_note: Some("绩效 2-4 个月".into()),
+            equity_note: Some("期权 10 万".into()),
+            sign_on_note: Some("3 万".into()),
+            commute_note: Some("地铁 30 分钟".into()),
+            deadline: Some("2026-12-10".into()),
+        });
+
+        let items = build_job_list_items(vec![record], vec![]);
+        let scores = std::collections::HashMap::new();
+
+        let csv = super::render_jobs_csv(&items, &scores);
+        let header_line = csv.lines().next().unwrap();
+        assert!(header_line.ends_with(",面试轮次,Offer方案"));
+        assert_eq!(header_line.split(',').count(), 17);
+        assert!(csv.contains("技术一面(通过) @ 2026-12-01 14:00"));
+        assert!(csv.contains("复盘:=SUM(A1)"));
+        assert!(csv.contains("40.0K*15.0薪(约60.0万/年)"));
+        assert!(csv.contains("截止:2026-12-10"));
+
+        // Standalone formula-leading round note at the beginning of the cell gets csv_escape guard
+        let mut formula_record = job("boss-formula-round");
+        formula_record.interview_rounds = vec![InterviewRound {
+            id: "rf".into(),
+            round_name: "=CMD()".into(),
+            ..Default::default()
+        }];
+        let formula_items = build_job_list_items(vec![formula_record], vec![]);
+        let formula_csv = super::render_jobs_csv(&formula_items, &scores);
+        assert!(formula_csv.contains("'=CMD()"));
+
+        let md = super::render_jobs_markdown(&items, &scores);
+        assert!(md.contains("### 面试轮次"));
+        assert!(md.contains("**技术一面** · 通过 · 2026-12-01 14:00"));
+        assert!(md.contains("复盘：=SUM(A1)"));
+        assert!(md.contains("### Offer 方案"));
+        assert!(md.contains("40.0K × 15.0 薪（约 60.0 万/年）"));
+        assert!(md.contains("**截止日期**：2026-12-10"));
+    }
+
+    #[test]
+    fn export_jobs_to_file_validates_path_and_writes_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = vec![job("exp-1"), job("exp-2")];
+
+        // Rejects format/extension mismatch, traversal, NUL, and unsupported formats
+        assert!(super::export_jobs_to_file(
+            &dir.path().join("bad.md").to_string_lossy(),
+            "csv",
+            jobs.clone(),
+            vec![],
+            &std::collections::HashMap::new(),
+            vec![],
+            None,
+        )
+        .is_err());
+        assert!(super::export_jobs_to_file(
+            &dir.path().join("bad.csv").to_string_lossy(),
+            "markdown",
+            jobs.clone(),
+            vec![],
+            &std::collections::HashMap::new(),
+            vec![],
+            None,
+        )
+        .is_err());
+        assert!(super::export_jobs_to_file(
+            "../escape.csv",
+            "csv",
+            jobs.clone(),
+            vec![],
+            &std::collections::HashMap::new(),
+            vec![],
+            None,
+        )
+        .is_err());
+        assert!(super::export_jobs_to_file(
+            "/tmp/bad\0.csv",
+            "csv",
+            jobs.clone(),
+            vec![],
+            &std::collections::HashMap::new(),
+            vec![],
+            None,
+        )
+        .is_err());
+
+        // Creates nested parent directory, filters job_ids, leaves zero .tmp files
+        let target = dir.path().join("nested").join("jobs.csv");
+        let count = super::export_jobs_to_file(
+            &target.to_string_lossy(),
+            "csv",
+            jobs,
+            vec![],
+            &std::collections::HashMap::new(),
+            vec![],
+            Some(vec!["exp-2".into()]),
+        )
+        .unwrap();
+        assert_eq!(count, 1);
+        let written = std::fs::read_to_string(&target).unwrap();
+        assert!(written.starts_with('\u{FEFF}'));
+        assert!(written.contains("exp-2 title"));
+        assert!(!written.contains("exp-1 title"));
+
+        let leftover_tmps: Vec<_> = std::fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.ends_with(".tmp"))
+            })
+            .collect();
+        assert!(leftover_tmps.is_empty());
+    }
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -3584,6 +3992,126 @@ fn parse_local_datetime(value: &str) -> Option<chrono::DateTime<Local>> {
         .and_then(|value| Local.from_local_datetime(&value).single())
 }
 
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    serde::Deserialize::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct JobCrmPatch {
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub pipeline_stage: Option<Option<JobPipelineStage>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub interview_at: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub notes: Option<Option<String>>,
+    #[serde(default)]
+    pub interview_rounds: Option<Vec<InterviewRound>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub offer_package: Option<Option<OfferPackage>>,
+}
+
+fn normalize_crm_text(value: Option<String>) -> Option<String> {
+    value.filter(|s| !s.trim().is_empty())
+}
+
+pub(crate) fn apply_crm_patch_to_job(
+    job: &mut JobDetail,
+    patch: &JobCrmPatch,
+    now_str: &str,
+) -> bool {
+    let mut changed = false;
+    if let Some(stage) = patch.pipeline_stage {
+        if job.pipeline_stage != stage {
+            job.pipeline_stage = stage;
+            changed = true;
+        }
+    }
+    if let Some(ref interview_at) = patch.interview_at {
+        let next = normalize_crm_text(interview_at.clone());
+        if job.interview_at != next {
+            job.interview_at = next;
+            changed = true;
+        }
+    }
+    if let Some(ref notes) = patch.notes {
+        let next = normalize_crm_text(notes.clone());
+        if job.notes != next {
+            job.notes = next;
+            changed = true;
+        }
+    }
+    if let Some(ref rounds) = patch.interview_rounds {
+        if &job.interview_rounds != rounds {
+            job.interview_rounds = rounds.clone();
+            changed = true;
+        }
+    }
+    if let Some(ref offer) = patch.offer_package {
+        if &job.offer_package != offer {
+            job.offer_package = offer.clone();
+            changed = true;
+        }
+    }
+    if changed {
+        job.updated_at = now_str.to_string();
+    }
+    changed
+}
+
+#[cfg(test)]
+pub(crate) fn apply_crm_patch_in(
+    jobs_store: &crate::dao::store::JsonStore<JobDetail>,
+    history_store: &crate::dao::store::JsonStore<
+        crate::dao::company_history_dao::CompanyHistoryRecord,
+    >,
+    id: &str,
+    patch: JobCrmPatch,
+    now_str: &str,
+    now_ms: i64,
+) -> anyhow::Result<Option<JobDetail>> {
+    let (updated, _) = job_detail_dao::patch_by_id_in(jobs_store, id, |job| {
+        apply_crm_patch_to_job(job, &patch, now_str)
+    })?;
+    if let Some(ref job) = updated {
+        if patch.pipeline_stage == Some(Some(JobPipelineStage::Rejected)) {
+            crate::dao::company_history_dao::mark_rejected_in(
+                history_store,
+                id,
+                &job.company_name,
+                normalized_job_platform(job),
+                &job.title,
+                now_ms,
+            )?;
+        }
+    }
+    Ok(updated)
+}
+
+#[tauri::command]
+pub async fn job_update_crm(id: String, patch: JobCrmPatch) -> CommandResult<JobDetail> {
+    let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    match job_detail_dao::patch_by_id(&id, |job| apply_crm_patch_to_job(job, &patch, &now_str)) {
+        Ok(Some(updated)) => {
+            if patch.pipeline_stage == Some(Some(JobPipelineStage::Rejected)) {
+                let _ = crate::dao::company_history_dao::mark_rejected(
+                    &id,
+                    &updated.company_name,
+                    normalized_job_platform(&updated),
+                    &updated.title,
+                    chrono::Utc::now().timestamp_millis(),
+                );
+            }
+            CommandResult::ok(updated)
+        }
+        Ok(None) => CommandResult::err(format!("岗位不存在: {}", id)),
+        Err(error) => CommandResult::err(error.to_string()),
+    }
+}
+
 #[tauri::command]
 pub fn job_update(id: String, mut job: JobDetail) -> CommandResult<()> {
     job.updated_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
@@ -3980,6 +4508,134 @@ fn needs_csv_formula_guard(value: &str) -> bool {
     }
 }
 
+fn format_round_outcome(outcome: Option<&str>) -> Option<&'static str> {
+    match outcome.map(str::trim) {
+        Some("scheduled") => Some("待进行"),
+        Some("passed") => Some("通过"),
+        Some("rejected") => Some("未通过"),
+        Some("pending") => Some("待定"),
+        _ => None,
+    }
+}
+
+fn format_interview_rounds_summary(rounds: &[InterviewRound]) -> String {
+    rounds
+        .iter()
+        .filter_map(|round| {
+            let name = round.round_name.trim();
+            let scheduled = round
+                .scheduled_at
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty());
+            let interviewer = round
+                .interviewer
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty());
+            let link = round
+                .meeting_link
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty());
+            let notes = round
+                .notes
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty());
+            let outcome = format_round_outcome(round.outcome.as_deref());
+            if name.is_empty()
+                && scheduled.is_none()
+                && interviewer.is_none()
+                && link.is_none()
+                && notes.is_none()
+                && outcome.is_none()
+            {
+                return None;
+            }
+            let mut header = if name.is_empty() {
+                "面试轮次".to_string()
+            } else {
+                name.to_string()
+            };
+            if let Some(outcome) = outcome {
+                header.push_str(&format!("({outcome})"));
+            }
+            if let Some(scheduled) = scheduled {
+                header.push_str(&format!(" @ {scheduled}"));
+            }
+            let mut details = vec![header];
+            if let Some(interviewer) = interviewer {
+                details.push(format!("面试官:{interviewer}"));
+            }
+            if let Some(link) = link {
+                details.push(format!("链接:{link}"));
+            }
+            if let Some(notes) = notes {
+                details.push(format!("复盘:{notes}"));
+            }
+            Some(details.join(" | "))
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn format_offer_package_summary(offer: &OfferPackage) -> String {
+    let mut parts = Vec::new();
+    let base = offer.base_monthly_k.filter(|v| v.is_finite() && *v > 0.0);
+    let months = offer.months.filter(|v| v.is_finite() && *v > 0.0);
+    match (base, months) {
+        (Some(b), Some(m)) => {
+            let annual = (b * m) / 10.0;
+            parts.push(format!("{b:.1}K*{m:.1}薪(约{annual:.1}万/年)"));
+        }
+        (Some(b), None) => parts.push(format!("月薪{b:.1}K")),
+        (None, Some(m)) => parts.push(format!("{m:.1}薪")),
+        (None, None) => {}
+    }
+    if let Some(v) = offer
+        .bonus_note
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        parts.push(format!("奖金:{v}"));
+    }
+    if let Some(v) = offer
+        .equity_note
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        parts.push(format!("期权:{v}"));
+    }
+    if let Some(v) = offer
+        .sign_on_note
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        parts.push(format!("签字费:{v}"));
+    }
+    if let Some(v) = offer
+        .commute_note
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        parts.push(format!("通勤:{v}"));
+    }
+    if let Some(v) = offer
+        .deadline
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        parts.push(format!("截止:{v}"));
+    }
+    parts.join("; ")
+}
+
 fn csv_escape(field: &str) -> String {
     let sanitized = field.replace('\r', "");
     let guarded = if needs_csv_formula_guard(&sanitized) {
@@ -3999,11 +4655,18 @@ fn render_jobs_csv(
     scores_by_job_id: &HashMap<&str, u8>,
 ) -> String {
     // 加上 UTF-8 BOM，Windows Excel 直接双击打开也不会乱码
-    let mut out = String::from("\u{FEFF}平台,岗位名称,公司名称,薪资,城市,求职方案,推进阶段,沟通状态,AI匹配度,已投简历,面试时间,面试笔记,最新消息,原始链接,创建时间\n");
+    let mut out = String::from("\u{FEFF}平台,岗位名称,公司名称,薪资,城市,求职方案,推进阶段,沟通状态,AI匹配度,已投简历,面试时间,面试笔记,最新消息,原始链接,创建时间,面试轮次,Offer方案\n");
     for item in items {
         let score = scores_by_job_id
             .get(item.job.id.as_str())
             .map(|value| value.to_string())
+            .unwrap_or_default();
+        let rounds_summary = format_interview_rounds_summary(&item.job.interview_rounds);
+        let offer_summary = item
+            .job
+            .offer_package
+            .as_ref()
+            .map(format_offer_package_summary)
             .unwrap_or_default();
         let row = [
             platform_label(&item.job),
@@ -4021,6 +4684,8 @@ fn render_jobs_csv(
             item.latest_message.as_deref().unwrap_or(""),
             item.job.source_url.as_deref().unwrap_or(""),
             item.job.created_at.as_str(),
+            rounds_summary.as_str(),
+            offer_summary.as_str(),
         ];
         let line = row
             .iter()
@@ -4101,6 +4766,118 @@ fn render_jobs_markdown(
         if let Some(notes) = item.job.notes.as_deref().filter(|v| !v.trim().is_empty()) {
             out.push_str(&format!("\n### 面试笔记\n\n{}\n", notes.trim()));
         }
+        if !item.job.interview_rounds.is_empty() {
+            let mut rounds_md = String::new();
+            for round in &item.job.interview_rounds {
+                let name = if round.round_name.trim().is_empty() {
+                    "面试轮次"
+                } else {
+                    round.round_name.trim()
+                };
+                let mut headline = vec![format!("**{name}**")];
+                if let Some(outcome) = format_round_outcome(round.outcome.as_deref()) {
+                    headline.push(outcome.to_string());
+                }
+                if let Some(scheduled) = round
+                    .scheduled_at
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                {
+                    headline.push(scheduled.to_string());
+                }
+                if let Some(interviewer) = round
+                    .interviewer
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                {
+                    headline.push(format!("面试官：{interviewer}"));
+                }
+                if let Some(link) = round
+                    .meeting_link
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                {
+                    headline.push(format!("会议链接：{link}"));
+                }
+                rounds_md.push_str(&format!("- {}\n", headline.join(" · ")));
+                if let Some(notes) = round
+                    .notes
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                {
+                    rounds_md.push_str(&format!("  - 复盘：{notes}\n"));
+                }
+            }
+            if !rounds_md.is_empty() {
+                out.push_str("\n### 面试轮次\n\n");
+                out.push_str(&rounds_md);
+            }
+        }
+        if let Some(offer) = item.job.offer_package.as_ref() {
+            let mut offer_lines = Vec::new();
+            let base = offer.base_monthly_k.filter(|v| v.is_finite() && *v > 0.0);
+            let months = offer.months.filter(|v| v.is_finite() && *v > 0.0);
+            match (base, months) {
+                (Some(b), Some(m)) => {
+                    let annual = (b * m) / 10.0;
+                    offer_lines.push(format!(
+                        "- **薪资结构**：{b:.1}K × {m:.1} 薪（约 {annual:.1} 万/年）"
+                    ));
+                }
+                (Some(b), None) => offer_lines.push(format!("- **月薪**：{b:.1}K")),
+                (None, Some(m)) => offer_lines.push(format!("- **薪资月数**：{m:.1} 薪")),
+                (None, None) => {}
+            }
+            if let Some(v) = offer
+                .bonus_note
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                offer_lines.push(format!("- **年终/绩效**：{v}"));
+            }
+            if let Some(v) = offer
+                .equity_note
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                offer_lines.push(format!("- **期权/股票**：{v}"));
+            }
+            if let Some(v) = offer
+                .sign_on_note
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                offer_lines.push(format!("- **签字费**：{v}"));
+            }
+            if let Some(v) = offer
+                .commute_note
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                offer_lines.push(format!("- **通勤情况**：{v}"));
+            }
+            if let Some(v) = offer
+                .deadline
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                offer_lines.push(format!("- **截止日期**：{v}"));
+            }
+            if !offer_lines.is_empty() {
+                out.push_str("\n### Offer 方案\n\n");
+                out.push_str(&offer_lines.join("\n"));
+                out.push('\n');
+            }
+        }
         let cleaned_jd = crate::job_description::clean_text(&item.job.detail, &item.job.platform);
         if !cleaned_jd.trim().is_empty() {
             out.push_str(&format!("\n### JD 快照\n\n{}\n", cleaned_jd.trim()));
@@ -4110,6 +4887,65 @@ fn render_jobs_markdown(
     out
 }
 
+pub(crate) fn validate_job_export_target(
+    path: &str,
+    format: &str,
+) -> Result<(std::path::PathBuf, bool), AppError> {
+    let (is_csv, expected_ext) = match format.trim().to_ascii_lowercase().as_str() {
+        "csv" => (true, "csv"),
+        "markdown" | "md" => (false, "md"),
+        other => {
+            return Err(AppError::validation(format!("不支持的导出格式：{other}")));
+        }
+    };
+    let target = crate::command::base::validate_export_text_path(path).map_err(AppError::validation)?;
+    let ext_matches = target
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|value| value.eq_ignore_ascii_case(expected_ext));
+    if !ext_matches {
+        return Err(AppError::validation(format!(
+            "导出路径扩展名须为 .{expected_ext}"
+        )));
+    }
+    Ok((target, is_csv))
+}
+
+pub(crate) fn export_jobs_to_file(
+    path: &str,
+    format: &str,
+    jobs: Vec<JobDetail>,
+    messages: Vec<ChatMessageRecord>,
+    signals: &HashMap<String, SyncedJobSignal>,
+    analyses: Vec<InterviewJobAnalysis>,
+    job_ids: Option<Vec<String>>,
+) -> Result<usize, AppError> {
+    let (target, is_csv) = validate_job_export_target(path, format)?;
+    let mut items = build_job_list_items_with_signals(jobs, messages, signals);
+    if let Some(ids) = job_ids.filter(|list| !list.is_empty()) {
+        let allow: HashSet<String> = ids.into_iter().collect();
+        items.retain(|item| allow.contains(&item.job.id));
+    }
+    items.sort_by(|left, right| right.job.updated_at.cmp(&left.job.updated_at));
+
+    let scores_by_job_id: HashMap<&str, u8> = analyses
+        .iter()
+        .filter(|analysis| {
+            analysis.parse_error.is_none() && !analysis.fit_summary.trim().is_empty()
+        })
+        .map(|analysis| (analysis.job_id.as_str(), analysis.match_score))
+        .collect();
+
+    let content = if is_csv {
+        render_jobs_csv(&items, &scores_by_job_id)
+    } else {
+        render_jobs_markdown(&items, &scores_by_job_id)
+    };
+
+    crate::storage::atomic::atomic_write(&target, content.as_bytes())?;
+    Ok(items.len())
+}
+
 /// 导出岗位追踪数据为 Excel 兼容 CSV 或 Obsidian/Notion Markdown。
 #[tauri::command]
 pub fn job_export(
@@ -4117,43 +4953,20 @@ pub fn job_export(
     format: String,
     job_ids: Option<Vec<String>>,
 ) -> CommandResult<usize> {
-    let result = (|| -> anyhow::Result<usize> {
-        let target_path = path.trim();
-        if target_path.is_empty() {
-            anyhow::bail!("导出路径不能为空");
-        }
-        let jobs = job_detail_dao::list()?;
-        let messages = chat_message_dao::list()?;
+    if let Err(error) = validate_job_export_target(&path, &format) {
+        return CommandResult::err(error);
+    }
+    let result = (|| -> Result<usize, AppError> {
+        let jobs = job_detail_dao::list().map_err(|e| AppError::storage(e.to_string()))?;
+        let messages = chat_message_dao::list().map_err(|e| AppError::storage(e.to_string()))?;
         let signals = sync_state_dao::list_signals();
-        let analyses = analysis_dao::list()?;
-        let mut items = build_job_list_items_with_signals(jobs, messages, &signals);
-        if let Some(ids) = job_ids.filter(|list| !list.is_empty()) {
-            let allow: HashSet<String> = ids.into_iter().collect();
-            items.retain(|item| allow.contains(&item.job.id));
-        }
-        items.sort_by(|left, right| right.job.updated_at.cmp(&left.job.updated_at));
-
-        let scores_by_job_id: HashMap<&str, u8> = analyses
-            .iter()
-            .filter(|analysis| {
-                analysis.parse_error.is_none() && !analysis.fit_summary.trim().is_empty()
-            })
-            .map(|analysis| (analysis.job_id.as_str(), analysis.match_score))
-            .collect();
-
-        let content = match format.trim().to_ascii_lowercase().as_str() {
-            "csv" => render_jobs_csv(&items, &scores_by_job_id),
-            "markdown" | "md" => render_jobs_markdown(&items, &scores_by_job_id),
-            other => anyhow::bail!("不支持的导出格式：{other}"),
-        };
-
-        std::fs::write(target_path, content.as_bytes())?;
-        Ok(items.len())
+        let analyses = analysis_dao::list().map_err(|e| AppError::storage(e.to_string()))?;
+        export_jobs_to_file(&path, &format, jobs, messages, &signals, analyses, job_ids)
     })();
 
     match result {
         Ok(count) => CommandResult::ok(count),
-        Err(error) => CommandResult::err(error.to_string()),
+        Err(error) => CommandResult::err(error),
     }
 }
 
@@ -4364,8 +5177,6 @@ pub async fn analyze_job(
         Err(e) => anyhow::bail!("生成分析失败: {}", e),
     };
     let analyzed_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-    let existing = analysis_dao::get_by_job_id(&job_id).ok().flatten();
-    let existing_prep_pack = existing.as_ref().and_then(|item| item.prep_pack.clone());
     let output = outcome.output;
     let analysis = InterviewJobAnalysis {
         job_id: job_id.clone(),
@@ -4382,18 +5193,13 @@ pub async fn analyze_job(
         chat_context,
         raw_response: outcome.raw,
         parse_error: None,
-        prep_pack: existing_prep_pack,
+        prep_pack: None,
     };
 
-    let save_result = match existing {
-        Some(_) => analysis_dao::update(&job_id, analysis.clone()).map(|_| ()),
-        None => analysis_dao::create(analysis.clone()),
-    };
-    if let Err(e) = save_result {
-        anyhow::bail!("保存分析结果失败: {}", e);
-    }
+    let saved = analysis_dao::upsert_analysis(analysis)
+        .map_err(|e| anyhow::anyhow!("保存分析结果失败: {}", e))?;
 
-    Ok(analysis)
+    Ok(saved)
 }
 
 fn format_prior_rounds_feedback(rounds: &[InterviewRound]) -> String {
@@ -4463,58 +5269,11 @@ fn persist_prep_pack_in(
     job_id: &str,
     pack: &InterviewPrepPack,
 ) -> anyhow::Result<()> {
-    if let Some(mut existing) = store.get_by_id(job_id)? {
-        existing.prep_pack = Some(pack.clone());
-        store.update_by_id(job_id, existing)?;
-    } else {
-        let shell = InterviewJobAnalysis {
-            job_id: job_id.to_string(),
-            analyzed_at: pack.generated_at.clone(),
-            fit_summary: String::new(),
-            match_score: 0,
-            strengths: Vec::new(),
-            risks: Vec::new(),
-            skill_matrix: Vec::new(),
-            likely_questions: Vec::new(),
-            questions_to_ask_interviewer: Vec::new(),
-            search_summary: String::new(),
-            search_sources: Vec::new(),
-            chat_context: String::new(),
-            raw_response: String::new(),
-            parse_error: None,
-            prep_pack: Some(pack.clone()),
-        };
-        store.insert(shell)?;
-    }
-    Ok(())
+    analysis_dao::upsert_prep_pack_in(store, job_id, pack)
 }
 
 fn persist_prep_pack(job_id: &str, pack: &InterviewPrepPack) -> anyhow::Result<()> {
-    if let Some(mut existing) = analysis_dao::get_by_job_id(job_id)? {
-        existing.prep_pack = Some(pack.clone());
-        analysis_dao::update(job_id, existing)?;
-    } else {
-        let shell = InterviewJobAnalysis {
-            job_id: job_id.to_string(),
-            analyzed_at: pack.generated_at.clone(),
-            fit_summary: String::new(),
-            match_score: 0,
-            strengths: Vec::new(),
-            risks: Vec::new(),
-            skill_matrix: Vec::new(),
-            likely_questions: Vec::new(),
-            questions_to_ask_interviewer: Vec::new(),
-            search_summary: String::new(),
-            search_sources: Vec::new(),
-            chat_context: String::new(),
-            raw_response: String::new(),
-            parse_error: None,
-            prep_pack: Some(pack.clone()),
-        };
-        analysis_dao::create(shell)?;
-    }
-    crate::dao::notify_job_data_changed();
-    Ok(())
+    analysis_dao::upsert_prep_pack(job_id, pack)
 }
 
 /// 按需为指定岗位和面试轮次生成 AI 面试准备包，并持久化到 `InterviewJobAnalysis.prep_pack`。
@@ -4660,35 +5419,53 @@ pub(crate) fn render_followup_fallback(job: &JobDetail, style: &str) -> String {
     }
 }
 
-/// 严格只读：结合岗位 JD、简历与近期对话起草一条可直接复制使用的跟进消息，绝不自动发送。
-#[tauri::command]
-pub async fn draft_followup_message(
-    app_handle: tauri::AppHandle,
-    job_id: String,
-    style: String,
-) -> CommandResult<String> {
-    let job = match job_detail_dao::get_by_id(&job_id) {
-        Ok(Some(job)) => job,
-        Ok(None) => return CommandResult::err(format!("岗位不存在: {}", job_id)),
-        Err(error) => return CommandResult::err(error.to_string()),
-    };
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DraftFollowUpResult {
+    pub text: String,
+    pub used_llm: bool,
+    pub source: String,
+}
 
-    let fallback = render_followup_fallback(&job, &style);
-
-    let Ok(app_config) = config::load_app_config_inner(app_handle) else {
-        return CommandResult::ok(fallback);
-    };
-    if !app_config.llm_active() {
-        return CommandResult::ok(fallback);
+pub(crate) fn finalize_followup_result(
+    fallback: String,
+    llm_output: Option<&str>,
+) -> DraftFollowUpResult {
+    if let Some(draft) = llm_output.map(str::trim).filter(|text| {
+        !text.is_empty()
+            && !crate::agent::output::looks_like_refusal(text)
+            && !crate::agent::output::has_placeholder(text)
+    }) {
+        DraftFollowUpResult {
+            text: draft.to_string(),
+            used_llm: true,
+            source: "llm".to_string(),
+        }
+    } else {
+        DraftFollowUpResult {
+            text: fallback,
+            used_llm: false,
+            source: "template".to_string(),
+        }
     }
+}
 
-    let mut chat_messages = chat_message_dao::find_by_job_id(&job_id).unwrap_or_default();
+pub(crate) async fn draft_followup_with_config(
+    job: &JobDetail,
+    style: &str,
+    app_config: Option<&config::AppRuntimeConfig>,
+) -> DraftFollowUpResult {
+    let fallback = render_followup_fallback(job, style);
+    let Some(app_config) = app_config.filter(|cfg| cfg.llm_active()) else {
+        return finalize_followup_result(fallback, None);
+    };
+
+    let mut chat_messages = chat_message_dao::find_by_job_id(&job.id).unwrap_or_default();
     chat_messages.sort_by_key(|m| (m.time, m.mid));
     let recent_start = chat_messages.len().saturating_sub(8);
     let mut chat_context = format_chat_context(&chat_messages[recent_start..]);
     if chat_context.trim().is_empty() {
         if let Some(preview) = sync_state_dao::list_signals()
-            .get(&job_id)
+            .get(&job.id)
             .and_then(|s| s.last_message_preview.as_deref())
             .map(str::trim)
             .filter(|text| !text.is_empty())
@@ -4701,7 +5478,7 @@ pub async fn draft_followup_message(
         .chars()
         .take(1_500)
         .collect();
-    let (resume_config, _) = resolve_job_profile_configs(&job, &app_config);
+    let (resume_config, _) = resolve_job_profile_configs(job, app_config);
     let resume_summary: String = resume_config
         .resume_content
         .as_deref()
@@ -4710,7 +5487,7 @@ pub async fn draft_followup_message(
         .chars()
         .take(1_500)
         .collect();
-    let (style_label, style_instruction) = followup_style_instruction(&style);
+    let (style_label, style_instruction) = followup_style_instruction(style);
 
     let task = crate::agent::tasks::FollowupDraftTask {
         style_label,
@@ -4723,18 +5500,47 @@ pub async fn draft_followup_message(
         resume_summary: &resume_summary,
         chat_context: &chat_context,
     };
-    match crate::agent::run(&task, &app_config).await {
-        Ok(outcome) => {
-            let draft = outcome.output.trim().to_string();
-            if draft.is_empty()
-                || crate::agent::output::looks_like_refusal(&draft)
-                || crate::agent::output::has_placeholder(&draft)
-            {
-                CommandResult::ok(fallback)
-            } else {
-                CommandResult::ok(draft)
-            }
+    let llm_output = crate::agent::run(&task, app_config)
+        .await
+        .ok()
+        .map(|outcome| outcome.output);
+    finalize_followup_result(fallback, llm_output.as_deref())
+}
+
+/// 严格只读：结合岗位 JD、简历与近期对话起草一条可直接复制使用的跟进消息（含来源标记），绝不自动发送。
+#[tauri::command]
+pub async fn draft_followup_result(
+    app_handle: tauri::AppHandle,
+    job_id: String,
+    style: String,
+) -> CommandResult<DraftFollowUpResult> {
+    let job = match job_detail_dao::get_by_id(&job_id) {
+        Ok(Some(job)) => job,
+        Ok(None) => return CommandResult::err(format!("岗位不存在: {}", job_id)),
+        Err(error) => return CommandResult::err(error.to_string()),
+    };
+    let app_config = config::load_app_config_inner(app_handle).ok();
+    CommandResult::ok(draft_followup_with_config(&job, &style, app_config.as_ref()).await)
+}
+
+/// 严格只读：结合岗位 JD、简历与近期对话起草一条可直接复制使用的跟进消息，绝不自动发送。
+#[tauri::command]
+pub async fn draft_followup_message(
+    app_handle: tauri::AppHandle,
+    job_id: String,
+    style: String,
+) -> CommandResult<String> {
+    let result = draft_followup_result(app_handle, job_id, style).await;
+    if result.success {
+        match result.data {
+            Some(payload) => CommandResult::ok(payload.text),
+            None => CommandResult::err("生成跟进草稿失败"),
         }
-        Err(_) => CommandResult::ok(fallback),
+    } else {
+        CommandResult {
+            data: None,
+            success: false,
+            error: result.error,
+        }
     }
 }

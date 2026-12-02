@@ -83,14 +83,25 @@ fn insert_if_absent(jobs: &mut Vec<JobDetail>, job: JobDetail) -> bool {
     true
 }
 
-pub fn patch_by_id<F>(id: &str, mut patch: F) -> Result<Option<JobDetail>>
+pub(crate) fn patch_by_id_in<F>(
+    store: &JsonStore<JobDetail>,
+    id: &str,
+    mut patch: F,
+) -> Result<(Option<JobDetail>, bool)>
 where
     F: FnMut(&mut JobDetail) -> bool,
 {
-    let (patched, changed) = store().transaction(|jobs| {
+    store.transaction(|jobs| {
         let (result, modified) = patch_in_slice(jobs, id, &mut patch);
         Ok(((result, modified), modified))
-    })?;
+    })
+}
+
+pub fn patch_by_id<F>(id: &str, patch: F) -> Result<Option<JobDetail>>
+where
+    F: FnMut(&mut JobDetail) -> bool,
+{
+    let (patched, changed) = patch_by_id_in(store(), id, patch)?;
     if changed {
         super::notify_job_data_changed();
     }

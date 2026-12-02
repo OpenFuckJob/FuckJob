@@ -12,7 +12,7 @@ use chrono::{Duration, Local, NaiveDate};
 use serde::{Deserialize, Serialize};
 
 use crate::config::ModelPricingRule;
-use crate::dao::store::{Identifiable, JsonStore};
+use crate::dao::store::{BatchResult, Identifiable, JsonStore};
 
 const LEDGER_FILE_NAME: &str = "llm_usage_ledger.json";
 
@@ -480,6 +480,73 @@ pub fn summarize(
     summarize_records(&records, today, days, daily_budget_cny, custom_pricing)
 }
 
+pub(crate) fn list_in(store: &JsonStore<LlmUsageRecord>) -> Result<Vec<LlmUsageRecord>> {
+    let mut items = store.load_all()?;
+    for item in &mut items {
+        if item.id.trim().is_empty() {
+            item.id =
+                LlmUsageRecord::build_id(&item.date, &item.task_kind, &item.provider, &item.model);
+        }
+    }
+    Ok(items)
+}
+
+pub fn list() -> Result<Vec<LlmUsageRecord>> {
+    let Some(store) = STORE.get() else {
+        return Ok(Vec::new());
+    };
+    list_in(store)
+}
+
+pub(crate) fn replace_all_in(
+    store: &JsonStore<LlmUsageRecord>,
+    mut items: Vec<LlmUsageRecord>,
+) -> Result<()> {
+    for item in &mut items {
+        if item.id.trim().is_empty() {
+            item.id =
+                LlmUsageRecord::build_id(&item.date, &item.task_kind, &item.provider, &item.model);
+        }
+    }
+    store.replace_all(items)
+}
+
+pub fn replace_all(items: Vec<LlmUsageRecord>) -> Result<()> {
+    let Some(store) = STORE.get() else {
+        return Ok(());
+    };
+    replace_all_in(store, items)
+}
+
+pub(crate) fn merge_in(
+    store: &JsonStore<LlmUsageRecord>,
+    mut incoming: Vec<LlmUsageRecord>,
+) -> Result<BatchResult> {
+    for item in &mut incoming {
+        if item.id.trim().is_empty() {
+            item.id =
+                LlmUsageRecord::build_id(&item.date, &item.task_kind, &item.provider, &item.model);
+        }
+    }
+    store.batch_upsert(incoming, |existing, incoming| {
+        incoming.calls > existing.calls
+            || (incoming.calls == existing.calls
+                && incoming
+                    .prompt_tokens
+                    .saturating_add(incoming.completion_tokens)
+                    > existing
+                        .prompt_tokens
+                        .saturating_add(existing.completion_tokens))
+    })
+}
+
+pub fn batch_upsert_records(incoming: Vec<LlmUsageRecord>) -> Result<BatchResult> {
+    let Some(store) = STORE.get() else {
+        return Ok(BatchResult::default());
+    };
+    merge_in(store, incoming)
+}
+
 pub(crate) fn clear_in(store: &JsonStore<LlmUsageRecord>) -> Result<()> {
     store.replace_all(Vec::new())
 }
@@ -677,5 +744,82 @@ mod tests {
         // Today = 1.0 + 1.0 = 2.0 CNY
         assert!(approx_eq(overridden.today_cost_cny, 2.0));
         assert!(!overridden.budget_exceeded);
+    }
+
+    #[test]
+    fn list_replace_and_merge_handle_legacy_empty_ids_and_keep_higher_bucket() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = JsonStore::<LlmUsageRecord>::new(tmp.path(), LEDGER_FILE_NAME).unwrap();
+
+        replace_all_in(
+            &store,
+            vec![LlmUsageRecord {
+                id: String::new(),
+                date: "2026-12-01".into(),
+                task_kind: "job_match".into(),
+                provider: "deepseek".into(),
+                model: "deepseek-chat".into(),
+                calls: 3,
+                prompt_tokens: 1_000,
+                completion_tokens: 200,
+                estimated_calls: 0,
+            }],
+        )
+        .unwrap();
+
+        let listed = list_in(&store).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "2026-12-01|job_match|deepseek|deepseek-chat");
+
+        let batch = merge_in(
+            &store,
+            vec![
+                LlmUsageRecord {
+                    id: String::new(),
+                    date: "2026-12-01".into(),
+                    task_kind: "job_match".into(),
+                    provider: "deepseek".into(),
+                    model: "deepseek-chat".into(),
+                    calls: 5,
+                    prompt_tokens: 2_000,
+                    completion_tokens: 400,
+                    estimated_calls: 1,
+                },
+                LlmUsageRecord {
+                    id: String::new(),
+                    date: "2026-12-02".into(),
+                    task_kind: "greet".into(),
+                    provider: "deepseek".into(),
+                    model: "deepseek-chat".into(),
+                    calls: 2,
+                    prompt_tokens: 400,
+                    completion_tokens: 100,
+                    estimated_calls: 0,
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(batch.added, 1);
+        assert_eq!(batch.updated, 1);
+
+        // Stale lower-count incoming record must not downgrade existing bucket
+        let stale = merge_in(
+            &store,
+            vec![LlmUsageRecord {
+                id: String::new(),
+                date: "2026-12-01".into(),
+                task_kind: "job_match".into(),
+                provider: "deepseek".into(),
+                model: "deepseek-chat".into(),
+                calls: 2,
+                prompt_tokens: 500,
+                completion_tokens: 50,
+                estimated_calls: 0,
+            }],
+        )
+        .unwrap();
+        assert_eq!(stale.added, 0);
+        assert_eq!(stale.updated, 0);
+        assert_eq!(list_in(&store).unwrap()[0].calls, 5);
     }
 }
