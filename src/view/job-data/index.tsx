@@ -37,6 +37,7 @@ import {
   RightOutlined,
   SearchOutlined,
   StopOutlined,
+  SwapOutlined,
   ThunderboltOutlined,
 } from "@ant-design/icons";
 import { invoke } from "@tauri-apps/api/core";
@@ -57,16 +58,18 @@ import type {
 } from "../../types/job-detail";
 import type { InterviewJobAnalysis } from "../../types/analysis";
 import { DEFAULT_HIGH_MATCH_SCORE } from "../../types/app-config";
-import AnalysisReport from "./AnalysisReport";
+import AnalysisReport, { type AnalysisReportTab } from "./AnalysisReport";
 import { ChatThreadPanel } from "./ChatThread";
 import ConversionInsightsDrawer from "./ConversionInsightsDrawer";
 import JobBrief from "./JobBrief";
+import OfferComparisonDrawer, { hasOfferPackage } from "./OfferComparisonDrawer";
 import { useJobDataRefresh } from "../../hooks/useJobDataRefresh";
 import { IconRefreshSync, PlatformBadgeIcon } from "../../components/icons";
+import { isSafeExternalUrl, openExternalUrl } from "../../lib/external-link";
 import {
   exportInterviewIcsFile,
+  findNextInterviewForJob,
   findNextUpcomingInterview,
-  parseInterviewDateTime,
 } from "../../lib/ics";
 import {
   formatSilentDuration,
@@ -331,10 +334,8 @@ const KANBAN_LANES: KanbanLane[] = [
 ];
 
 function getUpcomingInterviewMs(job: JobListItem, now: Date): number | null {
-  const parsed = parseInterviewDateTime(job.interview_at, now);
-  if (!parsed) return null;
-  const ms = parsed.date.getTime();
-  return ms > now.getTime() ? ms : null;
+  const next = findNextInterviewForJob(job, now, { maxDaysMs: Infinity });
+  return next ? next.date.getTime() : null;
 }
 
 /**
@@ -596,12 +597,9 @@ function JobKanbanCard({
   };
 
   return (
-    <div
+    <article
       className={`job-card${dragging ? " is-dragging" : ""}${selected ? " is-selected" : ""}`}
-      role="button"
-      tabIndex={0}
       draggable={!selectMode}
-      title={selectMode ? "点击切换选中状态" : "点击打开详情，拖拽卡片切换阶段"}
       onDragStart={(event) => {
         if (selectMode) return;
         event.dataTransfer.setData("text/plain", job.id);
@@ -609,21 +607,10 @@ function JobKanbanCard({
         onDragStart(job.id);
       }}
       onDragEnd={onDragEnd}
-      onClick={handleCardActivate}
-      onKeyDown={(event) => {
-        if (event.key === "Enter" || event.key === " ") {
-          event.preventDefault();
-          handleCardActivate();
-        }
-      }}
     >
       <div className="job-card-top">
         {selectMode && (
-          <span
-            className="job-card-select"
-            onClick={(event) => event.stopPropagation()}
-            onKeyDown={(event) => event.stopPropagation()}
-          >
+          <span className="job-card-select">
             <Checkbox
               checked={selected}
               aria-label={`选择 ${job.title}`}
@@ -631,7 +618,14 @@ function JobKanbanCard({
             />
           </span>
         )}
-        <div className="job-card-title">{job.title}</div>
+        <button
+          type="button"
+          className="job-card-open-btn"
+          title={selectMode ? "点击切换选中状态" : "点击打开详情，拖拽卡片切换阶段"}
+          onClick={handleCardActivate}
+        >
+          <span className="job-card-title">{job.title}</span>
+        </button>
         {(job.unread_count ?? 0) > 0 && (
           <span className="job-card-unread">未读 {job.unread_count}</span>
         )}
@@ -688,11 +682,7 @@ function JobKanbanCard({
       )}
 
       <div className="job-card-foot">
-        <div
-          style={{ display: "flex", alignItems: "center", gap: 6 }}
-          onClick={(event) => event.stopPropagation()}
-          onKeyDown={(event) => event.stopPropagation()}
-        >
+        <div className="job-card-foot-left">
           <Dropdown
             trigger={["click"]}
             menu={{
@@ -712,45 +702,55 @@ function JobKanbanCard({
           <span className="job-card-time">{time}</span>
         </div>
 
-        <div
-          className="job-card-actions"
-          onClick={(event) => event.stopPropagation()}
-          onKeyDown={(event) => event.stopPropagation()}
-        >
-          <Button
-            size="small"
-            type="text"
-            icon={<MessageOutlined />}
-            title="沟通"
-            aria-label="沟通"
-            onClick={() => onOpenChat(job)}
-          />
-          {job.source_url && (
-            <Button
-              size="small"
-              type="text"
-              icon={<LinkOutlined />}
-              title="打开原网页"
-              aria-label="打开原网页"
-              onClick={() => onOpenSource(job)}
-            />
+        <div className="job-card-foot-right">
+          {showSilentChip && (
+            <button
+              type="button"
+              className="job-card-followup-btn"
+              onClick={() => onOpenChat(job)}
+            >
+              跟进
+            </button>
           )}
-          <Dropdown trigger={["click"]} menu={{ items: moreItems }}>
+          <div className="job-card-actions">
             <Button
               size="small"
               type="text"
-              icon={<EllipsisOutlined />}
-              title="更多"
-              aria-label="更多"
+              icon={<MessageOutlined />}
+              title="沟通"
+              aria-label="沟通"
+              onClick={() => onOpenChat(job)}
             />
-          </Dropdown>
+            {job.source_url && (
+              <Button
+                size="small"
+                type="text"
+                icon={<LinkOutlined />}
+                title="打开原网页"
+                aria-label="打开原网页"
+                onClick={() => onOpenSource(job)}
+              />
+            )}
+            <Dropdown trigger={["click"]} menu={{ items: moreItems }}>
+              <Button
+                size="small"
+                type="text"
+                icon={<EllipsisOutlined />}
+                title="更多"
+                aria-label="更多"
+              />
+            </Dropdown>
+          </div>
         </div>
       </div>
-    </div>
+    </article>
   );
 }
 
 /* ────────── Kanban view ────────── */
+
+const KANBAN_LANE_INITIAL_LIMIT = 40;
+const KANBAN_LANE_PAGE_SIZE = 40;
 
 function KanbanView({
   jobs,
@@ -760,6 +760,8 @@ function KanbanView({
   selectedIdSet,
   hideEmptyLanes,
   silentThreshold,
+  offerJobsCount,
+  onOpenOfferComparison,
   onToggleSelect,
   onResetFilters,
   onOpenCard,
@@ -776,6 +778,8 @@ function KanbanView({
   selectedIdSet: ReadonlySet<string>;
   hideEmptyLanes: boolean;
   silentThreshold: SilentThreshold;
+  offerJobsCount: number;
+  onOpenOfferComparison: () => void;
   onToggleSelect: (jobId: string) => void;
   onResetFilters: () => void;
   onOpenCard: (job: JobListItem) => void;
@@ -796,6 +800,11 @@ function KanbanView({
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [dragOverLane, setDragOverLane] = useState<string | null>(null);
   const [closedCollapsed, setClosedCollapsed] = useState(true);
+  const [laneLimits, setLaneLimits] = useState<Record<string, number>>({});
+
+  useEffect(() => {
+    setLaneLimits({});
+  }, [hideEmptyLanes, sortMode]);
 
   const handleDropOnLane = (lane: KanbanLane, event: React.DragEvent) => {
     event.preventDefault();
@@ -833,8 +842,6 @@ function KanbanView({
             <div
               key={lane.key}
               className={`kanban-lane is-collapsed${isDragOver ? " is-drag-over" : ""}`}
-              title={`展开「${lane.label}」· ${lane.jobs.length}`}
-              onClick={() => setClosedCollapsed(false)}
               onDragOver={(event) => {
                 event.preventDefault();
                 setDragOverLane(lane.key);
@@ -844,15 +851,27 @@ function KanbanView({
               }
               onDrop={(event) => handleDropOnLane(lane, event)}
             >
-              <LeftOutlined style={{ fontSize: 11, color: "var(--jd-muted)" }} />
-              <span className="kanban-lane-dot" style={{ background: lane.color }} />
-              <span className="kanban-lane-count" style={{ marginLeft: 0 }}>
-                {lane.jobs.length}
-              </span>
-              <span className="kanban-collapsed-title">{lane.label}</span>
+              <button
+                type="button"
+                className="kanban-collapsed-btn"
+                title={`展开「${lane.label}」· ${lane.jobs.length}`}
+                aria-label={`展开「${lane.label}」· ${lane.jobs.length}`}
+                onClick={() => setClosedCollapsed(false)}
+              >
+                <LeftOutlined style={{ fontSize: 11, color: "var(--jd-muted)" }} />
+                <span className="kanban-lane-dot" style={{ background: lane.color }} />
+                <span className="kanban-lane-count" style={{ marginLeft: 0 }}>
+                  {lane.jobs.length}
+                </span>
+                <span className="kanban-collapsed-title">{lane.label}</span>
+              </button>
             </div>
           );
         }
+
+        const laneLimit = laneLimits[lane.key] ?? KANBAN_LANE_INITIAL_LIMIT;
+        const visibleLaneJobs = lane.jobs.slice(0, laneLimit);
+        const remainingCount = lane.jobs.length - visibleLaneJobs.length;
 
         return (
           <div
@@ -874,12 +893,23 @@ function KanbanView({
               <span className="kanban-lane-dot" style={{ background: lane.color }} />
               <span className="kanban-lane-title">{lane.label}</span>
               <span className="kanban-lane-count">{lane.jobs.length}</span>
+              {lane.key === "offer" && offerJobsCount > 0 && (
+                <Button
+                  size="small"
+                  type="link"
+                  className="kanban-offer-compare-btn"
+                  onClick={onOpenOfferComparison}
+                >
+                  {`对比 · ${offerJobsCount}`}
+                </Button>
+              )}
               {lane.collapsible && !hideEmptyLanes && (
                 <Button
                   type="text"
                   size="small"
                   icon={<RightOutlined style={{ fontSize: 11 }} />}
                   title="折叠此列"
+                  aria-label="折叠此列"
                   onClick={() => setClosedCollapsed(true)}
                   style={{ width: 22, height: 22, padding: 0 }}
                 />
@@ -892,29 +922,47 @@ function KanbanView({
                   <span>{isDragOver ? "松开移入此阶段" : lane.hint}</span>
                 </div>
               ) : (
-                lane.jobs.map((job) => (
-                  <JobKanbanCard
-                    key={job.id}
-                    job={job}
-                    analysis={analyses[job.id]}
-                    dragging={draggingId === job.id}
-                    selectMode={selectMode}
-                    selected={selectedIdSet.has(job.id)}
-                    silentThreshold={silentThreshold}
-                    onToggleSelect={onToggleSelect}
-                    onDragStart={setDraggingId}
-                    onDragEnd={() => {
-                      setDraggingId(null);
-                      setDragOverLane(null);
-                    }}
-                    onOpenCard={onOpenCard}
-                    onOpenChat={onOpenChat}
-                    onOpenSource={onOpenSource}
-                    onBlacklist={onBlacklist}
-                    onDelete={onDelete}
-                    onChangeStage={onChangeStage}
-                  />
-                ))
+                <>
+                  {visibleLaneJobs.map((job) => (
+                    <JobKanbanCard
+                      key={job.id}
+                      job={job}
+                      analysis={analyses[job.id]}
+                      dragging={draggingId === job.id}
+                      selectMode={selectMode}
+                      selected={selectedIdSet.has(job.id)}
+                      silentThreshold={silentThreshold}
+                      onToggleSelect={onToggleSelect}
+                      onDragStart={setDraggingId}
+                      onDragEnd={() => {
+                        setDraggingId(null);
+                        setDragOverLane(null);
+                      }}
+                      onOpenCard={onOpenCard}
+                      onOpenChat={onOpenChat}
+                      onOpenSource={onOpenSource}
+                      onBlacklist={onBlacklist}
+                      onDelete={onDelete}
+                      onChangeStage={onChangeStage}
+                    />
+                  ))}
+                  {remainingCount > 0 && (
+                    <Button
+                      size="small"
+                      block
+                      className="kanban-load-more-btn"
+                      onClick={() =>
+                        setLaneLimits((prev) => ({
+                          ...prev,
+                          [lane.key]:
+                            (prev[lane.key] ?? KANBAN_LANE_INITIAL_LIMIT) + KANBAN_LANE_PAGE_SIZE,
+                        }))
+                      }
+                    >
+                      {`显示更多 · 剩余 ${remainingCount}`}
+                    </Button>
+                  )}
+                </>
               )}
             </div>
           </div>
@@ -948,6 +996,9 @@ export interface JobDataPageProps {
   onJobsSummaryChange?: (summary: { unreadTotal: number; jobs: JobListItem[] }) => void;
   /** 批量拉黑公司等写回配置后通知外层刷新本地配置 */
   onConfigRefresh?: () => void | Promise<void>;
+  /** 外部受控打开 Offer 对比抽屉（供命令面板等跨页跳转触发） */
+  externalOfferDrawerOpen?: boolean;
+  onExternalOfferDrawerOpenChange?: (open: boolean) => void;
 }
 
 /** 跨 tab 卸载/重挂载记住已消费的 openInsightsToken，避免从工作台跳转首次不触发，也避免切回页签重复弹出 */
@@ -966,6 +1017,8 @@ const JobDataPage = ({
   onInspectHandled,
   onJobsSummaryChange,
   onConfigRefresh,
+  externalOfferDrawerOpen,
+  onExternalOfferDrawerOpenChange,
 }: JobDataPageProps) => {
   const [jobs, setJobs] = useState<JobListItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -980,7 +1033,20 @@ const JobDataPage = ({
   const [analysisFilter, setAnalysisFilter] = useState<AnalysisFilter>("all");
   const [inspectorJobId, setInspectorJobId] = useState<string | null>(null);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("detail");
+  const [analysisTabRequest, setAnalysisTabRequest] = useState<{
+    tab: AnalysisReportTab;
+    seq: number;
+  } | null>(null);
   const [insightsOpen, setInsightsOpen] = useState(false);
+  const [internalOfferDrawerOpen, setInternalOfferDrawerOpen] = useState(false);
+  const offerDrawerOpen = externalOfferDrawerOpen ?? internalOfferDrawerOpen;
+  const setOfferDrawerOpen = useCallback(
+    (open: boolean) => {
+      setInternalOfferDrawerOpen(open);
+      onExternalOfferDrawerOpenChange?.(open);
+    },
+    [onExternalOfferDrawerOpenChange],
+  );
   const [viewMode, setViewMode] = useState<"table" | "kanban">("kanban");
   const [kanbanSort, setKanbanSort] = useState<KanbanSortMode>("default");
   const [kanbanSelectMode, setKanbanSelectMode] = useState(false);
@@ -1322,6 +1388,15 @@ const JobDataPage = ({
     }
   }, [loadJobs, messageApi]);
 
+  const confirmArchiveStale = useCallback(() => {
+    Modal.confirm({
+      title: "归档 14 天未回复的待跟进岗位？",
+      okText: "确认归档",
+      cancelText: "取消",
+      onOk: () => handleArchiveStale(),
+    });
+  }, [handleArchiveStale]);
+
   const selectedIdSet = useMemo(
     () => new Set(selectedJobIds.map(String)),
     [selectedJobIds],
@@ -1345,34 +1420,25 @@ const JobDataPage = ({
 
   const handleChangeStage = useCallback(
     async (job: JobListItem, nextStage: JobPipelineStage) => {
-      const {
-        communication_status: _cs,
-        effective_stage: _es,
-        unread_count: _uc,
-        platform_status_tag: _pst,
-        latest_message: _lm,
-        latest_message_at: _lma,
-        latest_message_received: _lmr,
-        canonical_company: _cc,
-        cross_platform_siblings: _cps,
-        company_reply_stats: _crs,
-        extracted_interview_hint: _eih,
-        ...detail
-      } = job;
-      const updated: JobDetail = { ...detail, pipeline_stage: nextStage };
       try {
-        const result = await invoke<CommandResult<void>>("job_update", {
+        const result = await invoke<CommandResult<JobDetail>>("job_update_crm", {
           id: job.id,
-          job: updated,
+          patch: { pipeline_stage: nextStage },
         });
         if (!result.success) {
           messageApi.error(commandErrorMessage(result.error, "更新推进阶段失败"));
           return;
         }
+        const updated = result.data;
         setJobs((prev) =>
           prev.map((item) =>
             item.id === job.id
-              ? { ...item, pipeline_stage: nextStage, effective_stage: nextStage }
+              ? {
+                  ...item,
+                  ...(updated ?? {}),
+                  pipeline_stage: updated?.pipeline_stage ?? nextStage,
+                  effective_stage: updated?.pipeline_stage ?? nextStage,
+                }
               : item,
           ),
         );
@@ -1398,14 +1464,23 @@ const JobDataPage = ({
     );
   }, []);
 
-  const openInspector = useCallback((job: JobListItem, tab?: InspectorTab) => {
-    setInspectorJobId(job.id);
-    if (tab) {
-      setInspectorTab(tab);
-    } else {
-      setInspectorTab((job.unread_count ?? 0) > 0 ? "chat" : "detail");
-    }
-  }, []);
+  const openInspector = useCallback(
+    (job: JobListItem, tab?: InspectorTab, analysisSubTab?: AnalysisReportTab) => {
+      setInspectorJobId(job.id);
+      if (tab) {
+        setInspectorTab(tab);
+      } else {
+        setInspectorTab((job.unread_count ?? 0) > 0 ? "chat" : "detail");
+      }
+      if (analysisSubTab) {
+        setAnalysisTabRequest((prev) => ({
+          tab: analysisSubTab,
+          seq: (prev?.seq ?? 0) + 1,
+        }));
+      }
+    },
+    [],
+  );
 
   const defaultSyncPlatform: "boss" | "liepin" =
     platformFilter === "liepin" ? "liepin" : "boss";
@@ -1416,7 +1491,9 @@ const JobDataPage = ({
       if (event.metaKey || event.ctrlKey || event.altKey) return;
 
       if (event.key === "Escape") {
-        if (insightsOpen) {
+        if (offerDrawerOpen) {
+          setOfferDrawerOpen(false);
+        } else if (insightsOpen) {
           setInsightsOpen(false);
         } else if (inspectorJobId) {
           setInspectorJobId(null);
@@ -1436,7 +1513,14 @@ const JobDataPage = ({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [defaultSyncPlatform, handleSyncStatus, insightsOpen, inspectorJobId]);
+  }, [
+    defaultSyncPlatform,
+    handleSyncStatus,
+    insightsOpen,
+    inspectorJobId,
+    offerDrawerOpen,
+    setOfferDrawerOpen,
+  ]);
 
   const normalizedKeyword = keyword.trim().toLowerCase();
 
@@ -1543,6 +1627,15 @@ const JobDataPage = ({
 
   const nextUpcomingInterview = useMemo(() => findNextUpcomingInterview(jobs), [jobs]);
 
+  const offerJobsCount = useMemo(
+    () =>
+      jobs.filter(
+        (job) =>
+          resolveEffectiveStage(job) === "offer" || hasOfferPackage(job.offer_package),
+      ).length,
+    [jobs],
+  );
+
   const inspectorJob = useMemo(
     () => (inspectorJobId ? jobs.find((item) => item.id === inspectorJobId) ?? null : null),
     [inspectorJobId, jobs],
@@ -1555,6 +1648,7 @@ const JobDataPage = ({
         nextUpcomingInterview.job,
         nextUpcomingInterview.date,
         nextUpcomingInterview.note,
+        { round: nextUpcomingInterview.round },
       );
       if (status === "saved") {
         messageApi.success("已导出日程文件");
@@ -1563,6 +1657,16 @@ const JobDataPage = ({
       messageApi.error(error instanceof Error ? error.message : "导出日程文件失败");
     }
   }, [messageApi, nextUpcomingInterview]);
+
+  const handleOpenExternalMeeting = useCallback(
+    async (url: string) => {
+      const ok = await openExternalUrl(url);
+      if (!ok) {
+        messageApi.warning("无法打开会议链接");
+      }
+    },
+    [messageApi],
+  );
 
   const handleExport = useCallback(
     async (format: "csv" | "markdown", scope: "selected" | "filtered" | "all") => {
@@ -1741,8 +1845,19 @@ const JobDataPage = ({
       title: "沟通状态",
       dataIndex: "communication_status",
       key: "communication_status",
-      width: 100,
-      render: (status: CommunicationStatus) => renderCommunicationStatus(status),
+      width: 156,
+      render: (status: CommunicationStatus, record: JobListItem) => {
+        const silent = getSilentHours(record);
+        const showSilent = silent !== null && silent >= silentHours;
+        return (
+          <Space size={4} wrap>
+            {renderCommunicationStatus(status)}
+            {showSilent && (
+              <span className="job-card-silent">{formatSilentDuration(silent)}</span>
+            )}
+          </Space>
+        );
+      },
     },
     {
       title: "最新消息",
@@ -1958,6 +2073,105 @@ const JobDataPage = ({
       ]
     : [];
 
+  const exportMenuItems: MenuProps["items"] =
+    selectedJobIds.length > 0
+      ? [
+          {
+            key: "csv-selected",
+            label: `导出已选 · ${selectedJobIds.length} · CSV`,
+            onClick: () => void handleExport("csv", "selected"),
+          },
+          {
+            key: "md-selected",
+            label: `导出已选 · ${selectedJobIds.length} · Markdown`,
+            onClick: () => void handleExport("markdown", "selected"),
+          },
+          { type: "divider" as const },
+          {
+            key: "csv-all",
+            label: "导出全部 CSV",
+            onClick: () => void handleExport("csv", "all"),
+          },
+          {
+            key: "md-all",
+            label: "导出全部 Markdown",
+            onClick: () => void handleExport("markdown", "all"),
+          },
+        ]
+      : isFilteredNarrowed
+        ? [
+            {
+              key: "csv-filtered",
+              label: `导出当前筛选 · ${filteredJobs.length} · CSV`,
+              onClick: () => void handleExport("csv", "filtered"),
+            },
+            {
+              key: "md-filtered",
+              label: `导出当前筛选 · ${filteredJobs.length} · Markdown`,
+              onClick: () => void handleExport("markdown", "filtered"),
+            },
+            { type: "divider" as const },
+            {
+              key: "csv-all",
+              label: "导出全部 CSV",
+              onClick: () => void handleExport("csv", "all"),
+            },
+            {
+              key: "md-all",
+              label: "导出全部 Markdown",
+              onClick: () => void handleExport("markdown", "all"),
+            },
+          ]
+        : [
+            {
+              key: "csv-all",
+              label: "导出全部 CSV",
+              onClick: () => void handleExport("csv", "filtered"),
+            },
+            {
+              key: "md-all",
+              label: "导出全部 Markdown",
+              onClick: () => void handleExport("markdown", "filtered"),
+            },
+          ];
+
+  const toolbarMoreItems: MenuProps["items"] = [
+    {
+      key: "insights",
+      icon: <BarChartOutlined />,
+      label: "转化复盘",
+      onClick: () => setInsightsOpen(true),
+    },
+    {
+      key: "offer-compare",
+      icon: <SwapOutlined />,
+      label: offerJobsCount > 0 ? `Offer 对比 · ${offerJobsCount}` : "Offer 对比",
+      onClick: () => setOfferDrawerOpen(true),
+    },
+    {
+      key: "archive-stale",
+      icon: <InboxOutlined />,
+      label: "归档 14 天未回复",
+      onClick: confirmArchiveStale,
+    },
+    { type: "divider" as const },
+    ...exportMenuItems,
+  ];
+
+  const syncTooltip = latestSync
+    ? `按 R 快捷同步 · 上次同步 ${latestSync.slice(11, 16)} · 不消除手机端未读红点`
+    : "按 R 快捷同步 · 不消除手机端未读红点";
+
+  const upcomingMeetingLink =
+    nextUpcomingInterview?.meetingLink ?? nextUpcomingInterview?.round?.meeting_link ?? null;
+  const canJoinUpcomingMeeting = Boolean(
+    upcomingMeetingLink && isSafeExternalUrl(upcomingMeetingLink),
+  );
+  const showUpcomingRoundLabel = Boolean(
+    nextUpcomingInterview?.roundLabel &&
+      !nextUpcomingInterview.note.includes(nextUpcomingInterview.roundLabel),
+  );
+
   return (
     <div
       className="job-data-page"
@@ -2007,7 +2221,7 @@ const JobDataPage = ({
             title="按 / 快速聚焦搜索"
             prefix={<SearchOutlined />}
             allowClear
-            style={{ width: 180 }}
+            style={{ width: 164 }}
             value={keyword}
             onChange={(e) => setKeyword(e.target.value)}
           />
@@ -2032,7 +2246,7 @@ const JobDataPage = ({
               <Select<KanbanSortMode>
                 size="small"
                 aria-label="看板排序"
-                style={{ width: 108 }}
+                style={{ width: 104 }}
                 value={kanbanSort}
                 options={KANBAN_SORT_OPTIONS}
                 onChange={setKanbanSort}
@@ -2048,25 +2262,6 @@ const JobDataPage = ({
               </Button>
             </>
           )}
-
-          <Popconfirm
-            title="归档 14 天未回复的待跟进岗位？"
-            okText="确认归档"
-            cancelText="取消"
-            onConfirm={() => void handleArchiveStale()}
-          >
-            <Button size="small" icon={<InboxOutlined />} loading={archivingStale}>
-              归档 14 天未回复
-            </Button>
-          </Popconfirm>
-
-          <Button
-            size="small"
-            icon={<BarChartOutlined />}
-            onClick={() => setInsightsOpen(true)}
-          >
-            转化复盘
-          </Button>
 
           <Segmented
             size="small"
@@ -2106,7 +2301,7 @@ const JobDataPage = ({
           >
             <span
               style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
-              title="按 R 快捷同步 · 不消除手机端未读红点"
+              title={syncTooltip}
             >
               <IconRefreshSync size={13} spinning={syncing} />
               <span>
@@ -2119,80 +2314,14 @@ const JobDataPage = ({
             </span>
           </Dropdown.Button>
 
-          {latestSync && (
-            <span className="job-sync-meta" title={latestSync}>
-              上次同步 {latestSync.slice(11, 16)}
-            </span>
-          )}
-
-          <Dropdown
-            trigger={["click"]}
-            menu={{
-              items:
-                selectedJobIds.length > 0
-                  ? [
-                      {
-                        key: "csv-selected",
-                        label: `导出已选 · ${selectedJobIds.length} · CSV`,
-                        onClick: () => void handleExport("csv", "selected"),
-                      },
-                      {
-                        key: "md-selected",
-                        label: `导出已选 · ${selectedJobIds.length} · Markdown`,
-                        onClick: () => void handleExport("markdown", "selected"),
-                      },
-                      { type: "divider" as const },
-                      {
-                        key: "csv-all",
-                        label: "导出全部 CSV",
-                        onClick: () => void handleExport("csv", "all"),
-                      },
-                      {
-                        key: "md-all",
-                        label: "导出全部 Markdown",
-                        onClick: () => void handleExport("markdown", "all"),
-                      },
-                    ]
-                  : isFilteredNarrowed
-                    ? [
-                        {
-                          key: "csv-filtered",
-                          label: `导出当前筛选 · ${filteredJobs.length} · CSV`,
-                          onClick: () => void handleExport("csv", "filtered"),
-                        },
-                        {
-                          key: "md-filtered",
-                          label: `导出当前筛选 · ${filteredJobs.length} · Markdown`,
-                          onClick: () => void handleExport("markdown", "filtered"),
-                        },
-                        { type: "divider" as const },
-                        {
-                          key: "csv-all",
-                          label: "导出全部 CSV",
-                          onClick: () => void handleExport("csv", "all"),
-                        },
-                        {
-                          key: "md-all",
-                          label: "导出全部 Markdown",
-                          onClick: () => void handleExport("markdown", "all"),
-                        },
-                      ]
-                    : [
-                        {
-                          key: "csv-all",
-                          label: "导出全部 CSV",
-                          onClick: () => void handleExport("csv", "filtered"),
-                        },
-                        {
-                          key: "md-all",
-                          label: "导出全部 Markdown",
-                          onClick: () => void handleExport("markdown", "filtered"),
-                        },
-                      ],
-            }}
-          >
-            <Button size="small" icon={<DownloadOutlined />} loading={exporting}>
-              导出
+          <Dropdown trigger={["click"]} menu={{ items: toolbarMoreItems }}>
+            <Button
+              size="small"
+              icon={<EllipsisOutlined />}
+              aria-label="更多操作"
+              loading={archivingStale || exporting}
+            >
+              更多
             </Button>
           </Dropdown>
         </div>
@@ -2296,12 +2425,30 @@ const JobDataPage = ({
             <CalendarOutlined className="interview-countdown-icon" />
             <span className="interview-countdown-text">
               下一场面试 · {nextUpcomingInterview.job.company_name} ·{" "}
-              {nextUpcomingInterview.job.title} ·{" "}
+              {nextUpcomingInterview.job.title}
+              {showUpcomingRoundLabel ? ` · ${nextUpcomingInterview.roundLabel}` : ""} ·{" "}
               <strong>{nextUpcomingInterview.countdown}</strong>
               {nextUpcomingInterview.note ? ` · ${nextUpcomingInterview.note}` : ""}
             </span>
           </div>
           <div className="interview-countdown-actions">
+            {canJoinUpcomingMeeting && (
+              <Button
+                size="small"
+                type="primary"
+                icon={<LinkOutlined />}
+                onClick={() => void handleOpenExternalMeeting(upcomingMeetingLink!)}
+              >
+                进入会议
+              </Button>
+            )}
+            <Button
+              size="small"
+              icon={<ThunderboltOutlined />}
+              onClick={() => openInspector(nextUpcomingInterview.job, "analysis", "prep")}
+            >
+              面试冲刺
+            </Button>
             <Button
               size="small"
               type="text"
@@ -2330,6 +2477,8 @@ const JobDataPage = ({
           selectedIdSet={selectedIdSet}
           hideEmptyLanes={FOCUSED_FILTERS.has(quickFilter)}
           silentThreshold={silentHours}
+          offerJobsCount={offerJobsCount}
+          onOpenOfferComparison={() => setOfferDrawerOpen(true)}
           onToggleSelect={handleToggleSelectJob}
           onResetFilters={resetAllFilters}
           onOpenCard={(job) => openInspector(job)}
@@ -2361,7 +2510,7 @@ const JobDataPage = ({
               preserveSelectedRowKeys: true,
             }}
             size="middle"
-            scroll={{ x: 1480, y: "calc(100vh - 290px)" }}
+            scroll={{ x: 1536, y: "calc(100vh - 290px)" }}
             pagination={{
               defaultPageSize: 15,
               showSizeChanger: true,
@@ -2473,6 +2622,7 @@ const JobDataPage = ({
                     job={inspectorJob}
                     active={inspectorTab === "chat"}
                     inline
+                    onJobUpdated={handleJobBriefUpdated}
                   />
                 ),
               },
@@ -2488,6 +2638,7 @@ const JobDataPage = ({
                     aiConfigured={aiConfigured}
                     llmConfigured={llmConfigured}
                     onConfigureAi={onConfigureAi}
+                    requestedTab={analysisTabRequest}
                     onAnalyzed={(analysis) =>
                       setAnalyses((current) => ({
                         ...current,
@@ -2506,6 +2657,18 @@ const JobDataPage = ({
       <ConversionInsightsDrawer
         open={insightsOpen}
         onClose={() => setInsightsOpen(false)}
+      />
+
+      {/* ── Cross-Job Offer Comparison Drawer ── */}
+      <OfferComparisonDrawer
+        open={offerDrawerOpen}
+        onClose={() => setOfferDrawerOpen(false)}
+        jobs={jobs}
+        analyses={analyses}
+        onInspectJob={(job) => {
+          setOfferDrawerOpen(false);
+          openInspector(job, "detail");
+        }}
       />
     </div>
   );

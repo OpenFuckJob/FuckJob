@@ -1,4 +1,5 @@
-import type { JobDetail, JobListItem } from "../types/job-detail";
+import type { InterviewRound, JobDetail, JobListItem } from "../types/job-detail";
+import { isSafeExternalUrl } from "./external-link";
 import { exportTextFile, type ExportTextFileResult } from "./export-file";
 
 export interface ParsedInterviewDateTime {
@@ -8,9 +9,21 @@ export interface ParsedInterviewDateTime {
 
 export interface UpcomingInterview {
   job: JobListItem;
+  round?: InterviewRound;
   date: Date;
+  rawTime: string;
   note: string;
+  roundLabel?: string;
+  meetingLink?: string;
   countdown: string;
+}
+
+export interface FindNextInterviewOptions {
+  maxDaysMs?: number;
+}
+
+export interface BuildInterviewIcsOptions {
+  round?: Pick<InterviewRound, "id" | "round_name" | "interviewer" | "meeting_link" | "notes">;
 }
 
 const FOURTEEN_DAYS_MS = 14 * 24 * 60 * 60 * 1000;
@@ -242,6 +255,114 @@ export function formatInterviewCountdown(date: Date, now: Date = new Date()): st
   return `${dayDiff} 天后`;
 }
 
+interface InterviewCandidate {
+  job: JobListItem;
+  round?: InterviewRound;
+  date: Date;
+  rawTime: string;
+  note: string;
+  roundLabel?: string;
+  meetingLink?: string;
+}
+
+/**
+ * Finds the soonest future interview for a single job, evaluating both `job.interview_at`
+ * and active `job.interview_rounds[]` (`outcome !== "passed" && outcome !== "rejected"`).
+ */
+export function findNextInterviewForJob(
+  job: JobListItem,
+  now: Date = new Date(),
+  options?: FindNextInterviewOptions,
+): UpcomingInterview | null {
+  const stage = job.effective_stage ?? job.pipeline_stage;
+  if (stage === "rejected" || stage === "archived") return null;
+  if (!stage && job.communication_status === "rejected") return null;
+
+  const nowMs = now.getTime();
+  const maxDaysMs = options?.maxDaysMs ?? FOURTEEN_DAYS_MS;
+  const maxMs = Number.isFinite(maxDaysMs) ? nowMs + maxDaysMs : Infinity;
+
+  const candidates: InterviewCandidate[] = [];
+  const activeTimestamps = new Set<number>();
+  const inactiveTimestamps = new Set<number>();
+
+  for (const round of job.interview_rounds ?? []) {
+    const outcome = (round.outcome ?? "scheduled").trim().toLowerCase();
+    const isInactive = outcome === "passed" || outcome === "rejected";
+    const parsedRound = parseInterviewDateTime(round.scheduled_at, now);
+    if (!parsedRound) continue;
+
+    const ms = parsedRound.date.getTime();
+    if (isInactive) {
+      inactiveTimestamps.add(ms);
+      continue;
+    }
+
+    if (ms <= nowMs || ms > maxMs) continue;
+    activeTimestamps.add(ms);
+
+    const roundLabel = round.round_name?.trim() || undefined;
+    const rawLink = round.meeting_link?.trim() || "";
+    const meetingLink = rawLink && isSafeExternalUrl(rawLink) ? rawLink : undefined;
+    const note =
+      parsedRound.note ||
+      (round.interviewer?.trim() ? `面试官 ${round.interviewer.trim()}` : "");
+
+    candidates.push({
+      job,
+      round,
+      date: parsedRound.date,
+      rawTime: (round.scheduled_at ?? "").trim(),
+      note,
+      roundLabel,
+      meetingLink,
+    });
+  }
+
+  const parsedAt = parseInterviewDateTime(job.interview_at, now);
+  if (parsedAt) {
+    const ms = parsedAt.date.getTime();
+    const isSuperseded = inactiveTimestamps.has(ms) && !activeTimestamps.has(ms);
+    if (!isSuperseded && ms > nowMs && ms <= maxMs) {
+      candidates.push({
+        job,
+        date: parsedAt.date,
+        rawTime: (job.interview_at ?? "").trim(),
+        note: parsedAt.note,
+      });
+    }
+  }
+
+  if (candidates.length === 0) return null;
+
+  let best = candidates[0];
+  for (let i = 1; i < candidates.length; i += 1) {
+    const candidate = candidates[i];
+    const candidateMs = candidate.date.getTime();
+    const bestMs = best.date.getTime();
+    if (candidateMs < bestMs) {
+      best = candidate;
+    } else if (candidateMs === bestMs) {
+      if (candidate.round && !best.round) {
+        best = candidate;
+      } else if (candidate.round && best.round && candidate.meetingLink && !best.meetingLink) {
+        best = candidate;
+      }
+    }
+  }
+
+  return {
+    job: best.job,
+    round: best.round,
+    date: best.date,
+    rawTime: best.rawTime,
+    note: best.note,
+    roundLabel: best.roundLabel,
+    meetingLink: best.meetingLink,
+    countdown: formatInterviewCountdown(best.date, now),
+  };
+}
+
 /**
  * Finds the soonest future interview within the next 14 days, ignoring rejected/archived jobs.
  */
@@ -249,35 +370,17 @@ export function findNextUpcomingInterview(
   jobs: JobListItem[],
   now: Date = new Date(),
 ): UpcomingInterview | null {
-  const nowMs = now.getTime();
-  const maxMs = nowMs + FOURTEEN_DAYS_MS;
-
-  let best: { job: JobListItem; date: Date; note: string } | null = null;
+  let best: UpcomingInterview | null = null;
 
   for (const job of jobs) {
-    const stage = job.effective_stage ?? job.pipeline_stage;
-    if (stage === "rejected" || stage === "archived") continue;
-    if (!stage && job.communication_status === "rejected") continue;
-
-    const parsed = parseInterviewDateTime(job.interview_at, now);
-    if (!parsed) continue;
-
-    const ms = parsed.date.getTime();
-    if (ms <= nowMs || ms > maxMs) continue;
-
-    if (!best || ms < best.date.getTime()) {
-      best = { job, date: parsed.date, note: parsed.note };
+    const candidate = findNextInterviewForJob(job, now);
+    if (!candidate) continue;
+    if (!best || candidate.date.getTime() < best.date.getTime()) {
+      best = candidate;
     }
   }
 
-  if (!best) return null;
-
-  return {
-    job: best.job,
-    date: best.date,
-    note: best.note,
-    countdown: formatInterviewCountdown(best.date, now),
-  };
+  return best;
 }
 
 function formatIcsUtc(date: Date): string {
@@ -315,14 +418,38 @@ export function buildInterviewIcs(
   startDate: Date,
   note?: string,
   dtStamp: Date = new Date(),
+  options?: BuildInterviewIcsOptions,
 ): string {
   const endDate = new Date(startDate.getTime() + 60 * 60 * 1000);
   const company = job.company_name.trim() || "目标公司";
   const title = job.title.trim() || "目标岗位";
+  const round = options?.round;
+  const roundName = round?.round_name?.trim() || "";
+  const interviewer = round?.interviewer?.trim() || "";
+  const rawMeetingLink = round?.meeting_link?.trim() || "";
+  const meetingLink =
+    rawMeetingLink && isSafeExternalUrl(rawMeetingLink) ? rawMeetingLink : "";
+  const roundNotes = round?.notes?.trim() || "";
+
   const uidBase = job.id.replace(/[^a-zA-Z0-9._-]/g, "-") || "interview";
-  const uid = `${uidBase}-${startDate.getTime()}@offerflow.local`;
+  const roundUidSegment = round?.id?.trim()
+    ? `-${sanitizeFileSegment(round.id, "round")}`
+    : "";
+  const uid = `${uidBase}${roundUidSegment}-${startDate.getTime()}@offerflow.local`;
 
   const descriptionParts: string[] = [];
+  if (roundName) {
+    descriptionParts.push(`轮次：${roundName}`);
+  }
+  if (interviewer) {
+    descriptionParts.push(`面试官：${interviewer}`);
+  }
+  if (meetingLink) {
+    descriptionParts.push(`会议链接：${meetingLink}`);
+  }
+  if (roundNotes) {
+    descriptionParts.push(`轮次备注：${roundNotes}`);
+  }
   if (note?.trim()) {
     descriptionParts.push(`面试备注：${note.trim()}`);
   }
@@ -341,6 +468,10 @@ export function buildInterviewIcs(
     descriptionParts.push(`岗位摘要：${excerpt}`);
   }
 
+  const summaryText = `面试 · ${company} - ${title}${roundName ? ` · ${roundName}` : ""}`;
+  const locationText = [job.location?.trim(), meetingLink].filter(Boolean).join(" · ");
+  const eventUrl = meetingLink || job.source_url?.trim() || "";
+
   const lines: string[] = [
     "BEGIN:VCALENDAR",
     "VERSION:2.0",
@@ -352,22 +483,22 @@ export function buildInterviewIcs(
     `DTSTAMP:${formatIcsUtc(dtStamp)}`,
     `DTSTART:${formatIcsUtc(startDate)}`,
     `DTEND:${formatIcsUtc(endDate)}`,
-    `SUMMARY:${escapeIcsText(`面试 · ${company} - ${title}`)}`,
+    `SUMMARY:${escapeIcsText(summaryText)}`,
     `DESCRIPTION:${escapeIcsText(descriptionParts.join("\n"))}`,
   ];
 
-  if (job.location?.trim()) {
-    lines.push(`LOCATION:${escapeIcsText(job.location.trim())}`);
+  if (locationText) {
+    lines.push(`LOCATION:${escapeIcsText(locationText)}`);
   }
-  if (job.source_url?.trim()) {
-    lines.push(`URL:${job.source_url.trim()}`);
+  if (eventUrl) {
+    lines.push(`URL:${eventUrl}`);
   }
 
   lines.push(
     "BEGIN:VALARM",
     "TRIGGER:-PT30M",
     "ACTION:DISPLAY",
-    `DESCRIPTION:${escapeIcsText(`面试提醒 · ${company} - ${title}`)}`,
+    `DESCRIPTION:${escapeIcsText(`面试提醒 · ${company} - ${title}${roundName ? ` · ${roundName}` : ""}`)}`,
     "END:VALARM",
     "END:VEVENT",
     "END:VCALENDAR",
@@ -392,11 +523,14 @@ export async function exportInterviewIcsFile(
   job: Pick<JobDetail, "id" | "company_name" | "title" | "salary" | "location" | "source_url" | "detail">,
   startDate: Date,
   note?: string,
+  options?: BuildInterviewIcsOptions,
 ): Promise<ExportTextFileResult> {
-  const icsContent = buildInterviewIcs(job, startDate, note);
+  const icsContent = buildInterviewIcs(job, startDate, note, new Date(), options);
   const companySegment = sanitizeFileSegment(job.company_name, "公司");
   const titleSegment = sanitizeFileSegment(job.title, "岗位");
-  const filename = `面试-${companySegment}-${titleSegment}.ics`;
+  const roundName = options?.round?.round_name?.trim() || "";
+  const roundSegment = roundName ? `-${sanitizeFileSegment(roundName, "轮次")}` : "";
+  const filename = `面试-${companySegment}-${titleSegment}${roundSegment}.ics`;
 
   return exportTextFile({
     defaultFilename: filename,

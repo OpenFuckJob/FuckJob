@@ -2,10 +2,12 @@ import { describe, expect, it } from "vitest";
 import type { JobListItem } from "../types/job-detail";
 import {
   FOLLOW_UP_STYLES,
+  buildBackendFallbackDraft,
   buildLocalFollowUpDraft,
   formatSilentDuration,
   getSilentHours,
   isSilentFollowUpCandidate,
+  resolveFollowUpDraftPayload,
 } from "./follow-up";
 
 const NOW_MS = new Date("2026-12-04T12:00:00").getTime();
@@ -114,5 +116,60 @@ describe("FOLLOW_UP_STYLES & buildLocalFollowUpDraft", () => {
       expect(draft).toContain("Rust 系统架构师");
     }
     expect(buildLocalFollowUpDraft("confirm_interview", job)).toContain("2026-12-06 14:30 一面");
+  });
+});
+
+describe("resolveFollowUpDraftPayload", () => {
+  const sampleJob = {
+    company_name: "极光云",
+    title: "Rust 系统架构师",
+    interview_at: "2026-12-06 14:30 一面",
+  };
+
+  it("handles structured DraftFollowUpResult payloads from draft_followup_result", () => {
+    expect(
+      resolveFollowUpDraftPayload(
+        { text: "AI 生成的定制跟进", used_llm: true, source: "llm" },
+        "highlight",
+        sampleJob,
+      ),
+    ).toEqual({ text: "AI 生成的定制跟进", source: "ai" });
+
+    expect(
+      resolveFollowUpDraftPayload(
+        { text: "结构化模板回复", used_llm: false, source: "template" },
+        "gentle_ping",
+        sampleJob,
+      ),
+    ).toEqual({ text: "结构化模板回复", source: "template" });
+
+    expect(
+      resolveFollowUpDraftPayload({ text: "LLM 来源文本", source: "llm" }, "highlight", sampleJob),
+    ).toEqual({ text: "LLM 来源文本", source: "ai" });
+  });
+
+  it("falls back to local template when payload text is empty or null", () => {
+    const emptyRes = resolveFollowUpDraftPayload({ text: "   ", used_llm: true }, "highlight", sampleJob);
+    expect(emptyRes.source).toBe("template");
+    expect(emptyRes.text).toContain("极光云");
+
+    const nullRes = resolveFollowUpDraftPayload(null, "polite_decline", sampleJob);
+    expect(nullRes.source).toBe("template");
+    expect(nullRes.text).toContain("职业规划");
+  });
+
+  it("distinguishes legacy plain-string backend fallback from AI output", () => {
+    const backendFallback = buildBackendFallbackDraft("gentle_ping", sampleJob);
+    expect(resolveFollowUpDraftPayload(backendFallback, "gentle_ping", sampleJob)).toEqual({
+      text: backendFallback,
+      source: "template",
+    });
+
+    expect(
+      resolveFollowUpDraftPayload("您好，我近期主导了高吞吐 Rust 网关项目，方便聊聊吗？", "highlight", sampleJob),
+    ).toEqual({
+      text: "您好，我近期主导了高吞吐 Rust 网关项目，方便聊聊吗？",
+      source: "ai",
+    });
   });
 });

@@ -136,18 +136,20 @@ describe("JobBrief", () => {
     expect(screen.getByText("AI 应用架构师")).toBeInTheDocument();
   });
 
-  it("保存面试时间与笔记时通过 job_update 持久化", async () => {
+  it("保存面试时间与笔记时通过 job_update_crm 持久化", async () => {
     const onJobUpdated = vi.fn();
-    vi.mocked(invoke).mockImplementation(async (command) =>
-      command === "job_update"
-        ? { success: true, data: null, error: null }
-        : { success: true, data: described(), error: null },
-    );
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "job_update_crm") {
+        const patch = (args as { patch: Record<string, unknown> }).patch;
+        return { success: true, data: { ...baseJob, ...patch }, error: null };
+      }
+      return { success: true, data: described(), error: null };
+    });
 
     render(<JobBrief job={baseJob} onJobUpdated={onJobUpdated} />);
 
     fireEvent.change(
-      screen.getByPlaceholderText("例如：本周四 14:30 一面（腾讯会议）"),
+      screen.getByPlaceholderText("例如：本周四 14:30 一面 · 腾讯会议"),
       { target: { value: "周五 15:00 一面" } },
     );
     fireEvent.change(
@@ -157,29 +159,26 @@ describe("JobBrief", () => {
     fireEvent.click(screen.getByRole("button", { name: /保存进度/ }));
 
     await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith(
-        "job_update",
-        expect.objectContaining({
-          id: baseJob.id,
-          job: expect.objectContaining({
-            interview_at: "周五 15:00 一面",
-            notes: "重点准备高并发与 Rust 异步",
-          }),
-        }),
-      ),
+      expect(invoke).toHaveBeenCalledWith("job_update_crm", {
+        id: baseJob.id,
+        patch: {
+          interview_at: "周五 15:00 一面",
+          notes: "重点准备高并发与 Rust 异步",
+        },
+      }),
     );
-    expect(onJobUpdated).toHaveBeenCalled();
+    expect(onJobUpdated).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: baseJob.id,
+        interview_at: "周五 15:00 一面",
+        notes: "重点准备高并发与 Rust 异步",
+      }),
+    );
   });
 
   it("在 600ms 防抖窗口内切换岗位时，会立即 flush 上一个岗位的未保存笔记、面试时间与阶段", async () => {
     vi.mocked(invoke).mockClear();
     const onJobUpdated = vi.fn();
-    vi.mocked(invoke).mockImplementation(async (command) =>
-      command === "job_update"
-        ? { success: true, data: null, error: null }
-        : { success: true, data: described(), error: null },
-    );
-
     const jobA: JobDetail = {
       ...baseJob,
       id: "boss:job-a",
@@ -199,6 +198,14 @@ describe("JobBrief", () => {
       notes: "乙公司既有笔记",
     };
 
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "job_update_crm") {
+        const patch = (args as { patch: Record<string, unknown> }).patch;
+        return { success: true, data: { ...jobA, ...patch }, error: null };
+      }
+      return { success: true, data: described(), error: null };
+    });
+
     const { rerender } = render(<JobBrief job={jobA} onJobUpdated={onJobUpdated} />);
 
     // 在 600ms 防抖自动保存触发前修改 jobA 的阶段、面试时间与笔记
@@ -207,7 +214,7 @@ describe("JobBrief", () => {
     fireEvent.click(await screen.findByText("已约面"));
 
     fireEvent.change(
-      screen.getByPlaceholderText("例如：本周四 14:30 一面（腾讯会议）"),
+      screen.getByPlaceholderText("例如：本周四 14:30 一面 · 腾讯会议"),
       { target: { value: "明天 14:30 技术一面" } },
     );
     fireEvent.change(
@@ -216,24 +223,20 @@ describe("JobBrief", () => {
     );
 
     // 尚未超过 600ms，不应当已触发自动保存
-    expect(invoke).not.toHaveBeenCalledWith("job_update", expect.anything());
+    expect(invoke).not.toHaveBeenCalledWith("job_update_crm", expect.anything());
 
     // 立即切换到 jobB（模拟通过 ⌘K 或顶部倒计时条切换抽屉岗位）
     rerender(<JobBrief job={jobB} onJobUpdated={onJobUpdated} />);
 
     await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith(
-        "job_update",
-        expect.objectContaining({
-          id: "boss:job-a",
-          job: expect.objectContaining({
-            id: "boss:job-a",
-            pipeline_stage: "interview_scheduled",
-            interview_at: "明天 14:30 技术一面",
-            notes: "一定要保存的甲公司面试复盘",
-          }),
-        }),
-      ),
+      expect(invoke).toHaveBeenCalledWith("job_update_crm", {
+        id: "boss:job-a",
+        patch: {
+          pipeline_stage: "interview_scheduled",
+          interview_at: "明天 14:30 技术一面",
+          notes: "一定要保存的甲公司面试复盘",
+        },
+      }),
     );
     expect(onJobUpdated).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -252,11 +255,13 @@ describe("JobBrief", () => {
 
   it("在 600ms 防抖窗口内卸载组件时，会立即 flush 未保存的 CRM 编辑", async () => {
     vi.mocked(invoke).mockClear();
-    vi.mocked(invoke).mockImplementation(async (command) =>
-      command === "job_update"
-        ? { success: true, data: null, error: null }
-        : { success: true, data: described(), error: null },
-    );
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "job_update_crm") {
+        const patch = (args as { patch: Record<string, unknown> }).patch;
+        return { success: true, data: { ...baseJob, ...patch }, error: null };
+      }
+      return { success: true, data: described(), error: null };
+    });
 
     const { unmount } = render(<JobBrief job={baseJob} />);
 
@@ -264,20 +269,17 @@ describe("JobBrief", () => {
       screen.getByPlaceholderText("记录一面/二面复盘、面试官关注点、薪资期望或薪资包对比..."),
       { target: { value: "按 Esc 关闭抽屉前刚写完的笔记" } },
     );
-    expect(invoke).not.toHaveBeenCalledWith("job_update", expect.anything());
+    expect(invoke).not.toHaveBeenCalledWith("job_update_crm", expect.anything());
 
     unmount();
 
     await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith(
-        "job_update",
-        expect.objectContaining({
-          id: baseJob.id,
-          job: expect.objectContaining({
-            notes: "按 Esc 关闭抽屉前刚写完的笔记",
-          }),
-        }),
-      ),
+      expect(invoke).toHaveBeenCalledWith("job_update_crm", {
+        id: baseJob.id,
+        patch: {
+          notes: "按 Esc 关闭抽屉前刚写完的笔记",
+        },
+      }),
     );
   });
 
@@ -331,19 +333,22 @@ describe("JobBrief", () => {
     expect(onSelectJob).toHaveBeenCalledWith("liepin:9001");
   });
 
-  it("当存在 extracted_interview_hint 且面试时间为空时，一键填入面试时间与会议链接并持久化", async () => {
+  it("当存在 extracted_interview_hint 且面试时间为空时，一键填入面试时间与会议链接并持久化且自动推进阶段", async () => {
     vi.mocked(invoke).mockClear();
     const onJobUpdated = vi.fn();
-    vi.mocked(invoke).mockImplementation(async (command) =>
-      command === "job_update"
-        ? { success: true, data: null, error: null }
-        : { success: true, data: described(), error: null },
-    );
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "job_update_crm") {
+        const patch = (args as { patch: Record<string, unknown> }).patch;
+        return { success: true, data: { ...baseJob, ...patch }, error: null };
+      }
+      return { success: true, data: described(), error: null };
+    });
 
     render(
       <JobBrief
         job={{
           ...baseJob,
+          effective_stage: "replied",
           interview_at: null,
           extracted_interview_hint: {
             suggested_time: "2026-12-08 14:30",
@@ -359,24 +364,70 @@ describe("JobBrief", () => {
     fireEvent.click(screen.getByRole("button", { name: "填入面试时间" }));
 
     await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith(
-        "job_update",
-        expect.objectContaining({
-          id: baseJob.id,
-          job: expect.objectContaining({
-            interview_at: "2026-12-08 14:30",
-            interview_rounds: expect.arrayContaining([
-              expect.objectContaining({
-                round_name: "一面",
-                meeting_link: "https://meeting.tencent.com/dm/abc123",
-              }),
-            ]),
-          }),
+      expect(invoke).toHaveBeenCalledWith("job_update_crm", {
+        id: baseJob.id,
+        patch: expect.objectContaining({
+          pipeline_stage: "interview_scheduled",
+          interview_at: "2026-12-08 14:30",
+          interview_rounds: expect.arrayContaining([
+            expect.objectContaining({
+              round_name: "一面",
+              meeting_link: "https://meeting.tencent.com/dm/abc123",
+            }),
+          ]),
         }),
-      ),
+      }),
     );
     expect(onJobUpdated).toHaveBeenCalled();
     expect(screen.queryByText(/识别到约面/)).not.toBeInTheDocument();
+  });
+
+  it("当 extracted_interview_hint 仅含会议链接时仍展示提示，填入后加入一面轮次并隐藏提示，且不降级高阶段", async () => {
+    vi.mocked(invoke).mockClear();
+    const onJobUpdated = vi.fn();
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "job_update_crm") {
+        const patch = (args as { patch: Record<string, unknown> }).patch;
+        return { success: true, data: { ...baseJob, ...patch }, error: null };
+      }
+      return { success: true, data: described(), error: null };
+    });
+
+    render(
+      <JobBrief
+        job={{
+          ...baseJob,
+          pipeline_stage: "interviewing",
+          effective_stage: "interviewing",
+          interview_at: "2026-12-09 10:00",
+          extracted_interview_hint: {
+            suggested_time: "",
+            meeting_link: "https://vc.feishu.cn/j/123456",
+            source_excerpt: "飞书会议链接 https://vc.feishu.cn/j/123456",
+          },
+        }}
+        onJobUpdated={onJobUpdated}
+      />,
+    );
+
+    expect(screen.getByText("识别到会议链接")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "填入会议链接" }));
+
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("job_update_crm", {
+        id: baseJob.id,
+        patch: {
+          interview_rounds: expect.arrayContaining([
+            expect.objectContaining({
+              round_name: "一面",
+              scheduled_at: "2026-12-09 10:00",
+              meeting_link: "https://vc.feishu.cn/j/123456",
+            }),
+          ]),
+        },
+      }),
+    );
+    expect(screen.queryByText("识别到会议链接")).not.toBeInTheDocument();
   });
 
   it("快捷备注模板按钮向既有备注末尾追加结构化骨架而不覆盖原内容", () => {
@@ -394,54 +445,74 @@ describe("JobBrief", () => {
     expect(textarea.value).toContain("### 反问清单");
   });
 
-  it("支持多轮面试记录新增、编辑、打开会议链接与删除并通过 job_update 保存", async () => {
+  it("支持多轮面试记录新增、编辑、导出本轮日程 .ics、打开会议链接与删除并通过 job_update_crm 保存（清空发 []）", async () => {
     vi.mocked(invoke).mockClear();
     const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
-    vi.mocked(invoke).mockImplementation(async (command) =>
-      command === "job_update"
-        ? { success: true, data: null, error: null }
-        : { success: true, data: described(), error: null },
-    );
+    const createObjectURL = vi.fn(() => "blob:round-ics");
+    const revokeObjectURL = vi.fn();
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = createObjectURL;
+    URL.revokeObjectURL = revokeObjectURL;
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    const appendSpy = vi.spyOn(document.body, "appendChild");
 
-    render(
-      <JobBrief
-        job={{
-          ...baseJob,
-          pipeline_stage: "interviewing",
-        }}
-      />,
-    );
-
-    fireEvent.click(screen.getByRole("button", { name: /添加面试轮次/ }));
-
-    fireEvent.change(screen.getByLabelText("轮次时间"), {
-      target: { value: "2026-12-10 15:00" },
-    });
-    fireEvent.change(screen.getByLabelText("面试官"), {
-      target: { value: "李总监" },
-    });
-    fireEvent.change(screen.getByLabelText("会议链接"), {
-      target: { value: "https://meeting.tencent.com/dm/xyz999" },
-    });
-    fireEvent.change(screen.getByLabelText("轮次复盘"), {
-      target: { value: "深挖了异步调度与容错" },
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "job_update_crm") {
+        const patch = (args as { patch: Record<string, unknown> }).patch;
+        return { success: true, data: { ...baseJob, ...patch }, error: null };
+      }
+      return { success: true, data: described(), error: null };
     });
 
-    fireEvent.click(screen.getByRole("button", { name: /进入会议/ }));
-    expect(openSpy).toHaveBeenCalledWith(
-      "https://meeting.tencent.com/dm/xyz999",
-      "_blank",
-      "noopener,noreferrer",
-    );
-    openSpy.mockRestore();
+    try {
+      render(
+        <JobBrief
+          job={{
+            ...baseJob,
+            pipeline_stage: "interviewing",
+          }}
+        />,
+      );
 
-    fireEvent.click(screen.getByRole("button", { name: /保存进度/ }));
-    await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith(
-        "job_update",
-        expect.objectContaining({
+      fireEvent.click(screen.getByRole("button", { name: /添加面试轮次/ }));
+
+      // 轮次时间为空时不展示导出本轮日程按钮
+      expect(screen.queryByRole("button", { name: "导出本轮日程" })).not.toBeInTheDocument();
+
+      fireEvent.change(screen.getByLabelText("轮次时间"), {
+        target: { value: "2026-12-10 15:00" },
+      });
+      fireEvent.change(screen.getByLabelText("面试官"), {
+        target: { value: "李总监" },
+      });
+      fireEvent.change(screen.getByLabelText("会议链接"), {
+        target: { value: "https://meeting.tencent.com/dm/xyz999" },
+      });
+      fireEvent.change(screen.getByLabelText("轮次复盘"), {
+        target: { value: "深挖了异步调度与容错" },
+      });
+
+      const exportRoundBtn = screen.getByRole("button", { name: "导出本轮日程" });
+      fireEvent.click(exportRoundBtn);
+      await waitFor(() => expect(clickSpy).toHaveBeenCalledTimes(1));
+      const appendedAnchor = appendSpy.mock.calls.find(
+        ([node]) => node instanceof HTMLAnchorElement,
+      )?.[0] as HTMLAnchorElement | undefined;
+      expect(appendedAnchor?.download).toBe("面试-示例科技-AI-应用架构师-一面.ics");
+
+      fireEvent.click(screen.getByRole("button", { name: /进入会议/ }));
+      expect(openSpy).toHaveBeenCalledWith(
+        "https://meeting.tencent.com/dm/xyz999",
+        "_blank",
+        "noopener,noreferrer",
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: /保存进度/ }));
+      await waitFor(() =>
+        expect(invoke).toHaveBeenCalledWith("job_update_crm", {
           id: baseJob.id,
-          job: expect.objectContaining({
+          patch: {
             interview_rounds: [
               expect.objectContaining({
                 round_name: "一面",
@@ -451,19 +522,39 @@ describe("JobBrief", () => {
                 notes: "深挖了异步调度与容错",
               }),
             ],
-          }),
+          },
         }),
-      ),
-    );
+      );
+
+      // 删除轮次后应传 [] 而非 null
+      fireEvent.click(screen.getByRole("button", { name: "删除轮次" }));
+      fireEvent.click(screen.getByRole("button", { name: /保存进度/ }));
+      await waitFor(() =>
+        expect(invoke).toHaveBeenLastCalledWith("job_update_crm", {
+          id: baseJob.id,
+          patch: {
+            interview_rounds: [],
+          },
+        }),
+      );
+    } finally {
+      openSpy.mockRestore();
+      clickSpy.mockRestore();
+      appendSpy.mockRestore();
+      URL.createObjectURL = originalCreate;
+      URL.revokeObjectURL = originalRevoke;
+    }
   });
 
   it("Offer 阶段展示 Offer 对比面板并实时计算预估年包且自动持久化", async () => {
     vi.mocked(invoke).mockClear();
-    vi.mocked(invoke).mockImplementation(async (command) =>
-      command === "job_update"
-        ? { success: true, data: null, error: null }
-        : { success: true, data: described(), error: null },
-    );
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "job_update_crm") {
+        const patch = (args as { patch: Record<string, unknown> }).patch;
+        return { success: true, data: { ...baseJob, ...patch }, error: null };
+      }
+      return { success: true, data: described(), error: null };
+    });
 
     render(
       <JobBrief
@@ -486,20 +577,17 @@ describe("JobBrief", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /保存进度/ }));
     await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith(
-        "job_update",
-        expect.objectContaining({
-          id: baseJob.id,
-          job: expect.objectContaining({
-            offer_package: expect.objectContaining({
-              base_monthly_k: 30,
-              months: 16,
-              bonus_note: "2-4 个月绩效",
-              deadline: "2026-12-20",
-            }),
+      expect(invoke).toHaveBeenCalledWith("job_update_crm", {
+        id: baseJob.id,
+        patch: {
+          offer_package: expect.objectContaining({
+            base_monthly_k: 30,
+            months: 16,
+            bonus_note: "2-4 个月绩效",
+            deadline: "2026-12-20",
           }),
-        }),
-      ),
+        },
+      }),
     );
   });
 });

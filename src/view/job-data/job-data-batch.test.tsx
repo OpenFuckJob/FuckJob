@@ -166,8 +166,9 @@ describe("JobDataPage Kanban batch CRM & sorting", () => {
     );
     await waitFor(() => expect(onConfigRefresh).toHaveBeenCalled());
 
-    // 一键归档 14 天未回复
-    fireEvent.click(screen.getByRole("button", { name: /归档 14 天未回复/ }));
+    // 一键归档 14 天未回复（收进「更多」下拉菜单，通过 Modal.confirm 确认）
+    fireEvent.click(screen.getByRole("button", { name: "更多操作" }));
+    fireEvent.click(await screen.findByText("归档 14 天未回复"));
     fireEvent.click(await screen.findByRole("button", { name: "确认归档" }));
 
     await waitFor(() =>

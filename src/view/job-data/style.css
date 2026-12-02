@@ -21,7 +21,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px 12px;
+  gap: 8px 10px;
   flex-wrap: wrap;
   flex-shrink: 0;
 }
@@ -30,7 +30,7 @@
 .job-toolbar-right {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   flex-wrap: wrap;
 }
 
@@ -227,11 +227,24 @@
   align-items: center;
   padding: 12px 6px;
   gap: 10px;
-  cursor: pointer;
 }
 
 .kanban-lane.is-collapsed:hover {
   border-color: var(--of-accent, #4f46e5);
+}
+
+.kanban-collapsed-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
 }
 
 .kanban-collapsed-title {
@@ -247,6 +260,18 @@
   align-items: center;
   gap: 7px;
   padding: 11px 12px 9px;
+}
+
+.kanban-offer-compare-btn {
+  padding: 0 4px;
+  height: 20px;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.kanban-load-more-btn {
+  flex-shrink: 0;
+  font-size: 12px;
 }
 
 .kanban-lane-dot {
@@ -299,6 +324,7 @@
 
 /* ── 岗位卡片 ── */
 .job-card {
+  position: relative;
   display: grid;
   gap: 7px;
   padding: 11px 12px;
@@ -316,6 +342,36 @@
 .job-card.is-dragging {
   opacity: 0.45;
   transform: scale(0.98);
+}
+
+.job-card:focus-within {
+  border-color: var(--of-accent, #4f46e5);
+  box-shadow: 0 0 0 2px var(--of-accent-ring, rgba(79, 70, 229, 0.16));
+}
+
+.job-card-open-btn {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+
+.job-card-open-btn::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  border-radius: inherit;
+}
+
+.job-card-open-btn:focus-visible {
+  outline: none;
 }
 
 .job-card-stage-pill {
@@ -557,6 +613,8 @@
 }
 
 .job-card-foot {
+  position: relative;
+  z-index: 1;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -566,12 +624,49 @@
   border-top: 1px dashed var(--of-border, #eef2f7);
 }
 
+.job-card-foot-left,
+.job-card-foot-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.job-card-followup-btn {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  background: rgba(245, 158, 11, 0.12);
+  color: #b45309;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.job-card-followup-btn:hover {
+  border-color: rgba(245, 158, 11, 0.6);
+  background: rgba(245, 158, 11, 0.2);
+}
+
+[data-theme="dark"] .job-card-followup-btn {
+  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.2);
+}
+
 .job-card-time {
   color: var(--of-text-subtle, #94a3b8);
   font-size: 11px;
 }
 
 .job-card-actions {
+  position: relative;
+  z-index: 1;
   display: flex;
   gap: 2px;
   opacity: 0;
@@ -1273,6 +1368,70 @@
   gap: 8px;
 }
 
+.chat-followup-inline-cue {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--of-accent-ring, rgba(79, 70, 229, 0.24));
+  background: var(--of-accent-soft, rgba(79, 70, 229, 0.08));
+  font-size: 12px;
+  color: var(--of-text, #0f172a);
+}
+
+.chat-followup-inline-cue-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* ── Cross-Job Offer Comparison Drawer ── */
+.offer-compare-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.offer-compare-job-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.offer-compare-company {
+  font-size: 11.5px;
+  color: var(--of-text-muted, #64748b);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.offer-compare-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--of-text, #0f172a);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.offer-compare-metric-cell {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.offer-compare-annual {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--of-text, #0f172a);
+}
+
 /* ── Conversion Insights Drawer ── */
 .insights-drawer-body {
   display: flex;
@@ -1519,6 +1678,8 @@
 }
 
 .job-card-select {
+  position: relative;
+  z-index: 1;
   display: inline-flex;
   align-items: center;
   padding-top: 2px;

@@ -4,6 +4,7 @@ import {
   buildInterviewIcs,
   combineInterviewAt,
   exportInterviewIcsFile,
+  findNextInterviewForJob,
   findNextUpcomingInterview,
   formatInterviewCountdown,
   formatInterviewDateTime,
@@ -143,6 +144,80 @@ describe("findNextUpcomingInterview", () => {
     ];
     expect(findNextUpcomingInterview(jobs, NOW)).toBeNull();
   });
+
+  it("evaluates active interview_rounds[], skips passed/rejected rounds and stale interview_at, and prefers round metadata on ties", () => {
+    const multiRoundJob = makeJob({
+      id: "multi",
+      company_name: "星澜科技",
+      interview_at: "2026-12-03 14:30",
+      interview_rounds: [
+        {
+          id: "r1",
+          round_name: "一面",
+          scheduled_at: "2026-12-03 14:30",
+          outcome: "passed",
+          meeting_link: "https://meeting.tencent.com/old",
+        },
+        {
+          id: "r2",
+          round_name: "二面",
+          scheduled_at: "2026-12-04 15:00",
+          interviewer: "王总监",
+          meeting_link: "https://vc.feishu.cn/j/123456",
+          outcome: "scheduled",
+        },
+      ],
+    });
+
+    const tieJob = makeJob({
+      id: "tie",
+      company_name: "极光云",
+      interview_at: "2026-12-03 16:00 线上面",
+      interview_rounds: [
+        {
+          id: "r-tie",
+          round_name: "一面",
+          scheduled_at: "2026-12-03 16:00",
+          meeting_link: "https://meeting.tencent.com/tie",
+          outcome: "scheduled",
+        },
+      ],
+    });
+
+    const multiNext = findNextInterviewForJob(multiRoundJob, NOW);
+    expect(multiNext).not.toBeNull();
+    expect(multiNext!.round?.id).toBe("r2");
+    expect(multiNext!.roundLabel).toBe("二面");
+    expect(multiNext!.meetingLink).toBe("https://vc.feishu.cn/j/123456");
+    expect(multiNext!.rawTime).toBe("2026-12-04 15:00");
+    expect(multiNext!.note).toBe("面试官 王总监");
+
+    // Stale job.interview_at matching passed r1 must NOT beat tieJob at 12-03 16:00
+    const overall = findNextUpcomingInterview([multiRoundJob, tieJob], NOW);
+    expect(overall).not.toBeNull();
+    expect(overall!.job.id).toBe("tie");
+    expect(overall!.round?.id).toBe("r-tie");
+    expect(overall!.roundLabel).toBe("一面");
+    expect(overall!.meetingLink).toBe("https://meeting.tencent.com/tie");
+  });
+
+  it("ignores unsafe meeting_link schemes in interview_rounds", () => {
+    const unsafeJob = makeJob({
+      id: "unsafe",
+      interview_rounds: [
+        {
+          id: "r1",
+          round_name: "一面",
+          scheduled_at: "2026-12-03 11:00",
+          meeting_link: "javascript:alert(1)",
+          outcome: "scheduled",
+        },
+      ],
+    });
+    const next = findNextInterviewForJob(unsafeJob, NOW);
+    expect(next).not.toBeNull();
+    expect(next!.meetingLink).toBeUndefined();
+  });
 });
 
 describe("buildInterviewIcs & exportInterviewIcsFile", () => {
@@ -195,6 +270,53 @@ describe("buildInterviewIcs & exportInterviewIcsFile", () => {
         ([node]) => node instanceof HTMLAnchorElement,
       )?.[0] as HTMLAnchorElement | undefined;
       expect(appendedAnchor?.download).toBe("面试-星辰-科技-前端-架构师.ics");
+    } finally {
+      clickSpy.mockRestore();
+      appendSpy.mockRestore();
+      URL.createObjectURL = originalCreate;
+      URL.revokeObjectURL = originalRevoke;
+    }
+  });
+
+  it("supports per-round UID, SUMMARY, LOCATION, URL, DESCRIPTION, VALARM, and filename", async () => {
+    const job = makeJob({ company_name: "星辰/科技", title: "前端 架构师" });
+    const start = new Date("2026-12-04T07:00:00.000Z");
+    const stamp = new Date("2026-12-02T02:00:00.000Z");
+    const round = {
+      id: "round-2",
+      round_name: "二面",
+      interviewer: "张总监",
+      meeting_link: "https://vc.feishu.cn/j/998877",
+      notes: "重点系统设计",
+    };
+
+    const ics = buildInterviewIcs(job, start, "提前 10 分钟入会", stamp, { round });
+    expect(ics).toContain("UID:boss-1001-round-2-");
+    expect(ics).toContain("SUMMARY:面试 · 星辰/科技 - 前端 架构师 · 二面\r\n");
+    expect(ics).toContain("LOCATION:上海·徐汇区 · https://vc.feishu.cn/j/998877\r\n");
+    expect(ics).toContain("URL:https://vc.feishu.cn/j/998877\r\n");
+    expect(ics).toContain("轮次：二面");
+    expect(ics).toContain("面试官：张总监");
+    expect(ics).toContain("会议链接：https://vc.feishu.cn/j/998877");
+    expect(ics).toContain("轮次备注：重点系统设计");
+    expect(ics).toContain("DESCRIPTION:面试提醒 · 星辰/科技 - 前端 架构师 · 二面\r\n");
+
+    const createObjectURL = vi.fn(() => "blob:mock-ics-url");
+    const revokeObjectURL = vi.fn();
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = createObjectURL;
+    URL.revokeObjectURL = revokeObjectURL;
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    const appendSpy = vi.spyOn(document.body, "appendChild");
+
+    try {
+      const status = await exportInterviewIcsFile(job, start, undefined, { round });
+      expect(status).toBe("saved");
+      const appendedAnchor = appendSpy.mock.calls.find(
+        ([node]) => node instanceof HTMLAnchorElement,
+      )?.[0] as HTMLAnchorElement | undefined;
+      expect(appendedAnchor?.download).toBe("面试-星辰-科技-前端-架构师-二面.ics");
     } finally {
       clickSpy.mockRestore();
       appendSpy.mockRestore();

@@ -30,6 +30,14 @@ export interface OfferPackage {
   deadline?: string | null;
 }
 
+export interface JobCrmPatch {
+  pipeline_stage?: JobPipelineStage | null;
+  interview_at?: string | null;
+  notes?: string | null;
+  interview_rounds?: InterviewRound[];
+  offer_package?: OfferPackage | null;
+}
+
 export interface ExtractedInterviewHint {
   suggested_time: string;
   meeting_link?: string | null;
