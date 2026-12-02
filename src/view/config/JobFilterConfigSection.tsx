@@ -13,6 +13,7 @@ import {
   Row,
   Segmented,
   Select,
+  Slider,
   Space,
   Switch,
   Typography,
@@ -28,6 +29,9 @@ import {
 } from "@ant-design/icons";
 import { invoke } from "@tauri-apps/api/core";
 import {
+  DEFAULT_SEMANTIC_MATCH_THRESHOLD,
+  MAX_SEMANTIC_MATCH_THRESHOLD,
+  MIN_SEMANTIC_MATCH_THRESHOLD,
   getEffectiveCities,
   type AppRuntimeConfig,
   type JobFilterConfig,
@@ -722,6 +726,66 @@ export function JobFilterConfigSection({
                 </div>
               </Form.Item>
             </Col>
+            <Col xs={24} md={8}>
+              <Form.Item label="同公司冷却天数" className="mb-0!">
+                <NumberField
+                  aria-label="同公司冷却天数"
+                  min={0}
+                  max={365}
+                  precision={0}
+                  fallback={0}
+                  suffix="天"
+                  title="0 表示不限"
+                  value={config.job_filter_config.company_cooldown_days ?? 0}
+                  style={{ width: "100%" }}
+                  onChange={(value) =>
+                    updateJobFilter({
+                      company_cooldown_days: value,
+                    })
+                  }
+                />
+              </Form.Item>
+            </Col>
+            <Col xs={24} md={8}>
+              <Form.Item label="曾婉拒公司冷却天数" className="mb-0!">
+                <NumberField
+                  aria-label="曾婉拒公司冷却天数"
+                  min={0}
+                  max={365}
+                  precision={0}
+                  fallback={0}
+                  suffix="天"
+                  title="0 表示不限"
+                  value={
+                    config.job_filter_config.rejected_company_cooldown_days ?? 0
+                  }
+                  style={{ width: "100%" }}
+                  onChange={(value) =>
+                    updateJobFilter({
+                      rejected_company_cooldown_days: value,
+                    })
+                  }
+                />
+              </Form.Item>
+            </Col>
+            <Col xs={24} md={8}>
+              <Form.Item label="跨平台同岗去重" className="mb-0!">
+                <div className="pt-1">
+                  <Switch
+                    aria-label="跨平台同岗去重"
+                    checked={
+                      config.job_filter_config.enable_cross_platform_dedup !==
+                      false
+                    }
+                    onChange={(checked) =>
+                      updateJobFilter({
+                        enable_cross_platform_dedup: checked,
+                      })
+                    }
+                  />
+                </div>
+              </Form.Item>
+            </Col>
           </Row>
         </Card>
       </div>
@@ -801,28 +865,64 @@ export function JobFilterConfigSection({
             />
           </div>
           {config.job_filter_config.enable_semantic_filter && (
-            <Form.Item
-              className="mb-0! mt-4"
-              label="目标岗位要求"
-              name={["job_filter_config", "semantic_filter_intent"]}
-              extra={
-                !llmActive
-                  ? llmConfigured
-                    ? "模型当前已停用"
-                    : "尚未配置模型"
-                  : undefined
-              }
-            >
-              <Input.TextArea
-                autoSize={{ minRows: 3, maxRows: 6 }}
-                placeholder="例如：只投 AI 应用开发、Agent 工程师，以编码和系统落地为主；不投产品经理、销售、运营、纯算法研究岗位"
-                onChange={(event) =>
-                  updateJobFilter({
-                    semantic_filter_intent: event.target.value || null,
-                  })
+            <div className="mt-4 space-y-4">
+              <Form.Item label="AI 语义通过分" className="mb-0!">
+                <div className="flex items-center gap-4">
+                  <Slider
+                    className="my-0! min-w-0 flex-1"
+                    min={MIN_SEMANTIC_MATCH_THRESHOLD}
+                    max={MAX_SEMANTIC_MATCH_THRESHOLD}
+                    ariaLabelForHandle="AI 语义通过分"
+                    value={
+                      config.job_filter_config.semantic_match_threshold ??
+                      DEFAULT_SEMANTIC_MATCH_THRESHOLD
+                    }
+                    onChange={(value) =>
+                      updateJobFilter({ semantic_match_threshold: value })
+                    }
+                  />
+                  <NumberField
+                    aria-label="AI 语义通过分"
+                    size="small"
+                    min={MIN_SEMANTIC_MATCH_THRESHOLD}
+                    max={MAX_SEMANTIC_MATCH_THRESHOLD}
+                    precision={0}
+                    fallback={DEFAULT_SEMANTIC_MATCH_THRESHOLD}
+                    suffix="分"
+                    style={{ width: 92 }}
+                    value={
+                      config.job_filter_config.semantic_match_threshold ??
+                      DEFAULT_SEMANTIC_MATCH_THRESHOLD
+                    }
+                    onChange={(value) =>
+                      updateJobFilter({ semantic_match_threshold: value })
+                    }
+                  />
+                </div>
+              </Form.Item>
+              <Form.Item
+                className="mb-0!"
+                label="目标岗位要求"
+                name={["job_filter_config", "semantic_filter_intent"]}
+                extra={
+                  !llmActive
+                    ? llmConfigured
+                      ? "模型当前已停用"
+                      : "尚未配置模型"
+                    : undefined
                 }
-              />
-            </Form.Item>
+              >
+                <Input.TextArea
+                  autoSize={{ minRows: 3, maxRows: 6 }}
+                  placeholder="例如：只投 AI 应用开发、Agent 工程师，以编码和系统落地为主；不投产品经理、销售、运营、纯算法研究岗位"
+                  onChange={(event) =>
+                    updateJobFilter({
+                      semantic_filter_intent: event.target.value || null,
+                    })
+                  }
+                />
+              </Form.Item>
+            </div>
           )}
         </Card>
 

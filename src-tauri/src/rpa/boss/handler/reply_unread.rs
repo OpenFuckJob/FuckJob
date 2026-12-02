@@ -276,11 +276,11 @@ async fn handle_conversation(
     // 历史必须在写库之前读，否则读回来的就是刚写进去的那一页
     let history = chat_message_dao::find_by_conversation(PLATFORM, job_id).unwrap_or_default();
     let history_mids: HashSet<i64> = history.iter().map(|message| message.mid).collect();
-    let newest_received_text = fresh
+    let newest_received = fresh
         .iter()
         .filter(|message| message.received && !history_mids.contains(&message.mid))
         .max_by_key(|message| (message.time, message.mid))
-        .map(|message| message.text.clone());
+        .map(|message| (message.text.clone(), message.time));
     if let Err(error) = chat_message_dao::upsert_incremental(key, &fresh) {
         logger::warning(format!("保存聊天记录失败: {error}"))?;
     }
@@ -290,7 +290,23 @@ async fn handle_conversation(
         .ok()
         .flatten()
         .or_else(|| boss_data.and_then(|body| super::sync_chat_history::live_job_context(job_id, body)));
-    if let Some(reply_text) = newest_received_text {
+    if let Some((reply_text, reply_time)) = newest_received {
+        if crate::command::job::is_explicit_rejection(&reply_text) {
+            if let Some(ref job) = job {
+                let ts = if reply_time > 0 {
+                    reply_time
+                } else {
+                    chrono::Utc::now().timestamp_millis()
+                };
+                let _ = crate::dao::company_history_dao::mark_rejected(
+                    &job.id,
+                    &job.company_name,
+                    PLATFORM,
+                    &job.title,
+                    ts,
+                );
+            }
+        }
         let title = match job.as_ref() {
             Some(job) => format!("BOSS · {}（{}）", job.title, job.company_name),
             None => format!("BOSS · 会话 {job_id}"),

@@ -28,13 +28,349 @@ fn normalized(value: &str) -> String {
     value.trim().to_lowercase()
 }
 
-/// 标准化公司名称用于同公司去重统计（去除常见空白与括号后缀噪声）。
-pub fn normalize_company_name(name: &str) -> String {
-    name.trim()
-        .to_lowercase()
+fn to_halfwidth_lowercase(value: &str) -> String {
+    value
+        .trim()
         .chars()
-        .filter(|ch| !ch.is_whitespace())
+        .map(|ch| match ch {
+            '\u{3000}' => ' ',
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(ch as u32 - 0xFEE0).unwrap_or(ch),
+            other => other,
+        })
+        .collect::<String>()
+        .to_lowercase()
+}
+
+fn strip_bracketed_groups(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut round_depth = 0usize;
+    let mut square_depth = 0usize;
+    let mut cjk_depth = 0usize;
+    for ch in value.chars() {
+        match ch {
+            '(' => round_depth += 1,
+            ')' => {
+                if round_depth > 0 {
+                    round_depth -= 1;
+                }
+            }
+            '[' => square_depth += 1,
+            ']' => {
+                if square_depth > 0 {
+                    square_depth -= 1;
+                }
+            }
+            '【' => cjk_depth += 1,
+            '】' => {
+                if cjk_depth > 0 {
+                    cjk_depth -= 1;
+                }
+            }
+            _ => {
+                if round_depth == 0 && square_depth == 0 && cjk_depth == 0 {
+                    out.push(ch);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn keep_alnum(value: &str) -> String {
+    value.chars().filter(|ch| ch.is_alphanumeric()).collect()
+}
+
+const REGION_PREFIXES: &[&str] = &[
+    "北京市", "上海市", "深圳市", "广州市", "杭州市", "成都市", "南京市", "武汉市", "苏州市",
+    "西安市", "天津市", "重庆市", "厦门市", "合肥市", "长沙市", "郑州市", "青岛市", "大连市",
+    "宁波市", "无锡市", "珠海市", "东莞市", "佛山市", "浙江省", "广东省", "江苏省", "四川省",
+    "湖北省", "陕西省", "山东省", "福建省", "湖南省", "河南省", "安徽省", "辽宁省", "河北省",
+    "北京", "上海", "深圳", "广州", "杭州", "成都", "南京", "武汉", "苏州", "西安", "天津",
+    "重庆", "厦门", "合肥", "长沙", "郑州", "青岛", "大连", "宁波", "无锡", "珠海", "东莞",
+    "佛山", "浙江", "广东", "江苏", "四川", "湖北", "陕西", "山东", "福建", "湖南", "河南",
+    "安徽", "辽宁", "河北",
+];
+
+const GENERIC_COMPANY_CORES: &[&str] = &[
+    "银行", "大学", "学院", "科技", "软件", "集团", "技术", "公司", "网络", "信息", "数字",
+    "电子", "控股", "实业", "咨询", "医院", "地铁", "航空", "证券", "保险", "汽车", "传媒",
+    "电力", "能源", "移动", "电信", "联通", "邮政", "通信", "研究院", "研究所", "中心", "服务",
+    "管理", "文化", "教育", "医疗", "金融", "投资", "资本", "贸易", "商贸", "物流", "建设",
+    "工程", "建筑", "置业", "地产", "物业", "医药", "生物", "化工", "材料", "制造", "机械",
+    "精密", "智能", "数据", "互联网", "电子商务", "电商",
+];
+
+const CHINESE_COMPANY_SUFFIXES: &[&str] = &[
+    "集团股份有限公司",
+    "集团有限公司",
+    "股份有限公司",
+    "有限责任公司",
+    "计算机系统",
+    "计算机技术",
+    "计算机科技",
+    "信息技术",
+    "网络技术",
+    "网络科技",
+    "信息科技",
+    "数字科技",
+    "电子科技",
+    "软件技术",
+    "软件科技",
+    "研发中心",
+    "有限公司",
+    "分公司",
+    "集团",
+    "软件",
+    "科技",
+    "技术",
+    "控股",
+    "实业",
+    "咨询",
+    "中国",
+];
+
+const ENGLISH_COMPANY_SUFFIXES: &[&str] = &[
+    "company limited",
+    "co., limited",
+    "co.,limited",
+    "co. limited",
+    "co., ltd.",
+    "co.,ltd.",
+    "co. ltd.",
+    "co., ltd",
+    "co.,ltd",
+    "co. ltd",
+    "pte. ltd.",
+    "pte ltd",
+    "corporation",
+    "incorporated",
+    "limited",
+    "l.l.c.",
+    "corp.",
+    "corp",
+    "ltd.",
+    "ltd",
+    "inc.",
+    "inc",
+    "llc",
+    "plc",
+    "gmbh",
+];
+
+fn is_bare_region(value: &str) -> bool {
+    value == "中国" || REGION_PREFIXES.contains(&value)
+}
+
+fn strip_english_company_suffixes(input: &str) -> String {
+    let mut cur = input.trim().to_string();
+    loop {
+        let trimmed = cur
+            .trim_end_matches(|ch: char| ch.is_whitespace() || matches!(ch, ',' | ';' | '-' | '·'));
+        let mut stripped = None;
+        for suffix in ENGLISH_COMPANY_SUFFIXES {
+            if let Some(prefix) = trimmed.strip_suffix(suffix) {
+                let boundary_ok = prefix.chars().last().is_some_and(|ch| {
+                    ch.is_whitespace()
+                        || !ch.is_ascii()
+                        || matches!(ch, ',' | '.' | ';' | '-' | '_' | '/' | '&' | '·')
+                });
+                if !boundary_ok {
+                    continue;
+                }
+                let stem = prefix.trim_end_matches(|ch: char| {
+                    ch.is_whitespace() || matches!(ch, ',' | '.' | ';' | '-' | '_' | '/' | '·')
+                });
+                if keep_alnum(stem).chars().count() >= 2 {
+                    stripped = Some(stem.to_string());
+                    break;
+                }
+            }
+        }
+        match stripped {
+            Some(next) if next != cur => cur = next,
+            _ => return cur,
+        }
+    }
+}
+
+fn strip_chinese_company_suffixes(input: &str) -> String {
+    let mut cur = input.to_string();
+    loop {
+        let mut changed = false;
+        for suffix in CHINESE_COMPANY_SUFFIXES {
+            if let Some(stem) = cur.strip_suffix(suffix) {
+                if stem.chars().count() >= 2 && !is_bare_region(stem) {
+                    let mut next = stem.to_string();
+                    if matches!(*suffix, "分公司" | "研发中心") {
+                        for region in REGION_PREFIXES {
+                            if let Some(core) = next.strip_suffix(region) {
+                                if core.chars().count() >= 2 && !is_bare_region(core) {
+                                    next = core.to_string();
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    cur = next;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if !changed {
+            return cur;
+        }
+    }
+}
+
+fn strip_region_prefixes(input: &str) -> String {
+    let mut cur = input.to_string();
+    loop {
+        let mut changed = false;
+        for prefix in REGION_PREFIXES {
+            if let Some(rest) = cur.strip_prefix(prefix) {
+                let rest_core = strip_chinese_company_suffixes(rest);
+                if rest.chars().count() >= 2
+                    && !is_bare_region(rest)
+                    && !GENERIC_COMPANY_CORES.contains(&rest)
+                    && rest_core.chars().count() >= 2
+                    && !is_bare_region(&rest_core)
+                    && !GENERIC_COMPANY_CORES.contains(&rest_core.as_str())
+                {
+                    cur = rest.to_string();
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if !changed {
+            return cur;
+        }
+    }
+}
+
+/// 标准化公司法定实体名称，用于跨平台实体去重、同公司冷却与统计聚合。
+pub fn normalize_company_name(name: &str) -> String {
+    let base = to_halfwidth_lowercase(name);
+    if base.is_empty() {
+        return String::new();
+    }
+
+    let without_brackets = strip_bracketed_groups(&base);
+    let working = if keep_alnum(&without_brackets).chars().count() >= 2 {
+        without_brackets
+    } else {
+        base.clone()
+    };
+
+    let without_en = strip_english_company_suffixes(&working);
+    let compact = keep_alnum(&without_en);
+    if compact.is_empty() {
+        return keep_alnum(&base);
+    }
+
+    let after_suffix = strip_chinese_company_suffixes(&compact);
+    let after_prefix = strip_region_prefixes(&after_suffix);
+    strip_chinese_company_suffixes(&after_prefix)
+}
+
+const TITLE_TRAILING_TAGS: &[&str] = &[
+    "北京市", "上海市", "深圳市", "广州市", "杭州市", "成都市", "南京市", "武汉市", "苏州市",
+    "西安市", "天津市", "重庆市", "厦门市", "合肥市", "长沙市", "郑州市", "青岛市", "大连市",
+    "宁波市", "无锡市", "珠海市", "东莞市", "佛山市", "北京", "上海", "深圳", "广州", "杭州",
+    "成都", "南京", "武汉", "苏州", "西安", "天津", "重庆", "厦门", "合肥", "长沙", "郑州",
+    "青岛", "大连", "宁波", "无锡", "珠海", "东莞", "佛山", "全国", "海外", "远程", "居家",
+    "wfh", "急招", "急聘", "双休", "高薪", "内推", "直招", "校招", "社招", "实习", "全职",
+    "外派", "热招", "诚聘", "高薪诚聘",
+];
+
+fn keep_title_chars(value: &str) -> String {
+    value
+        .chars()
+        .filter(|ch| ch.is_alphanumeric() || matches!(ch, '+' | '#'))
         .collect()
+}
+
+/// 标准化岗位标题，去除括号备注、尾部城市/急招标签、空白与标点，供跨平台同岗去重使用。
+pub fn normalize_job_title(title: &str) -> String {
+    let base = to_halfwidth_lowercase(title);
+    if base.is_empty() {
+        return String::new();
+    }
+
+    let without_brackets = strip_bracketed_groups(&base);
+    let mut working = if keep_title_chars(&without_brackets).chars().count() >= 2 {
+        without_brackets
+    } else {
+        base.clone()
+    };
+
+    loop {
+        let trimmed = working.trim_end();
+        let mut stripped = None;
+        for tag in TITLE_TRAILING_TAGS {
+            if let Some(before_tag) = trimmed.strip_suffix(tag) {
+                let before_ws = before_tag.trim_end();
+                if let Some(sep) = before_ws.chars().last() {
+                    if matches!(sep, '-' | '—' | '–' | '|' | '·' | '/' | '_') {
+                        let prefix = before_ws[..before_ws.len() - sep.len_utf8()].trim_end();
+                        if keep_title_chars(prefix).chars().count() >= 2 {
+                            stripped = Some(prefix.to_string());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        match stripped {
+            Some(next) if next != working => working = next,
+            _ => break,
+        }
+    }
+
+    let cleaned = keep_title_chars(&working);
+    if cleaned.is_empty() {
+        keep_title_chars(&base)
+    } else {
+        cleaned
+    }
+}
+
+fn extract_quoted_rule(reason: &str) -> Option<String> {
+    for (open, close) in [('“', '”'), ('「', '」'), ('"', '"')] {
+        if let Some(start) = reason.find(open) {
+            let after = &reason[start + open.len_utf8()..];
+            if let Some(end) = after.find(close) {
+                let extracted = after[..end].trim();
+                if !extracted.is_empty() {
+                    return Some(extracted.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 将规则引擎输出的拒绝原因归类到决策审计类别，并提取命中的规则或关键词。
+pub fn classify_filter_reason(reason: &str) -> (&'static str, Option<String>) {
+    if reason.contains("全局屏蔽名单") || reason.contains("公司名称命中排除关键词") {
+        return ("blacklist", extract_quoted_rule(reason));
+    }
+    if reason.contains("薪资")
+        || reason.contains("面议")
+        || reason.contains("月薪")
+        || reason.contains("日薪")
+        || reason.contains("时薪")
+    {
+        return ("salary", None);
+    }
+    if reason.contains("已建联") && reason.contains("上限") {
+        return ("company_cap", None);
+    }
+    if reason.contains("关键词") || reason.contains("拒绝规则") || reason.contains("接受规则") {
+        return ("keyword", extract_quoted_rule(reason));
+    }
+    ("other", None)
 }
 
 /// 检查同公司建联上限。`max_per_company == 0` 表示不限制。
@@ -468,5 +804,117 @@ mod tests {
 
         let allowed = filter_decision(&job("Rust 工程师", "示例创新科技", ""), &resolved.config);
         assert!(allowed.matched);
+    }
+
+    #[test]
+    fn canonicalizes_chinese_company_legal_entities_across_platforms() {
+        for variant in [
+            "字节跳动",
+            "字节跳动(上海)",
+            "字节跳动（北京）",
+            "字节跳动(深圳分公司)",
+            "字节跳动（杭州研发中心）",
+            "字节跳动[集团]",
+            "北京字节跳动科技有限公司",
+            "北京字节跳动网络技术有限公司",
+            "北京字节跳动科技有限公司上海分公司",
+        ] {
+            assert_eq!(
+                normalize_company_name(variant),
+                "字节跳动",
+                "failed for {variant}"
+            );
+        }
+
+        for variant in [
+            "腾讯",
+            "腾讯科技（深圳）有限公司",
+            "深圳市腾讯计算机系统有限公司",
+            "腾讯(中国)有限公司",
+        ] {
+            assert_eq!(
+                normalize_company_name(variant),
+                "腾讯",
+                "failed for {variant}"
+            );
+        }
+
+        assert_eq!(
+            normalize_company_name("阿里巴巴（中国）网络技术有限公司"),
+            normalize_company_name("阿里巴巴")
+        );
+        assert_eq!(normalize_company_name("阿里巴巴（中国）网络技术有限公司"), "阿里巴巴");
+
+        assert_eq!(normalize_company_name("蚂蚁集团"), "蚂蚁");
+        assert_eq!(normalize_company_name("蚂蚁科技集团股份有限公司"), "蚂蚁");
+    }
+
+    #[test]
+    fn preserves_short_english_and_region_anchored_company_names() {
+        assert_eq!(normalize_company_name("Google"), "google");
+        assert_eq!(normalize_company_name("Google LLC"), "google");
+        assert_eq!(normalize_company_name("OpenAI Inc."), "openai");
+        assert_eq!(normalize_company_name("Acme Co., Ltd."), "acme");
+        assert_eq!(normalize_company_name("Acme Co.,Ltd."), "acme");
+        assert_eq!(normalize_company_name("Microsoft Corp."), "microsoft");
+
+        // Region prefix must NOT strip generic core names like 银行 / 大学 / 科技
+        assert_eq!(normalize_company_name("北京银行"), "北京银行");
+        assert_eq!(normalize_company_name("北京银行股份有限公司"), "北京银行");
+        assert_eq!(normalize_company_name("浙江大学"), "浙江大学");
+        assert_eq!(normalize_company_name("上海科技有限公司"), "上海科技");
+
+        // Degenerate / short inputs never collapse to empty
+        assert_eq!(normalize_company_name("A"), "a");
+        assert_eq!(normalize_company_name("(腾讯)"), "腾讯");
+        assert_eq!(normalize_company_name("有限公司"), "有限公司");
+        assert_eq!(normalize_company_name("   "), "");
+    }
+
+    #[test]
+    fn normalizes_job_titles_for_cross_platform_dedup() {
+        assert_eq!(
+            normalize_job_title("高级Rust开发工程师(上海)"),
+            normalize_job_title("高级 Rust 开发工程师")
+        );
+        assert_eq!(
+            normalize_job_title("【高薪】高级Rust开发工程师（双休）-上海"),
+            normalize_job_title("高级 Rust 开发工程师")
+        );
+        assert_eq!(
+            normalize_job_title("大模型应用工程师(J11355)"),
+            normalize_job_title("大模型应用工程师 - 急招")
+        );
+        assert_eq!(normalize_job_title("C++开发工程师(急招)"), "c++开发工程师");
+        assert_eq!(normalize_job_title("C# 后端开发"), "c#后端开发");
+        assert_ne!(
+            normalize_job_title("C++开发工程师"),
+            normalize_job_title("C开发工程师")
+        );
+        assert_eq!(normalize_job_title("(急招)"), "急招");
+    }
+
+    #[test]
+    fn classifies_filter_reasons_for_decision_audit() {
+        assert_eq!(
+            classify_filter_reason("公司名称命中全局屏蔽名单“中软国际”"),
+            ("blacklist", Some("中软国际".to_string()))
+        );
+        assert_eq!(
+            classify_filter_reason("公司名称命中排除关键词“外包”"),
+            ("blacklist", Some("外包".to_string()))
+        );
+        assert_eq!(
+            classify_filter_reason("岗位薪资（10-15K）最高未达期望月薪 20K"),
+            ("salary", None)
+        );
+        assert_eq!(
+            classify_filter_reason("岗位标题命中排除关键词“销售”"),
+            ("keyword", Some("销售".to_string()))
+        );
+        assert_eq!(
+            classify_filter_reason("命中拒绝规则“排除驻场”"),
+            ("keyword", Some("排除驻场".to_string()))
+        );
     }
 }

@@ -30,6 +30,25 @@ export interface JobDetail {
   pipeline_stage?: JobPipelineStage | null;
   notes?: string | null;
   interview_at?: string | null;
+  recruiter_active_time?: string | null;
+  pre_match_score?: number | null;
+  pre_match_reason?: string | null;
+}
+
+export interface CrossPlatformSibling {
+  id: string;
+  platform: string;
+  title: string;
+  stage?: JobPipelineStage | null;
+  is_rejected: boolean;
+  created_at: number;
+}
+
+export interface CompanyReplyStats {
+  total_jobs: number;
+  replied_jobs: number;
+  rejected_jobs: number;
+  reply_rate: number;
 }
 
 export type CommunicationStatus =
@@ -49,6 +68,9 @@ export interface JobListItem extends JobDetail {
   latest_message?: string | null;
   latest_message_at?: number | null;
   latest_message_received?: boolean | null;
+  canonical_company?: string;
+  cross_platform_siblings?: CrossPlatformSibling[];
+  company_reply_stats?: CompanyReplyStats | null;
 }
 
 export interface PlatformSyncMeta {

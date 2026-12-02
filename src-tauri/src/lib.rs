@@ -107,7 +107,14 @@ pub fn run() {
             command::llm_provider::list_llm_models_for,
             command::data_management::export_data_bundle,
             command::data_management::inspect_data_bundle,
-            command::data_management::import_data_bundle
+            command::data_management::import_data_bundle,
+            command::audit::list_decision_audit,
+            command::audit::clear_decision_audit,
+            command::audit::unskip_processed_job,
+            command::audit::get_llm_usage_summary,
+            command::audit::clear_llm_usage_ledger,
+            command::audit::list_agent_traces,
+            command::audit::clear_agent_traces
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

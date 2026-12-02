@@ -281,6 +281,13 @@ impl<'a> JobMatchTask<'a> {
         Self { config, job }
     }
 
+    fn threshold(&self) -> u8 {
+        self.config
+            .job_filter_config
+            .semantic_match_threshold
+            .clamp(1, 100)
+    }
+
     fn job_description(&self) -> String {
         job_description::clean_text(&self.job.detail, self.job.platform.as_str())
     }
@@ -294,7 +301,13 @@ impl AgentTask for JobMatchTask<'_> {
     }
 
     fn prompt_template(&self) -> Result<String, AppError> {
-        Ok(prompts::with_shared(prompts::JOB_MATCH))
+        let threshold = self.threshold();
+        let template = prompts::with_shared(prompts::JOB_MATCH);
+        if threshold == 75 {
+            Ok(template)
+        } else {
+            Ok(template.replace("达到 75 分", &format!("达到 {threshold} 分")))
+        }
     }
 
     fn params(&self) -> Result<Value, AppError> {
@@ -338,9 +351,10 @@ impl AgentTask for JobMatchTask<'_> {
         let mut result: JobSemanticMatch =
             serde_json::from_str(json).map_err(|error| format!("JSON 结构不符合要求：{error}"))?;
 
+        let threshold = self.threshold();
         // 阈值在本地兜底判定，不信任模型自己声明的 matched：
-        // 实测存在给出 60 分却仍然 matched=true 的情况
-        result.matched = result.matched && result.score >= 75;
+        // 实测存在给出低于阈值分数却仍然 matched=true 的情况
+        result.matched = result.matched && result.score >= threshold;
         if result.reason.trim().is_empty() {
             result.reason = "AI 未提供判断理由".to_string();
         }
@@ -1053,6 +1067,43 @@ mod tests {
     }
 
     #[test]
+    fn job_match_respects_custom_semantic_match_threshold_in_prompt_and_parse() {
+        let job = RpaJob {
+            platform: PlatformKind::Boss,
+            platform_job_id: "2".to_string(),
+            title: "Rust 后端工程师".to_string(),
+            company_name: "示例".to_string(),
+            detail: "Rust/Tokio".to_string(),
+            salary: "25-35k".to_string(),
+            location: None,
+            recruiter_active_time: None,
+            detail_url: String::new(),
+        };
+
+        let mut strict_cfg = default_app_config();
+        strict_cfg.job_filter_config.semantic_filter_intent = Some("纯 Rust 后端".to_string());
+        strict_cfg.job_filter_config.semantic_match_threshold = 85;
+        let strict_task = JobMatchTask::new(&strict_cfg, &job);
+        let strict_prompt = strict_task.build_prompt().unwrap();
+        assert!(strict_prompt.contains("达到 85 分"));
+        let strict_res = strict_task
+            .parse(r#"{"matched":true,"score":80,"reason":"较匹配"}"#)
+            .unwrap();
+        assert!(!strict_res.matched, "阈值 85 必须拒绝 80 分");
+
+        let mut relaxed_cfg = default_app_config();
+        relaxed_cfg.job_filter_config.semantic_filter_intent = Some("纯 Rust 后端".to_string());
+        relaxed_cfg.job_filter_config.semantic_match_threshold = 60;
+        let relaxed_task = JobMatchTask::new(&relaxed_cfg, &job);
+        let relaxed_prompt = relaxed_task.build_prompt().unwrap();
+        assert!(relaxed_prompt.contains("达到 60 分"));
+        let relaxed_res = relaxed_task
+            .parse(r#"{"matched":true,"score":65,"reason":"基本匹配"}"#)
+            .unwrap();
+        assert!(relaxed_res.matched, "阈值 60 应放行 65 分");
+    }
+
+    #[test]
     fn job_analysis_prompt_passes_through_template_syntax_in_jd_and_resume_safely() {
         let job = crate::dao::model::JobDetail {
             resume_delivery_pending: false,
@@ -1075,6 +1126,9 @@ mod tests {
             pipeline_stage: None,
             notes: None,
             interview_at: None,
+            recruiter_active_time: None,
+            pre_match_score: None,
+            pre_match_reason: None,
             created_at: "2026-12-02 10:00:00".into(),
             resume_sent_at: None,
             updated_at: "2026-12-02 10:00:00".into(),
@@ -1123,6 +1177,9 @@ mod tests {
             pipeline_stage: None,
             notes: None,
             interview_at: None,
+            recruiter_active_time: None,
+            pre_match_score: None,
+            pre_match_reason: None,
             created_at: "2026-12-02 10:00:00".into(),
             resume_sent_at: None,
             updated_at: "2026-12-02 10:00:00".into(),

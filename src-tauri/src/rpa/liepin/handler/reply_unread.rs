@@ -211,18 +211,34 @@ async fn handle_conversation(
         Vec::new()
     };
     let history_mids: HashSet<i64> = history.iter().map(|message| message.mid).collect();
-    let newest_received_text = fresh_messages
+    let newest_received = fresh_messages
         .iter()
         .filter(|message| message.received && (!from_api || !history_mids.contains(&message.mid)))
         .max_by_key(|message| (message.time, message.mid))
-        .map(|message| message.text.clone());
+        .map(|message| (message.text.clone(), message.time));
     let messages = conversation::merge_messages(history, fresh_messages.to_vec());
 
     let owned_job = resolve_owned_job(contact, &messages);
     if let Some(job) = owned_job.as_ref() {
         crate::dao::sync_state_dao::clear_unread_for_job(&job.id);
     }
-    if let Some(reply_text) = newest_received_text {
+    if let Some((reply_text, reply_time)) = newest_received {
+        if crate::command::job::is_explicit_rejection(&reply_text) {
+            if let Some(job) = owned_job.as_ref() {
+                let ts = if reply_time > 0 {
+                    reply_time
+                } else {
+                    chrono::Utc::now().timestamp_millis()
+                };
+                let _ = crate::dao::company_history_dao::mark_rejected(
+                    &job.id,
+                    &job.company_name,
+                    PLATFORM,
+                    &job.title,
+                    ts,
+                );
+            }
+        }
         let title = match owned_job.as_ref() {
             Some(job) => format!("猎聘 · {}（{}）", job.title, job.company_name),
             None => format!("猎聘 · {name}"),
@@ -1135,6 +1151,9 @@ mod tests {
             pipeline_stage: None,
             notes: None,
             interview_at: None,
+            recruiter_active_time: None,
+            pre_match_score: None,
+            pre_match_reason: None,
             search_query: None,
             greet_mode: None,
             created_at: String::new(),

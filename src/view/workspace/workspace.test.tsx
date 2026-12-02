@@ -886,6 +886,48 @@ describe("workspace ergonomics, telemetry, and 1-click launch", () => {
           error: null,
         };
       }
+      if (command === "list_decision_audit") {
+        return {
+          success: true,
+          data: [
+            {
+              id: "audit-salary-1",
+              job_id: "boss:skip-1",
+              platform: "boss",
+              title: "初级前端开发",
+              company_name: "低薪示例",
+              salary: "8-12K",
+              outcome: "skipped",
+              category: "salary",
+              reason: "薪资低于设定下限",
+              matched_rule: "min_salary_k:20",
+              created_at: Date.now() - 60_000,
+            },
+          ],
+          error: null,
+        };
+      }
+      if (command === "get_llm_usage_summary") {
+        return {
+          success: true,
+          data: {
+            days: 7,
+            total_calls: 12,
+            total_prompt_tokens: 20_000,
+            total_completion_tokens: 5_000,
+            total_tokens: 25_000,
+            total_cost_cny: 1.8,
+            today_tokens: 15_000,
+            today_cost_cny: 1.25,
+            daily_budget_cny: 1.0,
+            budget_exceeded: true,
+            daily: [],
+            by_task: [],
+            by_model: [],
+          },
+          error: null,
+        };
+      }
       return { success: true, data: null, error: null };
     });
 
@@ -900,28 +942,42 @@ describe("workspace ergonomics, telemetry, and 1-click launch", () => {
       />,
     );
 
-    // Glanceable tab status + telemetry + upcoming interview hint
+    // Glanceable tab status + telemetry + upcoming interview hint + LLM cost pill
     await waitFor(() => expect(screen.getByText("运行中 · 18/40")).toBeInTheDocument());
     expect(screen.getByText("正在投递第 2 页")).toBeInTheDocument();
     expect(screen.getByText("已投 18 / 40 · 扫描 64")).toBeInTheDocument();
     expect(screen.getByText("下一场 · 明天 14:30")).toBeInTheDocument();
 
-    // Actionable skip chips sync task.profile_id and route to exact job filter sub-tab
+    const costPill = await screen.findByRole("button", { name: /AI 今日 ¥1\.25/ });
+    expect(costPill).toHaveTextContent("超预算");
+    fireEvent.click(costPill);
+    expect(onOpenConfig).toHaveBeenCalledWith("llm", "advanced");
+
+    // Clicking a telemetry skip chip opens DecisionAuditDrawer pre-filtered to (task.platform, chip.key)
     fireEvent.click(screen.getByRole("button", { name: "薪资 14" }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("list_decision_audit", {
+        platform: "boss",
+        category: "salary",
+        limit: 200,
+      }),
+    );
+    expect(await screen.findByText("初级前端开发")).toBeInTheDocument();
+
+    // Clicking 「调整筛选规则」 inside the drawer syncs task.profile_id and routes to the matching config tab
+    fireEvent.click(screen.getByRole("button", { name: /调整筛选规则/ }));
     expect(onSelectProfile).toHaveBeenCalledWith("p2");
     expect(onOpenConfig).toHaveBeenCalledWith("job", "advanced", { jobFilterTab: "guard" });
 
-    fireEvent.click(screen.getByRole("button", { name: "不活跃 11" }));
-    expect(onOpenConfig).toHaveBeenCalledWith("job", "advanced", { jobFilterTab: "platform" });
-
-    fireEvent.click(screen.getByRole("button", { name: "猎头 2" }));
-    expect(onOpenConfig).toHaveBeenCalledWith("job", "advanced", { jobFilterTab: "platform" });
-
-    fireEvent.click(screen.getByRole("button", { name: "AI 4" }));
-    expect(onOpenConfig).toHaveBeenCalledWith("job", "advanced", { jobFilterTab: "platform" });
-
-    fireEvent.click(screen.getByRole("button", { name: "排除词 8" }));
-    expect(onOpenConfig).toHaveBeenCalledWith("job", "advanced", { jobFilterTab: "basic" });
+    // Secondary action bar 「决策记录」 opens the audit drawer anytime
+    fireEvent.click(screen.getByRole("button", { name: /决策记录/ }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("list_decision_audit", {
+        platform: "boss",
+        category: null,
+        limit: 200,
+      }),
+    );
 
     // Clicking reply-rate tile triggers onOpenInsights
     fireEvent.click(screen.getByTitle("查看转化复盘"));

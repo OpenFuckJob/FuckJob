@@ -1,4 +1,5 @@
 pub mod analysis;
+pub mod audit;
 pub mod base;
 pub mod config;
 pub mod data_management;

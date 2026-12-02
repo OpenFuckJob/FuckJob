@@ -492,6 +492,48 @@
   gap: 6px;
 }
 
+.ws-utility-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ws-llm-cost-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--of-border);
+  background: var(--of-surface-subtle);
+  color: var(--of-text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+
+.ws-llm-cost-pill:hover {
+  border-color: var(--of-accent);
+  color: var(--of-accent);
+  background: var(--of-accent-soft);
+}
+
+.ws-llm-cost-pill.is-exceeded {
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.12);
+  color: #b45309;
+  font-weight: 600;
+}
+
+[data-theme="dark"] .ws-llm-cost-pill.is-exceeded {
+  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.18);
+}
+
 /* Queue panel */
 .ws-queue-empty {
   flex: 1;
@@ -693,4 +735,121 @@
 
 .ws-log-line.is-info {
   color: #cbd5e1;
+}
+
+/* Decision Audit Drawer */
+.audit-drawer-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.audit-filter-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.audit-record-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.audit-record-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 11px 13px;
+  border-radius: 11px;
+  border: 1px solid var(--of-border);
+  background: var(--of-surface-subtle);
+}
+
+.audit-record-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.audit-record-heading {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+  flex-wrap: wrap;
+}
+
+.audit-record-title {
+  font-size: 13.5px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.audit-record-salary {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--of-accent);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.audit-record-tags {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.audit-record-sub {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--of-text-muted);
+}
+
+.audit-record-reason {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 10px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--of-text-secondary);
+}
+
+.audit-record-rule {
+  font-size: 11.5px;
+  color: var(--of-text-subtle);
+}
+
+.audit-record-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px;
+  margin-top: 2px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--of-border);
+}
+
+.audit-record-actions .ant-btn-link {
+  padding-inline: 6px;
+  height: 24px;
+  font-size: 12px;
+}
+
+.audit-inline-exclude {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
 }

@@ -1,15 +1,206 @@
-use crate::config::{AppRuntimeConfig, LlmChainLink, LlmProviderPreset, LlmRetryConfig};
+use crate::config::{
+    AppRuntimeConfig, LlmChainLink, LlmProviderPreset, LlmRetryConfig, PRIMARY_LLM_ENTRY_ID,
+};
 use crate::credential::ResolvedCredential;
 use crate::error::{AppError, AppErrorCode};
-use crate::llm::types::{ConnectionReport, LlmResponse};
+use crate::llm::types::{ConnectionReport, LlmResponse, LlmUsage};
 use futures::StreamExt;
 use rig::client::CompletionClient;
-use rig::completion::{CompletionError, CompletionModel};
+use rig::completion::{CompletionError, CompletionModel, GetTokenUsage};
 use rig::streaming::StreamedAssistantContent;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::future::Future;
-use std::time::Duration;
+use std::sync::{OnceLock, RwLock};
+use std::time::{Duration, Instant};
 use tokio::time::timeout;
+
+tokio::task_local! {
+    static CURRENT_LLM_TASK_KIND: String;
+}
+
+/// 在当前异步任务作用域内绑定大模型用途标识，供用量账本自动归因。
+pub async fn with_task_kind<F, R>(task_kind: impl Into<String>, fut: F) -> R
+where
+    F: Future<Output = R>,
+{
+    CURRENT_LLM_TASK_KIND.scope(task_kind.into(), fut).await
+}
+
+/// 将 `AgentTask::name()` 规整为稳定的账本用途键，未识别的非空名原样保留，空值回落到 `"other"`。
+pub fn canonical_task_kind(task_name: &str) -> &str {
+    match task_name.trim() {
+        "岗位语义复核" | "job_match" => "job_match",
+        "打招呼决策" | "greet" => "greet",
+        "自动回复决策" | "reply_decision" => "reply_decision",
+        "岗位面试分析" | "job_analysis" => "job_analysis",
+        "生成跟进草稿" | "followup_draft" => "followup_draft",
+        "岗位筛选规则生成" | "job_filter_rules" => "job_filter_rules",
+        "筛选关键词提取" | "keyword_filter" => "keyword_filter",
+        "附件简历匹配" | "resume_match" => "resume_match",
+        "51job直接投递决策" | "job51_apply" => "job51_apply",
+        "简历解析" | "resume_parse" => "resume_parse",
+        other if !other.is_empty() => other,
+        _ => "other",
+    }
+}
+
+fn current_task_kind() -> String {
+    CURRENT_LLM_TASK_KIND
+        .try_with(Clone::clone)
+        .unwrap_or_else(|_| "other".to_string())
+}
+
+fn provider_usage_key(provider: &LlmProviderPreset) -> &'static str {
+    match provider {
+        LlmProviderPreset::Anthropic => "anthropic",
+        LlmProviderPreset::DeepSeek => "deepseek",
+        LlmProviderPreset::OpenAi => "openai",
+        LlmProviderPreset::OpenAiResponses => "openai_responses",
+        LlmProviderPreset::MiniMax => "minimax",
+        LlmProviderPreset::Moonshot => "moonshot",
+        LlmProviderPreset::Ollama => "ollama",
+        LlmProviderPreset::OpenRouter => "openrouter",
+        LlmProviderPreset::XiaomiMimo => "xiaomi_mimo",
+        LlmProviderPreset::ZAi => "zai",
+    }
+}
+
+fn resolve_usage(raw_usage: rig::completion::Usage, prompt: &str, content: &str) -> LlmUsage {
+    let has_reported = raw_usage.input_tokens > 0
+        || raw_usage.output_tokens > 0
+        || raw_usage.total_tokens > 0;
+    if has_reported {
+        let prompt_tokens = raw_usage.input_tokens;
+        let completion_tokens = if raw_usage.output_tokens > 0 {
+            raw_usage.output_tokens
+        } else if raw_usage.total_tokens > prompt_tokens {
+            raw_usage.total_tokens - prompt_tokens
+        } else {
+            0
+        };
+        let total_tokens = if raw_usage.total_tokens > 0 {
+            raw_usage.total_tokens
+        } else {
+            prompt_tokens.saturating_add(completion_tokens)
+        };
+        LlmUsage {
+            prompt_tokens: Some(prompt_tokens),
+            completion_tokens: Some(completion_tokens),
+            total_tokens: Some(total_tokens),
+            estimated: false,
+        }
+    } else {
+        let prompt_tokens = crate::dao::llm_usage_dao::estimate_tokens_from_text(prompt);
+        let completion_tokens = crate::dao::llm_usage_dao::estimate_tokens_from_text(content);
+        LlmUsage {
+            prompt_tokens: Some(prompt_tokens),
+            completion_tokens: Some(completion_tokens),
+            total_tokens: Some(prompt_tokens.saturating_add(completion_tokens)),
+            estimated: true,
+        }
+    }
+}
+
+fn record_llm_usage(provider: &LlmProviderPreset, model_name: &str, usage: &LlmUsage) {
+    let task_kind = current_task_kind();
+    crate::dao::llm_usage_dao::record_usage(
+        &task_kind,
+        provider_usage_key(provider),
+        model_name,
+        usage.prompt_tokens.unwrap_or(0),
+        usage.completion_tokens.unwrap_or(0),
+        usage.estimated,
+    );
+}
+
+const CREDENTIAL_CACHE_TTL: Duration = Duration::from_secs(30);
+
+#[derive(Clone)]
+struct CachedCredential {
+    credential: ResolvedCredential,
+    cached_at: Instant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CredentialCacheKey {
+    entry_id: String,
+    env_secret: Option<String>,
+}
+
+static CREDENTIAL_CACHE: OnceLock<RwLock<HashMap<CredentialCacheKey, CachedCredential>>> =
+    OnceLock::new();
+
+fn credential_cache() -> &'static RwLock<HashMap<CredentialCacheKey, CachedCredential>> {
+    CREDENTIAL_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn credential_cache_key(entry_id: &str) -> CredentialCacheKey {
+    let env_secret = if entry_id == PRIMARY_LLM_ENTRY_ID {
+        std::env::var(crate::credential::ENVIRONMENT_VARIABLE).ok()
+    } else {
+        None
+    };
+    CredentialCacheKey {
+        entry_id: entry_id.to_string(),
+        env_secret,
+    }
+}
+
+/// 清空大模型 API Key 短期缓存（传 `None` 清空全部，传 `Some(id)` 仅清除指定条目）。
+pub fn invalidate_credential_cache(entry_id: Option<&str>) {
+    let mut guard = credential_cache()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match entry_id {
+        Some(target) => guard.retain(|key, _| key.entry_id != target),
+        None => guard.clear(),
+    }
+}
+
+fn resolve_credential_cached_with<F>(
+    key: CredentialCacheKey,
+    ttl: Duration,
+    resolver: F,
+) -> Result<(ResolvedCredential, bool), AppError>
+where
+    F: FnOnce(&str) -> Result<ResolvedCredential, AppError>,
+{
+    let now = Instant::now();
+    {
+        let guard = credential_cache()
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = guard.get(&key) {
+            if now.saturating_duration_since(entry.cached_at) < ttl {
+                return Ok((entry.credential.clone(), true));
+            }
+        }
+    }
+
+    let resolved = resolver(&key.entry_id)?;
+    if resolved.secret().is_some() {
+        let mut guard = credential_cache()
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(
+            key,
+            CachedCredential {
+                credential: resolved.clone(),
+                cached_at: Instant::now(),
+            },
+        );
+    }
+    Ok((resolved, false))
+}
+
+fn resolve_entry_credential_cached(entry_id: &str) -> Result<(ResolvedCredential, bool), AppError> {
+    resolve_credential_cached_with(
+        credential_cache_key(entry_id),
+        CREDENTIAL_CACHE_TTL,
+        crate::credential::resolve_for_entry,
+    )
+}
 
 #[derive(Clone, Debug)]
 pub struct LlmService {
@@ -407,7 +598,11 @@ impl LlmService {
     }
 
     pub async fn test_connection(&self) -> Result<ConnectionReport, AppError> {
-        let response = self.generate("Reply with OK only.".to_string()).await?;
+        let response = with_task_kind(
+            "connection_test",
+            self.generate("Reply with OK only.".to_string()),
+        )
+        .await?;
         Ok(ConnectionReport {
             model: response.model.unwrap_or_else(|| self.model.clone()),
             response: response.content,
@@ -460,9 +655,20 @@ impl LlmChainService {
             let retry = retry.clone();
             let prompt = prompt.clone();
             async move {
-                let credential = crate::credential::resolve_for_entry(&link.id)?;
-                let service = LlmService::from_chain_link(link, &credential)?.with_retry(retry);
-                service.stream_collect(prompt).await
+                let (credential, from_cache) = resolve_entry_credential_cached(&link.id)?;
+                let service =
+                    LlmService::from_chain_link(link, &credential)?.with_retry(retry.clone());
+                match service.stream_collect(prompt.clone()).await {
+                    Ok(response) => Ok(response),
+                    Err(error) if from_cache && error.code == AppErrorCode::Credential => {
+                        invalidate_credential_cache(Some(&link.id));
+                        let fresh = crate::credential::resolve_for_entry(&link.id)?;
+                        let fresh_service =
+                            LlmService::from_chain_link(link, &fresh)?.with_retry(retry);
+                        fresh_service.stream_collect(prompt).await
+                    }
+                    Err(error) => Err(error),
+                }
             }
         })
         .await
@@ -489,14 +695,31 @@ impl LlmChainService {
 
         for (index, link) in self.links.iter().enumerate() {
             let attempt = async {
-                let credential = crate::credential::resolve_for_entry(&link.id)?;
+                let (credential, from_cache) = resolve_entry_credential_cached(&link.id)?;
                 let service = LlmService::from_chain_link(link, &credential)?;
-                service
+                match service
                     .stream(prompt.clone(), |delta| {
                         emitted = true;
                         on_delta(delta)
                     })
                     .await
+                {
+                    Ok(response) => Ok(response),
+                    Err(error)
+                        if !emitted && from_cache && error.code == AppErrorCode::Credential =>
+                    {
+                        invalidate_credential_cache(Some(&link.id));
+                        let fresh = crate::credential::resolve_for_entry(&link.id)?;
+                        let fresh_service = LlmService::from_chain_link(link, &fresh)?;
+                        fresh_service
+                            .stream(prompt.clone(), |delta| {
+                                emitted = true;
+                                on_delta(delta)
+                            })
+                            .await
+                    }
+                    Err(error) => Err(error),
+                }
             }
             .await;
 
@@ -681,12 +904,14 @@ where
                         content.push_str(&text.text);
                     }
                 }
+                let usage = resolve_usage(response.usage, prompt, &content);
+                record_llm_usage(provider, model_name, &usage);
 
                 return Ok(LlmResponse {
                     content,
                     model: Some(model_name.to_string()),
                     finish_reason: None,
-                    usage: None,
+                    usage: Some(usage),
                 });
             }
             // 只有请求返回错误的分支才可能重试
@@ -734,19 +959,32 @@ where
             .map_err(|error| map_stream_completion_error(error, provider))?;
 
         let mut content = String::new();
+        let mut reported_usage: Option<rig::completion::Usage> = None;
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|error| map_stream_completion_error(error, provider))?;
-            if let StreamedAssistantContent::Text(text) = chunk {
-                content.push_str(&text.text);
-                on_delta(text.text)?;
+            match chunk {
+                StreamedAssistantContent::Text(text) => {
+                    content.push_str(&text.text);
+                    on_delta(text.text)?;
+                }
+                StreamedAssistantContent::Final(final_resp) => {
+                    let u = final_resp.token_usage();
+                    if u.input_tokens > 0 || u.output_tokens > 0 || u.total_tokens > 0 {
+                        reported_usage = Some(u);
+                    }
+                }
+                _ => {}
             }
         }
+        let raw_usage = reported_usage.unwrap_or_else(|| stream.response.token_usage());
+        let usage = resolve_usage(raw_usage, prompt, &content);
+        record_llm_usage(provider, model_name, &usage);
 
         Ok(LlmResponse {
             content,
             model: Some(model_name.to_string()),
             finish_reason: None,
-            usage: None,
+            usage: Some(usage),
         })
     })
     .await
@@ -775,18 +1013,31 @@ where
             .map_err(|error| map_stream_completion_error(error, provider))?;
 
         let mut content = String::new();
+        let mut reported_usage: Option<rig::completion::Usage> = None;
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|error| map_stream_completion_error(error, provider))?;
-            if let StreamedAssistantContent::Text(text) = chunk {
-                content.push_str(&text.text);
+            match chunk {
+                StreamedAssistantContent::Text(text) => {
+                    content.push_str(&text.text);
+                }
+                StreamedAssistantContent::Final(final_resp) => {
+                    let u = final_resp.token_usage();
+                    if u.input_tokens > 0 || u.output_tokens > 0 || u.total_tokens > 0 {
+                        reported_usage = Some(u);
+                    }
+                }
+                _ => {}
             }
         }
+        let raw_usage = reported_usage.unwrap_or_else(|| stream.response.token_usage());
+        let usage = resolve_usage(raw_usage, prompt, &content);
+        record_llm_usage(provider, model_name, &usage);
 
         Ok::<_, AppError>(LlmResponse {
             content,
             model: Some(model_name.to_string()),
             finish_reason: None,
-            usage: None,
+            usage: Some(usage),
         })
     })
     .await;
@@ -839,36 +1090,61 @@ where
     }
 }
 
-/// 按配置构建大模型请求用的 HTTP 客户端。
+static SHARED_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static SHARED_INSECURE_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static SHARED_RIG_HTTP_CLIENT: OnceLock<rig::http_client::ReqwestClient> = OnceLock::new();
+static SHARED_INSECURE_RIG_HTTP_CLIENT: OnceLock<rig::http_client::ReqwestClient> = OnceLock::new();
+
+/// 按配置复用大模型请求用的 HTTP 客户端，避免每次调用重新初始化连接池与 TLS 上下文。
 ///
 /// `insecure` 仅用于自签证书的内网/自建服务：开启后跳过 TLS 证书校验
 /// （等价于 curl --insecure），默认关闭。注意该开关同时影响证书链校验与
 /// 主机名校验，开启后中间人可窃取传输内容（含 API Key）。
 pub(crate) fn http_client_for(insecure: bool) -> Result<reqwest::Client, AppError> {
-    reqwest::ClientBuilder::new()
+    let slot = if insecure {
+        &SHARED_INSECURE_HTTP_CLIENT
+    } else {
+        &SHARED_HTTP_CLIENT
+    };
+    if let Some(client) = slot.get() {
+        return Ok(client.clone());
+    }
+    let built = reqwest::ClientBuilder::new()
         .danger_accept_invalid_certs(insecure)
         .build()
         .map_err(|error| {
             AppError::configuration("无法创建 HTTP 客户端").with_detail(error.to_string())
-        })
+        })?;
+    let _ = slot.set(built.clone());
+    Ok(slot.get().cloned().unwrap_or(built))
 }
 
-/// 供 rig 0.40 `ClientBuilder::http_client` 使用的客户端构造。
+/// 供 rig 0.40 `ClientBuilder::http_client` 使用的共享客户端构造。
 ///
 /// rig-core 0.40 依赖 reqwest 0.13，而本项目直接依赖 reqwest 0.12——两个版本
 /// 的 `Client` 是不同的类型；`HttpClientExt` 只为 rig 内部的 reqwest 0.13
 /// `Client` 实现，因此不能把本项目的 0.12 client 传给 `.http_client()`（E0599）。
-/// 这里直接用 rig 重新导出的 `ReqwestClient`（即 reqwest 0.13 的 `Client`）
-/// 构造，`insecure` 开关的 TLS 行为保持不变。
+/// 这里直接复用 rig 重新导出的 `ReqwestClient`（即 reqwest 0.13 的 `Client`），
+/// `insecure` 开关的 TLS 行为保持不变。
 pub(crate) fn rig_http_client_for(
     insecure: bool,
 ) -> Result<rig::http_client::ReqwestClient, AppError> {
-    rig::http_client::ReqwestClient::builder()
+    let slot = if insecure {
+        &SHARED_INSECURE_RIG_HTTP_CLIENT
+    } else {
+        &SHARED_RIG_HTTP_CLIENT
+    };
+    if let Some(client) = slot.get() {
+        return Ok(client.clone());
+    }
+    let built = rig::http_client::ReqwestClient::builder()
         .tls_danger_accept_invalid_certs(insecure)
         .build()
         .map_err(|error| {
             AppError::configuration("无法创建 HTTP 客户端").with_detail(error.to_string())
-        })
+        })?;
+    let _ = slot.set(built.clone());
+    Ok(slot.get().cloned().unwrap_or(built))
 }
 
 pub(crate) fn normalize_provider_base_url(provider: &LlmProviderPreset, base_url: &str) -> String {
@@ -1120,6 +1396,8 @@ mod tests {
             base_url,
             model: "local-model".to_string(),
             insecure: false,
+            daily_budget_cny: None,
+            model_pricing: Vec::new(),
         });
         let credential = resolve_with_environment(&EmptyCredentialBackend, Some("secret")).unwrap();
         LlmService::from_runtime(&config, &credential).unwrap()
@@ -1392,6 +1670,8 @@ mod tests {
             base_url: url,
             model: "llama3.2".to_string(),
             insecure: false,
+            daily_budget_cny: None,
+            model_pricing: Vec::new(),
         });
         let credential = resolve_with_environment(&EmptyCredentialBackend, None).unwrap();
         let result = tauri::async_runtime::block_on(
@@ -1419,6 +1699,8 @@ mod tests {
             base_url: "https://api.deepseek.com".to_string(),
             model: "deepseek-chat".to_string(),
             insecure: false,
+            daily_budget_cny: None,
+            model_pricing: Vec::new(),
         });
         let credential = resolve_with_environment(&EmptyCredentialBackend, None).unwrap();
         let error = LlmService::from_runtime(&config, &credential).unwrap_err();
@@ -1736,6 +2018,8 @@ mod tests {
             base_url: "http://127.0.0.1:1/v1".to_string(),
             model: "primary-model".to_string(),
             insecure: false,
+            daily_budget_cny: None,
+            model_pricing: Vec::new(),
         });
         config.llm_enabled = Some(false);
 
@@ -1754,6 +2038,8 @@ mod tests {
             base_url: "http://127.0.0.1:1/v1".to_string(),
             model: "primary-model".to_string(),
             insecure: false,
+            daily_budget_cny: None,
+            model_pricing: Vec::new(),
         });
         config.llm_fallbacks = vec![LlmProviderEntry {
             id: "backup-1".to_string(),
@@ -1784,6 +2070,8 @@ mod tests {
             base_url: "http://127.0.0.1:1/v1".to_string(),
             model: "primary-model".to_string(),
             insecure: false,
+            daily_budget_cny: None,
+            model_pricing: Vec::new(),
         });
         config.llm_retry_config = retry_config(1, 250);
         let credential = resolve_with_environment(&EmptyCredentialBackend, Some("secret")).unwrap();
@@ -1810,5 +2098,152 @@ mod tests {
             ),
             "http://localhost:1234/v1"
         );
+    }
+
+    #[test]
+    fn completion_and_streaming_capture_real_usage_and_fallback_estimate_when_omitted() {
+        // 1. Non-streaming completion captures exact usage from provider
+        let body = r#"{"id":"chatcmpl-u1","object":"chat.completion","created":1,"model":"local-model","system_fingerprint":null,"choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":120,"completion_tokens":35,"total_tokens":155,"prompt_tokens_details":null,"completion_tokens_details":null}}"#;
+        let (url, _) = mock_server(vec![http_response("application/json", body)]);
+        let resp = tauri::async_runtime::block_on(service(url).generate("hello world".to_string()))
+            .unwrap();
+        let usage = resp.usage.expect("non-streaming should populate usage");
+        assert_eq!(usage.prompt_tokens, Some(120));
+        assert_eq!(usage.completion_tokens, Some(35));
+        assert_eq!(usage.total_tokens, Some(155));
+        assert!(!usage.estimated);
+
+        // 2. Streaming captures usage from final SSE usage chunk
+        let (stream_url, _) = mock_server(vec![
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"id\":\"chatcmpl-s1\",\"model\":\"local-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":null}]}\n\n",
+            b"data: {\"id\":\"chatcmpl-s1\",\"model\":\"local-model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":88,\"completion_tokens\":12,\"total_tokens\":100}}\n\ndata: [DONE]\n\n",
+        ]);
+        let stream_resp = tauri::async_runtime::block_on(
+            service(stream_url).stream_collect("streaming prompt".to_string()),
+        )
+        .unwrap();
+        let stream_usage = stream_resp.usage.expect("streaming should populate usage");
+        assert_eq!(stream_usage.prompt_tokens, Some(88));
+        assert_eq!(stream_usage.completion_tokens, Some(12));
+        assert_eq!(stream_usage.total_tokens, Some(100));
+        assert!(!stream_usage.estimated);
+
+        // 3. Streaming falls back to token estimation when provider omits usage
+        let (no_usage_url, _) = mock_server(vec![
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"id\":\"chatcmpl-s2\",\"model\":\"local-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"你好世界\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".as_bytes(),
+        ]);
+        let est_resp = tauri::async_runtime::block_on(
+            service(no_usage_url).stream_collect("测试提示词 prompt".to_string()),
+        )
+        .unwrap();
+        let est_usage = est_resp.usage.expect("fallback estimation should populate usage");
+        assert!(est_usage.estimated);
+        assert!(est_usage.prompt_tokens.unwrap_or(0) > 0);
+        assert_eq!(est_usage.completion_tokens, Some(6)); // 4 CJK chars * 1.5
+        assert_eq!(
+            est_usage.total_tokens,
+            Some(est_usage.prompt_tokens.unwrap() + est_usage.completion_tokens.unwrap())
+        );
+    }
+
+    #[test]
+    fn task_kind_scope_and_canonical_mapping_attribute_correctly() {
+        assert_eq!(super::canonical_task_kind("岗位语义复核"), "job_match");
+        assert_eq!(super::canonical_task_kind("打招呼决策"), "greet");
+        assert_eq!(super::canonical_task_kind("自动回复决策"), "reply_decision");
+        assert_eq!(super::canonical_task_kind("岗位面试分析"), "job_analysis");
+        assert_eq!(super::canonical_task_kind("生成跟进草稿"), "followup_draft");
+        assert_eq!(super::canonical_task_kind("岗位筛选规则生成"), "job_filter_rules");
+        assert_eq!(super::canonical_task_kind("筛选关键词提取"), "keyword_filter");
+        assert_eq!(super::canonical_task_kind(""), "other");
+
+        tauri::async_runtime::block_on(async {
+            assert_eq!(super::current_task_kind(), "other");
+            let scoped = super::with_task_kind("job_match", async {
+                super::current_task_kind()
+            })
+            .await;
+            assert_eq!(scoped, "job_match");
+            assert_eq!(super::current_task_kind(), "other");
+        });
+    }
+
+    #[test]
+    fn shared_http_clients_and_credential_cache_avoid_redundant_work() {
+        assert!(super::http_client_for(false).is_ok());
+        assert!(super::http_client_for(false).is_ok());
+        assert!(super::rig_http_client_for(false).is_ok());
+        assert!(super::rig_http_client_for(true).is_ok());
+
+        let key = super::CredentialCacheKey {
+            entry_id: "test-cache-entry".to_string(),
+            env_secret: None,
+        };
+        super::invalidate_credential_cache(Some(&key.entry_id));
+
+        let hits = Cell::new(0_usize);
+        let (first, cached_first) = super::resolve_credential_cached_with(
+            key.clone(),
+            Duration::from_secs(30),
+            |_| {
+                hits.set(hits.get() + 1);
+                resolve_with_environment(&EmptyCredentialBackend, Some("secret-v1"))
+            },
+        )
+        .unwrap();
+        assert_eq!(first.secret(), Some("secret-v1"));
+        assert!(!cached_first);
+        assert_eq!(hits.get(), 1);
+
+        let (second, cached_second) = super::resolve_credential_cached_with(
+            key.clone(),
+            Duration::from_secs(30),
+            |_| {
+                hits.set(hits.get() + 1);
+                resolve_with_environment(&EmptyCredentialBackend, Some("secret-v2"))
+            },
+        )
+        .unwrap();
+        assert_eq!(second.secret(), Some("secret-v1"));
+        assert!(cached_second);
+        assert_eq!(hits.get(), 1, "TTL 内命中缓存不应再次查询底层凭证");
+
+        // Invalidation forces fresh lookup
+        super::invalidate_credential_cache(Some(&key.entry_id));
+        let (third, cached_third) = super::resolve_credential_cached_with(
+            key.clone(),
+            Duration::from_secs(30),
+            |_| {
+                hits.set(hits.get() + 1);
+                resolve_with_environment(&EmptyCredentialBackend, Some("secret-v2"))
+            },
+        )
+        .unwrap();
+        assert_eq!(third.secret(), Some("secret-v2"));
+        assert!(!cached_third);
+        assert_eq!(hits.get(), 2);
+
+        // Missing credentials are never cached
+        let empty_key = super::CredentialCacheKey {
+            entry_id: "test-cache-empty".to_string(),
+            env_secret: None,
+        };
+        let (_, _) = super::resolve_credential_cached_with(
+            empty_key.clone(),
+            Duration::from_secs(30),
+            |_| resolve_with_environment(&EmptyCredentialBackend, None),
+        )
+        .unwrap();
+        let (filled, cached_filled) = super::resolve_credential_cached_with(
+            empty_key.clone(),
+            Duration::from_secs(30),
+            |_| resolve_with_environment(&EmptyCredentialBackend, Some("new-secret")),
+        )
+        .unwrap();
+        assert_eq!(filled.secret(), Some("new-secret"));
+        assert!(!cached_filled);
+
+        super::invalidate_credential_cache(Some(&key.entry_id));
+        super::invalidate_credential_cache(Some(&empty_key.entry_id));
     }
 }

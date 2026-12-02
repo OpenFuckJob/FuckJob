@@ -280,4 +280,54 @@ describe("JobBrief", () => {
       ),
     );
   });
+
+  it("展示招聘者活跃度、AI 初筛、低回复标签以及可点击跳转的跨平台关联岗位", async () => {
+    mockDescription(described());
+    const onSelectJob = vi.fn();
+    render(
+      <JobBrief
+        job={{
+          ...baseJob,
+          recruiter_active_time: "刚刚活跃",
+          pre_match_score: 86,
+          pre_match_reason: "技术栈与 Rust/React 全栈高度吻合",
+          company_reply_stats: {
+            total_jobs: 3,
+            replied_jobs: 0,
+            rejected_jobs: 1,
+            reply_rate: 0,
+          },
+          cross_platform_siblings: [
+            {
+              id: "liepin:9001",
+              platform: "liepin",
+              title: "AI 系统架构师",
+              stage: "rejected",
+              is_rejected: true,
+              created_at: Date.now() - 3_600_000,
+            },
+            {
+              id: "51job:9002",
+              platform: "51job",
+              title: "全栈技术专家",
+              stage: "applied",
+              is_rejected: false,
+              created_at: Date.now() - 7_200_000,
+            },
+          ],
+        }}
+        onSelectJob={onSelectJob}
+      />,
+    );
+
+    expect(screen.getByText("刚刚活跃")).toBeInTheDocument();
+    expect(screen.getByText("初筛 86")).toBeInTheDocument();
+    expect(screen.getByText("技术栈与 Rust/React 全栈高度吻合")).toBeInTheDocument();
+    expect(screen.getByText("该公司 3 岗 0 回复")).toBeInTheDocument();
+    expect(screen.getByText("同公司关联记录 · 2")).toBeInTheDocument();
+    expect(screen.getByText("曾婉拒")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /AI 系统架构师/ }));
+    expect(onSelectJob).toHaveBeenCalledWith("liepin:9001");
+  });
 });

@@ -43,6 +43,7 @@ import {
 } from "@/lib/llmConfig";
 import type { CommandError } from "@/types/command";
 import type { LlmCredentialStatus } from "@/types/llm";
+import { LlmUsagePanel } from "./LlmUsagePanel";
 
 export const LLM_PRESETS: Record<LlmProviderPreset, { label: string; baseUrl: string; requiresKey: boolean }> = {
   anthropic: { label: "Anthropic", baseUrl: "https://api.anthropic.com", requiresKey: true },
@@ -117,7 +118,18 @@ export const promoteFallbackToPrimary = (
     enabled: true,
   };
   return {
-    primary: { provider: target.provider, base_url: target.base_url, model: target.model, insecure: target.insecure ?? false },
+    primary: {
+      provider: target.provider,
+      base_url: target.base_url,
+      model: target.model,
+      insecure: target.insecure ?? false,
+      ...(primary.daily_budget_cny !== undefined
+        ? { daily_budget_cny: primary.daily_budget_cny }
+        : {}),
+      ...(primary.model_pricing !== undefined
+        ? { model_pricing: primary.model_pricing }
+        : {}),
+    },
     fallbacks: fallbacks.map((item, i) => (i === index ? demoted : item)),
     swappedId: target.id,
   };
@@ -214,6 +226,7 @@ export function LlmConfigPanel({
   const [modelsLoadingId, setModelsLoadingId] = useState<string | null>(null);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [activeKeys, setActiveKeys] = useState<string[]>([]);
+  const [usageExpanded, setUsageExpanded] = useState(false);
   const [connectionOk, setConnectionOk] = useState<Record<string, boolean>>({});
   // 旧配置没有 llm_enabled 时按启用处理；只有明确写入 false 才代表停用。
   const llmEnabled = enabled !== false;
@@ -883,6 +896,38 @@ export function LlmConfigPanel({
                     })}
                   />
                 </SettingGroup>
+              </section>
+            )}
+
+            {!compact && (
+              <section className="mt-4 overflow-hidden rounded-lg border border-[var(--of-border)] bg-[var(--of-surface)]">
+                <Collapse
+                  bordered={false}
+                  className="!bg-transparent"
+                  activeKey={usageExpanded ? ["usage"] : []}
+                  onChange={(keys) => {
+                    const list = Array.isArray(keys) ? keys : [keys];
+                    setUsageExpanded(list.includes("usage"));
+                  }}
+                  items={[
+                    {
+                      key: "usage",
+                      label: (
+                        <Typography.Title level={5} className="!mb-0">
+                          用量与费用
+                        </Typography.Title>
+                      ),
+                      children: usageExpanded ? (
+                        <LlmUsagePanel
+                          dailyBudgetCny={config.daily_budget_cny ?? null}
+                          onDailyBudgetChange={(daily_budget_cny) =>
+                            onChange({ ...config, daily_budget_cny })
+                          }
+                        />
+                      ) : null,
+                    },
+                  ]}
+                />
               </section>
             )}
           </>

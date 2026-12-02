@@ -257,10 +257,14 @@ impl<'a> AgentRunner<'a> {
             // 两条路都是流式：流式避开了网关掐断静默长连接、整体超时把已生成内容
             // 全部作废这两个坑。区别只在增量推不推出去——不推才敢重试和降级
             let call_started = Instant::now();
-            let called = match on_delta.as_mut() {
-                Some(callback) => service.stream_with(prompt.clone(), callback).await,
-                None => service.stream_collect(prompt.clone()).await,
-            };
+            let task_kind = crate::llm::service::canonical_task_kind(task.name()).to_string();
+            let called = crate::llm::service::with_task_kind(task_kind, async {
+                match on_delta.as_mut() {
+                    Some(callback) => service.stream_with(prompt.clone(), callback).await,
+                    None => service.stream_collect(prompt.clone()).await,
+                }
+            })
+            .await;
             let call_ms = elapsed_ms(call_started);
 
             // 原先这里是直接 `?` 抛出的，失败的那一轮什么都留不下——

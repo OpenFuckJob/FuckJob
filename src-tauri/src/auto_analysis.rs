@@ -179,6 +179,8 @@ mod tests {
                 base_url: "https://api.deepseek.com".to_string(),
                 model: "deepseek-chat".to_string(),
                 insecure: false,
+                daily_budget_cny: None,
+                model_pricing: Vec::new(),
             });
         }
         config

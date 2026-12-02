@@ -167,17 +167,24 @@ pub(crate) fn count_jobs_on_date_for_platform(
         .count() as u32
 }
 
-/// 统计同一公司已建联的岗位数（按标准化公司名匹配），供同公司冷却上限使用。
+/// 统计同一公司已建联的岗位数（按法定实体标准化公司名匹配），供同公司建联上限使用。
 pub fn count_by_company_normalized(company_name: &str) -> Result<u32> {
     let target = crate::verify::normalize_company_name(company_name);
     if target.is_empty() {
         return Ok(0);
     }
     let jobs = store().load_all()?;
-    Ok(jobs
-        .iter()
+    Ok(count_by_company_normalized_in(&jobs, company_name))
+}
+
+pub(crate) fn count_by_company_normalized_in(jobs: &[JobDetail], company_name: &str) -> u32 {
+    let target = crate::verify::normalize_company_name(company_name);
+    if target.is_empty() {
+        return 0;
+    }
+    jobs.iter()
         .filter(|job| crate::verify::normalize_company_name(&job.company_name) == target)
-        .count() as u32)
+        .count() as u32
 }
 
 pub fn find_by_company(name: &str) -> Result<Vec<JobDetail>> {
@@ -315,5 +322,17 @@ mod tests {
         let (missing, missing_changed) = patch_in_slice(&mut jobs, "nope", &mut |_| true);
         assert!(missing.is_none());
         assert!(!missing_changed);
+    }
+
+    #[test]
+    fn count_by_company_normalized_groups_legal_entity_variants() {
+        let mut a = job("boss-1", "boss");
+        a.company_name = "字节跳动(上海)".into();
+        let mut b = job("51job:2", "51job");
+        b.company_name = "北京字节跳动科技有限公司".into();
+        let mut c = job("liepin:3", "liepin");
+        c.company_name = "腾讯科技（深圳）有限公司".into();
+
+        assert_eq!(count_by_company_normalized_in(&[a, b, c], "字节跳动"), 2);
     }
 }

@@ -1,7 +1,8 @@
 use crate::command::base::CommandResult;
 use crate::dao::{
-    analysis_dao, auto_reply_log_dao, chat_message_dao, job_detail_dao, manual_review_dao,
-    model::*, processed_job_dao, profile_snapshot_dao, store::BatchResult, sync_state_dao,
+    analysis_dao, auto_reply_log_dao, chat_message_dao, company_history_dao, job_detail_dao,
+    manual_review_dao, model::*, processed_job_dao, profile_snapshot_dao, store::BatchResult,
+    sync_state_dao,
 };
 use crate::storage::atomic::atomic_write;
 use anyhow::{Context, Result};
@@ -28,6 +29,8 @@ pub struct BackupStats {
     pub auto_reply_logs_count: usize,
     #[serde(default)]
     pub processed_job_ids_count: usize,
+    #[serde(default)]
+    pub company_history_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,6 +63,10 @@ pub struct ImportResultStats {
     pub auto_reply_logs_added: usize,
     #[serde(default)]
     pub processed_job_ids_added: usize,
+    #[serde(default)]
+    pub company_history_added: usize,
+    #[serde(default)]
+    pub company_history_updated: usize,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -82,6 +89,7 @@ trait BackupStoreOps {
     fn list_manual_reviews(&self) -> Vec<ManualReviewRecord>;
     fn list_auto_reply_logs(&self) -> Vec<AutoReplyLogRecord>;
     fn list_processed_jobs(&self) -> Vec<processed_job_dao::ProcessedJobId>;
+    fn list_company_history(&self) -> Vec<company_history_dao::CompanyHistoryRecord>;
 
     fn replace_jobs(&self, items: Vec<JobDetail>) -> Result<()>;
     fn merge_jobs(&self, items: Vec<JobDetail>) -> Result<BatchResult>;
@@ -102,6 +110,14 @@ trait BackupStoreOps {
         &self,
         items: Vec<processed_job_dao::ProcessedJobId>,
     ) -> Result<usize>;
+    fn replace_company_history(
+        &self,
+        items: Vec<company_history_dao::CompanyHistoryRecord>,
+    ) -> Result<()>;
+    fn merge_company_history(
+        &self,
+        items: Vec<company_history_dao::CompanyHistoryRecord>,
+    ) -> Result<BatchResult>;
 }
 
 struct GlobalDaoOps;
@@ -130,6 +146,9 @@ impl BackupStoreOps for GlobalDaoOps {
     }
     fn list_processed_jobs(&self) -> Vec<processed_job_dao::ProcessedJobId> {
         processed_job_dao::list().unwrap_or_default()
+    }
+    fn list_company_history(&self) -> Vec<company_history_dao::CompanyHistoryRecord> {
+        company_history_dao::list().unwrap_or_default()
     }
 
     fn replace_jobs(&self, items: Vec<JobDetail>) -> Result<()> {
@@ -189,6 +208,23 @@ impl BackupStoreOps for GlobalDaoOps {
     ) -> Result<usize> {
         processed_job_dao::batch_insert_new(items)
     }
+    fn replace_company_history(
+        &self,
+        items: Vec<company_history_dao::CompanyHistoryRecord>,
+    ) -> Result<()> {
+        company_history_dao::replace_all(items)
+    }
+    fn merge_company_history(
+        &self,
+        items: Vec<company_history_dao::CompanyHistoryRecord>,
+    ) -> Result<BatchResult> {
+        company_history_dao::batch_upsert(items, |existing, incoming| {
+            let existing_ts = existing.greeted_at.max(existing.rejected_at.unwrap_or(0));
+            let incoming_ts = incoming.greeted_at.max(incoming.rejected_at.unwrap_or(0));
+            incoming_ts > existing_ts
+                || (existing.rejected_at.is_none() && incoming.rejected_at.is_some())
+        })
+    }
 }
 
 #[tauri::command]
@@ -245,6 +281,7 @@ fn export_bundle_with_ops(
     let manual_reviews = ops.list_manual_reviews();
     let auto_reply_logs = ops.list_auto_reply_logs();
     let processed_jobs = ops.list_processed_jobs();
+    let company_history = ops.list_company_history();
 
     let user_resumes_file = user_resumes_path(data_dir);
     let user_resumes_content = if user_resumes_file.exists() {
@@ -266,6 +303,7 @@ fn export_bundle_with_ops(
         manual_reviews_count: manual_reviews.len(),
         auto_reply_logs_count: auto_reply_logs.len(),
         processed_job_ids_count: processed_jobs.len(),
+        company_history_count: company_history.len(),
     };
 
     let manifest = ExportManifest {
@@ -306,6 +344,9 @@ fn export_bundle_with_ops(
 
     zip.start_file("data/processed_job_ids.json", options)?;
     zip.write_all(serde_json::to_string_pretty(&processed_jobs)?.as_bytes())?;
+
+    zip.start_file("data/company_history.json", options)?;
+    zip.write_all(serde_json::to_string_pretty(&company_history)?.as_bytes())?;
 
     zip.start_file("data/user_resumes.json", options)?;
     zip.write_all(user_resumes_content.as_bytes())?;
@@ -457,6 +498,13 @@ where
             .map(|content| {
                 serde_json::from_str::<Vec<processed_job_dao::ProcessedJobId>>(&content)
                     .context("解析备份中的已处理岗位记录 (processed_job_ids.json) 失败")
+            })
+            .transpose()?;
+    let incoming_company_history =
+        read_optional_zip_entry(&mut zip, "data/company_history.json")?
+            .map(|content| {
+                serde_json::from_str::<Vec<company_history_dao::CompanyHistoryRecord>>(&content)
+                    .context("解析备份中的公司冷却台账 (company_history.json) 失败")
             })
             .transpose()?;
     let incoming_resumes = read_optional_zip_entry(&mut zip, "data/user_resumes.json")?
@@ -624,6 +672,26 @@ where
         None => {}
     }
 
+    // 8.5 导入/合并公司冷却与跨平台历史台账（老备份不含此文件，覆盖恢复时清空本地陈旧台账）
+    match incoming_company_history {
+        Some(incoming) => match strategy {
+            ImportStrategy::Overwrite => {
+                let count = incoming.len();
+                ops.replace_company_history(incoming)?;
+                result_stats.company_history_added = count;
+            }
+            ImportStrategy::Merge => {
+                let batch = ops.merge_company_history(incoming)?;
+                result_stats.company_history_added = batch.added;
+                result_stats.company_history_updated = batch.updated;
+            }
+        },
+        None if matches!(strategy, ImportStrategy::Overwrite) => {
+            ops.replace_company_history(Vec::new())?;
+        }
+        None => {}
+    }
+
     // 9. 导入/合并 UserResumes
     if let Some(incoming_resumes) = incoming_resumes {
         let target_file = user_resumes_path(data_dir);
@@ -674,6 +742,7 @@ mod tests {
         manual_reviews: JsonStore<ManualReviewRecord>,
         auto_reply_logs: JsonStore<AutoReplyLogRecord>,
         processed_jobs: JsonStore<ProcessedJobId>,
+        company_history: JsonStore<company_history_dao::CompanyHistoryRecord>,
     }
 
     impl TempDirDaoOps {
@@ -687,6 +756,7 @@ mod tests {
                 manual_reviews: JsonStore::new(dir, "manual_review.json").unwrap(),
                 auto_reply_logs: JsonStore::new(dir, "auto_reply_log.json").unwrap(),
                 processed_jobs: JsonStore::new(dir, "processed_job_ids.json").unwrap(),
+                company_history: JsonStore::new(dir, "company_history.json").unwrap(),
             }
         }
     }
@@ -715,6 +785,9 @@ mod tests {
         }
         fn list_processed_jobs(&self) -> Vec<ProcessedJobId> {
             self.processed_jobs.load_all().unwrap_or_default()
+        }
+        fn list_company_history(&self) -> Vec<company_history_dao::CompanyHistoryRecord> {
+            self.company_history.load_all().unwrap_or_default()
         }
 
         fn replace_jobs(&self, items: Vec<JobDetail>) -> Result<()> {
@@ -792,6 +865,23 @@ mod tests {
                 .collect();
             self.processed_jobs.batch_insert_new(cleaned)
         }
+        fn replace_company_history(
+            &self,
+            items: Vec<company_history_dao::CompanyHistoryRecord>,
+        ) -> Result<()> {
+            self.company_history.replace_all(items)
+        }
+        fn merge_company_history(
+            &self,
+            items: Vec<company_history_dao::CompanyHistoryRecord>,
+        ) -> Result<BatchResult> {
+            self.company_history.batch_upsert(items, |existing, incoming| {
+                let existing_ts = existing.greeted_at.max(existing.rejected_at.unwrap_or(0));
+                let incoming_ts = incoming.greeted_at.max(incoming.rejected_at.unwrap_or(0));
+                incoming_ts > existing_ts
+                    || (existing.rejected_at.is_none() && incoming.rejected_at.is_some())
+            })
+        }
     }
 
     fn sample_job(id: &str) -> JobDetail {
@@ -816,6 +906,9 @@ mod tests {
             pipeline_stage: None,
             notes: None,
             interview_at: None,
+            recruiter_active_time: None,
+            pre_match_score: None,
+            pre_match_reason: None,
             created_at: "2026-12-01 10:00:00".into(),
             resume_sent_at: None,
             updated_at: "2026-12-01 10:00:00".into(),
@@ -899,6 +992,19 @@ mod tests {
         src.processed_jobs
             .insert(ProcessedJobId { id: "job-2".into() })
             .unwrap();
+        src.company_history
+            .insert(company_history_dao::CompanyHistoryRecord {
+                id: "job-1".into(),
+                canonical_company: "星辰".into(),
+                raw_company_name: "星辰科技有限公司".into(),
+                normalized_title: "rust开发".into(),
+                raw_title: "Rust 开发".into(),
+                job_id: "job-1".into(),
+                platform: "boss".into(),
+                greeted_at: 1_000,
+                rejected_at: Some(2_000),
+            })
+            .unwrap();
 
         let archive_dir = tempfile::tempdir().unwrap();
         let zip_path = archive_dir.path().join("backup.zip");
@@ -909,11 +1015,13 @@ mod tests {
         assert_eq!(manifest.stats.manual_reviews_count, 1);
         assert_eq!(manifest.stats.auto_reply_logs_count, 1);
         assert_eq!(manifest.stats.processed_job_ids_count, 2);
+        assert_eq!(manifest.stats.company_history_count, 1);
 
         let inspected = inspect_data_bundle_inner(&zip_str).unwrap();
         assert_eq!(inspected.stats.manual_reviews_count, 1);
         assert_eq!(inspected.stats.auto_reply_logs_count, 1);
         assert_eq!(inspected.stats.processed_job_ids_count, 2);
+        assert_eq!(inspected.stats.company_history_count, 1);
 
         // Overwrite into destination with stale local items
         let dst_dir = tempfile::tempdir().unwrap();
@@ -926,6 +1034,19 @@ mod tests {
             .unwrap();
         dst.processed_jobs
             .insert(ProcessedJobId { id: "stale".into() })
+            .unwrap();
+        dst.company_history
+            .insert(company_history_dao::CompanyHistoryRecord {
+                id: "stale".into(),
+                canonical_company: "旧司".into(),
+                raw_company_name: "旧司".into(),
+                normalized_title: "旧岗".into(),
+                raw_title: "旧岗".into(),
+                job_id: "stale".into(),
+                platform: "boss".into(),
+                greeted_at: 50,
+                rejected_at: None,
+            })
             .unwrap();
 
         let overwrite_stats = import_bundle_with_ops(
@@ -940,10 +1061,13 @@ mod tests {
         assert_eq!(overwrite_stats.manual_reviews_added, 1);
         assert_eq!(overwrite_stats.auto_reply_logs_added, 1);
         assert_eq!(overwrite_stats.processed_job_ids_added, 2);
+        assert_eq!(overwrite_stats.company_history_added, 1);
         assert_eq!(dst.list_manual_reviews().len(), 1);
         assert_eq!(dst.list_manual_reviews()[0].detail, "备份版本");
         assert_eq!(dst.list_auto_reply_logs().len(), 1);
         assert_eq!(dst.list_processed_jobs().len(), 2);
+        assert_eq!(dst.list_company_history().len(), 1);
+        assert_eq!(dst.list_company_history()[0].rejected_at, Some(2_000));
 
         // Merge into destination with an older review for c-1 + a local-only item
         let merge_dir = tempfile::tempdir().unwrap();
@@ -968,6 +1092,20 @@ mod tests {
             .processed_jobs
             .insert(ProcessedJobId { id: "job-local".into() })
             .unwrap();
+        merge_dst
+            .company_history
+            .insert(company_history_dao::CompanyHistoryRecord {
+                id: "job-1".into(),
+                canonical_company: "星辰".into(),
+                raw_company_name: "星辰科技".into(),
+                normalized_title: "rust开发".into(),
+                raw_title: "Rust 开发".into(),
+                job_id: "job-1".into(),
+                platform: "boss".into(),
+                greeted_at: 1_000,
+                rejected_at: None,
+            })
+            .unwrap();
 
         let merge_stats = import_bundle_with_ops(
             &merge_dst,
@@ -982,6 +1120,9 @@ mod tests {
         assert_eq!(merge_stats.manual_reviews_updated, 1);
         assert_eq!(merge_stats.auto_reply_logs_added, 1);
         assert_eq!(merge_stats.processed_job_ids_added, 1);
+        assert_eq!(merge_stats.company_history_added, 0);
+        assert_eq!(merge_stats.company_history_updated, 1);
+        assert_eq!(merge_dst.list_company_history()[0].rejected_at, Some(2_000));
         assert_eq!(merge_dst.list_manual_reviews().len(), 2);
         assert_eq!(
             merge_dst
@@ -1041,6 +1182,7 @@ mod tests {
         assert_eq!(manifest.stats.manual_reviews_count, 0);
         assert_eq!(manifest.stats.auto_reply_logs_count, 0);
         assert_eq!(manifest.stats.processed_job_ids_count, 0);
+        assert_eq!(manifest.stats.company_history_count, 0);
 
         // Merge preserves existing local manual_review / auto_reply_log / processed_job_ids
         let merge_dir = tempfile::tempdir().unwrap();

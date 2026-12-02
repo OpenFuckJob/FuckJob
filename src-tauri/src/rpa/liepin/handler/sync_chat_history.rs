@@ -407,6 +407,20 @@ pub async fn sync_chat_status_on_page(page: &Page) -> Result<LiepinStatusSyncRes
             let preview = entry.last_message.as_deref().unwrap_or("");
             let is_replied = entry.unread_count > 0 || entry.last_message_received == Some(true);
             let rejected = is_replied && is_explicit_rejection(preview);
+            if rejected {
+                let rejected_ts = if entry.last_message_at > 0 {
+                    entry.last_message_at
+                } else {
+                    chrono::Utc::now().timestamp_millis()
+                };
+                let _ = crate::dao::company_history_dao::mark_rejected(
+                    &local_job.id,
+                    &local_job.company_name,
+                    PLATFORM,
+                    &local_job.title,
+                    rejected_ts,
+                );
+            }
             let invited = is_replied && is_interview_invite(preview);
             if invited {
                 result.interview_detected += 1;
@@ -528,6 +542,9 @@ mod tests {
             pipeline_stage: None,
             notes: None,
             interview_at: None,
+            recruiter_active_time: None,
+            pre_match_score: None,
+            pre_match_reason: None,
             search_query: None,
             greet_mode: None,
             created_at: String::new(),
