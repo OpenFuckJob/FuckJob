@@ -71,12 +71,56 @@
   flex: 1;
 }
 
+.ws-strip-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
 .ws-strip-label {
   display: block;
   font-size: 11.5px;
   font-weight: 500;
   color: var(--of-text-muted);
   line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ws-quota-pill {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  padding: 1px 7px;
+  border-radius: 999px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.ws-quota-pill.is-daily_cap {
+  color: #dc2626;
+  background: rgba(239, 68, 68, 0.12);
+  border: 1px solid rgba(239, 68, 68, 0.28);
+}
+
+.ws-quota-pill.is-cooldown {
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.34);
+}
+
+[data-theme="dark"] .ws-quota-pill.is-daily_cap {
+  color: #fca5a5;
+}
+
+[data-theme="dark"] .ws-quota-pill.is-cooldown {
+  color: #fcd34d;
 }
 
 .ws-strip-value {
@@ -392,6 +436,34 @@
 .ws-queue-item.is-selected {
   background: var(--of-accent-soft);
   border-color: var(--of-accent);
+}
+
+.ws-queue-item.is-paused-auth {
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.06);
+}
+
+.ws-auth-pause-bar {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 8px;
+  margin-top: 2px;
+  border-top: 1px dashed rgba(245, 158, 11, 0.35);
+}
+
+.ws-auth-pause-reason {
+  font-size: 11.5px;
+  color: #b45309;
+  min-width: 0;
+  flex: 1 1 160px;
+}
+
+[data-theme="dark"] .ws-auth-pause-reason {
+  color: #fcd34d;
 }
 
 /* Bottom collapsible log bar */

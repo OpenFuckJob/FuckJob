@@ -36,6 +36,7 @@ pub enum JobTaskState {
     Queued,
     Starting,
     Running,
+    PausedForAuth,
     Stopping,
     Succeeded,
     Failed,
@@ -59,6 +60,8 @@ pub struct JobTaskInfo {
     pub finished_at: Option<String>,
     pub error: Option<String>,
     #[serde(default)]
+    pub auth_pause_reason: Option<String>,
+    #[serde(default)]
     pub profile_id: Option<String>,
     #[serde(default)]
     pub profile_name: Option<String>,
@@ -78,11 +81,56 @@ pub struct JobTaskOverview {
     pub max_parallel_tasks: usize,
 }
 
+struct AuthPauseGate {
+    paused: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl AuthPauseGate {
+    fn new() -> Self {
+        Self {
+            paused: Mutex::new(false),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn set_paused(&self, paused: bool) {
+        let mut guard = self.paused.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = paused;
+        if !paused {
+            self.cv.notify_all();
+        }
+    }
+
+    fn wake(&self) {
+        let mut guard = self.paused.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = false;
+        self.cv.notify_all();
+    }
+
+    fn wait_until_resumed(&self, cancelled: &AtomicBool) -> bool {
+        let mut guard = self.paused.lock().unwrap_or_else(|e| e.into_inner());
+        while *guard {
+            if cancelled.load(Ordering::SeqCst) {
+                return false;
+            }
+            let (next_guard, _) = self
+                .cv
+                .wait_timeout(guard, std::time::Duration::from_millis(250))
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
+        }
+        !cancelled.load(Ordering::SeqCst)
+    }
+}
+
 struct TaskEntry {
     info: JobTaskInfo,
     plan: Option<PeriodicPlan>,
     config: Arc<AppRuntimeConfig>,
+    rotation_configs: Arc<Vec<AppRuntimeConfig>>,
     cancelled: Arc<AtomicBool>,
+    auth_gate: Arc<AuthPauseGate>,
 }
 
 struct SchedulerState {
@@ -104,12 +152,25 @@ impl SchedulerState {
         }
     }
 
+    #[cfg(test)]
     fn enqueue(
         &mut self,
         platform: PlatformKind,
         mode: FlowMode,
         plan: Option<PeriodicPlan>,
         config: Arc<AppRuntimeConfig>,
+        profile: Option<JobTaskProfile>,
+    ) -> Result<JobTaskInfo, String> {
+        self.enqueue_with_rotation(platform, mode, plan, config, Vec::new(), profile)
+    }
+
+    fn enqueue_with_rotation(
+        &mut self,
+        platform: PlatformKind,
+        mode: FlowMode,
+        plan: Option<PeriodicPlan>,
+        config: Arc<AppRuntimeConfig>,
+        rotation_configs: Vec<AppRuntimeConfig>,
         profile: Option<JobTaskProfile>,
     ) -> Result<JobTaskInfo, String> {
         if self.queue.len() >= MAX_QUEUED_TASKS {
@@ -157,6 +218,7 @@ impl SchedulerState {
             started_at: None,
             finished_at: None,
             error: None,
+            auth_pause_reason: None,
             profile_id: profile.as_ref().and_then(|value| value.profile_id.clone()),
             profile_name: profile
                 .as_ref()
@@ -170,7 +232,9 @@ impl SchedulerState {
                 info: info.clone(),
                 plan,
                 config,
+                rotation_configs: Arc::new(rotation_configs),
                 cancelled: Arc::new(AtomicBool::new(false)),
+                auth_gate: Arc::new(AuthPauseGate::new()),
             },
         );
         self.queue.push_back(task_id);
@@ -205,6 +269,7 @@ impl SchedulerState {
             mode: entry.info.mode,
             plan: entry.plan.clone(),
             config: Arc::clone(&entry.config),
+            rotation_configs: Arc::clone(&entry.rotation_configs),
             cancelled: Arc::clone(&entry.cancelled),
         })
     }
@@ -218,18 +283,57 @@ impl SchedulerState {
             JobTaskState::Queued => {
                 entry.cancelled.store(true, Ordering::SeqCst);
                 entry.info.status = JobTaskState::Cancelled;
+                entry.info.auth_pause_reason = None;
                 entry.info.finished_at = Some(timestamp());
+                entry.auth_gate.wake();
                 self.queue.retain(|queued_id| queued_id != task_id);
             }
-            JobTaskState::Starting | JobTaskState::Running => {
+            JobTaskState::Starting | JobTaskState::Running | JobTaskState::PausedForAuth => {
                 entry.cancelled.store(true, Ordering::SeqCst);
                 entry.info.status = JobTaskState::Stopping;
+                entry.info.auth_pause_reason = None;
+                entry.auth_gate.wake();
             }
-            JobTaskState::Stopping => {}
+            JobTaskState::Stopping => {
+                entry.auth_gate.wake();
+            }
             status if status.is_terminal() => return Err("求职任务已结束".to_string()),
             _ => unreachable!("all task states are covered"),
         }
         Ok(())
+    }
+
+    fn pause_for_auth(&mut self, task_id: &str, reason: String) -> bool {
+        let Some(entry) = self.tasks.get_mut(task_id) else {
+            return false;
+        };
+        if entry.cancelled.load(Ordering::SeqCst)
+            || entry.info.status == JobTaskState::Stopping
+            || entry.info.status.is_terminal()
+        {
+            return false;
+        }
+        entry.auth_gate.set_paused(true);
+        entry.info.status = JobTaskState::PausedForAuth;
+        entry.info.auth_pause_reason = Some(reason);
+        true
+    }
+
+    fn resume_auth_paused(&mut self, task_id: &str) -> Result<JobTaskInfo, String> {
+        let entry = self
+            .tasks
+            .get_mut(task_id)
+            .ok_or_else(|| "求职任务不存在".to_string())?;
+        if entry.info.status != JobTaskState::PausedForAuth {
+            return Err("该任务当前未处于等待重新登录状态".to_string());
+        }
+        if entry.cancelled.load(Ordering::SeqCst) {
+            return Err("求职任务正在停止，无法恢复".to_string());
+        }
+        entry.info.status = JobTaskState::Running;
+        entry.info.auth_pause_reason = None;
+        entry.auth_gate.wake();
+        Ok(entry.info.clone())
     }
 
     fn mark_running(&mut self, task_id: &str) {
@@ -239,6 +343,7 @@ impl SchedulerState {
             } else {
                 entry.info.status = JobTaskState::Running;
             }
+            entry.info.auth_pause_reason = None;
         }
     }
 
@@ -248,6 +353,8 @@ impl SchedulerState {
         };
         let platform = entry.info.platform;
         let cancelled = entry.cancelled.load(Ordering::SeqCst);
+        entry.info.auth_pause_reason = None;
+        entry.auth_gate.wake();
         entry.info.finished_at = Some(timestamp());
         match (cancelled, result) {
             (true, _) => {
@@ -315,6 +422,7 @@ struct WorkerInput {
     mode: FlowMode,
     plan: Option<PeriodicPlan>,
     config: Arc<AppRuntimeConfig>,
+    rotation_configs: Arc<Vec<AppRuntimeConfig>>,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -345,10 +453,29 @@ impl TaskManager {
         config: AppRuntimeConfig,
         profile: Option<JobTaskProfile>,
     ) -> Result<JobTaskInfo, String> {
+        self.submit_with_rotation(platform, mode, plan, config, Vec::new(), profile)
+    }
+
+    pub fn submit_with_rotation(
+        &self,
+        platform: PlatformKind,
+        mode: FlowMode,
+        plan: Option<PeriodicPlan>,
+        config: AppRuntimeConfig,
+        rotation_configs: Vec<AppRuntimeConfig>,
+        profile: Option<JobTaskProfile>,
+    ) -> Result<JobTaskInfo, String> {
         let max_parallel_tasks = config.browser_config.max_parallel_tasks;
         let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         state.max_parallel_tasks = normalize_parallelism(max_parallel_tasks);
-        let info = state.enqueue(platform, mode, plan, Arc::new(config), profile)?;
+        let info = state.enqueue_with_rotation(
+            platform,
+            mode,
+            plan,
+            Arc::new(config),
+            rotation_configs,
+            profile,
+        )?;
         self.inner.wake_scheduler.notify_one();
         Ok(info)
     }
@@ -389,6 +516,45 @@ impl TaskManager {
         self.inner.wake_scheduler.notify_one();
         Ok(stopped)
     }
+
+    pub fn resume_auth_paused(&self, task_id: &str) -> Result<JobTaskInfo, String> {
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.resume_auth_paused(task_id)
+    }
+
+    pub(crate) fn pause_for_auth(&self, task_id: &str, reason: String) -> bool {
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.pause_for_auth(task_id, reason)
+    }
+
+    pub(crate) fn wait_while_auth_paused(&self, task_id: &str) -> bool {
+        let pair = {
+            let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            state
+                .tasks
+                .get(task_id)
+                .map(|entry| (Arc::clone(&entry.auth_gate), Arc::clone(&entry.cancelled)))
+        };
+        let Some((gate, cancelled)) = pair else {
+            return !run_flow::is_job_task_stop_requested();
+        };
+        gate.wait_until_resumed(&cancelled)
+    }
+}
+
+/// 将当前 worker 对应的任务置为等待重新登录（`PausedForAuth`）状态。
+pub fn pause_current_for_auth(reason: impl Into<String>) {
+    if let Some(task_id) = run_flow::current_job_task_id() {
+        JOB_TASK_MANAGER.pause_for_auth(&task_id, reason.into());
+    }
+}
+
+/// 阻塞当前 worker，直到用户点击恢复（返回 `true`）或任务被停止取消（返回 `false`）。
+pub fn wait_while_current_auth_paused() -> bool {
+    let Some(task_id) = run_flow::current_job_task_id() else {
+        return !run_flow::is_job_task_stop_requested();
+    };
+    JOB_TASK_MANAGER.wait_while_auth_paused(&task_id)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -484,11 +650,12 @@ fn spawn_worker(inner: Arc<TaskManagerInner>, worker: WorkerInput) {
                     .enable_all()
                     .build()
                 {
-                    Ok(runtime) => runtime.block_on(run_flow::execute_rpa_flow(
+                    Ok(runtime) => runtime.block_on(run_flow::execute_rpa_flow_with_rotation(
                         worker.platform,
                         worker.mode,
                         worker.plan.clone(),
                         &worker.config,
+                        &worker.rotation_configs,
                     )),
                     Err(error) => Err(anyhow::anyhow!("创建任务运行时失败: {error}")),
                 }
@@ -535,6 +702,7 @@ mod tests {
     use super::*;
     use crate::config::default_app_config;
 
+    #[cfg(test)]
     fn enqueue(state: &mut SchedulerState, platform: PlatformKind) -> JobTaskInfo {
         state
             .enqueue(
@@ -819,5 +987,116 @@ mod tests {
         assert_eq!(state.running_count, 0);
         assert!(!state.running_by_platform.contains_key(&PlatformKind::Boss));
         assert_eq!(state.take_next_runnable().unwrap().task_id, second_id);
+    }
+
+    #[test]
+    fn paused_for_auth_state_serializes_as_snake_case() {
+        let serialized = serde_json::to_string(&JobTaskState::PausedForAuth).unwrap();
+        assert_eq!(serialized, "\"paused_for_auth\"");
+    }
+
+    #[test]
+    fn pause_for_auth_and_resume_wakes_worker_cleanly_while_holding_platform_lock() {
+        let inner = Arc::new(TaskManagerInner {
+            state: Mutex::new(SchedulerState::new(2)),
+            wake_scheduler: Condvar::new(),
+        });
+        let manager = TaskManager {
+            inner: Arc::clone(&inner),
+        };
+        let task_id = {
+            let mut state = inner.state.lock().unwrap();
+            let info = state
+                .enqueue(
+                    PlatformKind::Boss,
+                    FlowMode::PeriodicJobHunting,
+                    Some(PeriodicPlan::every(30)),
+                    Arc::new(default_app_config()),
+                    None,
+                )
+                .unwrap();
+            let worker = state.take_next_runnable().unwrap();
+            state.mark_running(&worker.task_id);
+            info.task_id
+        };
+
+        assert!(manager.pause_for_auth(&task_id, "登录态已失效，请重新扫码".into()));
+
+        // PausedForAuth 仍占用平台锁，同平台不能再开第二个长驻任务
+        {
+            let mut state = inner.state.lock().unwrap();
+            let entry = &state.tasks[&task_id];
+            assert_eq!(entry.info.status, JobTaskState::PausedForAuth);
+            assert_eq!(
+                entry.info.auth_pause_reason.as_deref(),
+                Some("登录态已失效，请重新扫码")
+            );
+            assert!(state
+                .enqueue(
+                    PlatformKind::Boss,
+                    FlowMode::PeriodicJobHunting,
+                    Some(PeriodicPlan::every(30)),
+                    Arc::new(default_app_config()),
+                    None,
+                )
+                .is_err());
+        }
+
+        let wait_inner = Arc::clone(&inner);
+        let wait_task_id = task_id.clone();
+        let handle = thread::spawn(move || {
+            let worker_mgr = TaskManager { inner: wait_inner };
+            worker_mgr.wait_while_auth_paused(&wait_task_id)
+        });
+
+        thread::sleep(std::time::Duration::from_millis(30));
+        let resumed = manager.resume_auth_paused(&task_id).unwrap();
+        assert_eq!(resumed.status, JobTaskState::Running);
+        assert_eq!(resumed.auth_pause_reason, None);
+        assert!(handle.join().unwrap(), "恢复后应返回 true");
+    }
+
+    #[test]
+    fn stopping_auth_paused_task_wakes_worker_immediately_and_cancels() {
+        let inner = Arc::new(TaskManagerInner {
+            state: Mutex::new(SchedulerState::new(2)),
+            wake_scheduler: Condvar::new(),
+        });
+        let manager = TaskManager {
+            inner: Arc::clone(&inner),
+        };
+        let task_id = {
+            let mut state = inner.state.lock().unwrap();
+            let info = state
+                .enqueue(
+                    PlatformKind::Liepin,
+                    FlowMode::PollingReply,
+                    None,
+                    Arc::new(default_app_config()),
+                    None,
+                )
+                .unwrap();
+            let worker = state.take_next_runnable().unwrap();
+            state.mark_running(&worker.task_id);
+            info.task_id
+        };
+
+        assert!(manager.pause_for_auth(&task_id, "需要重新登录".into()));
+
+        let wait_inner = Arc::clone(&inner);
+        let wait_task_id = task_id.clone();
+        let handle = thread::spawn(move || {
+            let worker_mgr = TaskManager { inner: wait_inner };
+            worker_mgr.wait_while_auth_paused(&wait_task_id)
+        });
+
+        thread::sleep(std::time::Duration::from_millis(30));
+        manager.stop(&task_id).unwrap();
+        assert!(!handle.join().unwrap(), "停止后应返回 false");
+
+        let mut state = inner.state.lock().unwrap();
+        state.finish(&task_id, Ok(()));
+        assert_eq!(state.tasks[&task_id].info.status, JobTaskState::Cancelled);
+        assert_eq!(state.tasks[&task_id].info.auth_pause_reason, None);
     }
 }

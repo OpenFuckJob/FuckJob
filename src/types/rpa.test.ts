@@ -3,6 +3,7 @@ import type { JobTaskInfo, JobTaskState, PlatformKind } from "./rpa";
 import {
   buildPeriodicPlan,
   countJobTasks,
+  countPausedAuthTasks,
   describePeriodicDelivery,
   describePeriodicPlan,
   formatMinuteOfDay,
@@ -37,7 +38,7 @@ function task(
 }
 
 describe("job task overview helpers", () => {
-  it.each(["queued", "starting", "running", "stopping"] as const)(
+  it.each(["queued", "starting", "running", "paused_for_auth", "stopping"] as const)(
     "treats %s as active",
     (status) => expect(isActiveJobTask(task("active", "boss", status))).toBe(true),
   );
@@ -65,6 +66,18 @@ describe("job task overview helpers", () => {
     ]);
 
     expect(counts).toEqual({ active: 2, running: 1, queued: 1 });
+  });
+
+  it("counts paused_for_auth as active and tracks paused auth count separately", () => {
+    const tasks = [
+      task("boss-paused", "boss", "paused_for_auth"),
+      task("liepin-running", "liepin", "running"),
+      task("old-done", "boss", "succeeded"),
+    ];
+
+    expect(countJobTasks(tasks)).toEqual({ active: 2, running: 1, queued: 0 });
+    expect(countPausedAuthTasks(tasks)).toBe(1);
+    expect(getActiveTaskForPlatform(tasks, "boss")?.task_id).toBe("boss-paused");
   });
 });
 
@@ -166,6 +179,17 @@ describe("periodic delivery plan", () => {
   // 后端只带间隔的旧计划照样要能显示，不能因为缺字段就渲染出 undefined
   it("summarises a plan that only carries an interval", () => {
     expect(describePeriodicPlan({ interval_minutes: 45 })).toBe("每 45 分钟一轮");
+  });
+
+  it("carries deduplicated profile_ids and summarizes multi-profile rotation", () => {
+    const plan = buildPeriodicPlan(
+      DEFAULT_PERIODIC_DELIVERY_CONFIG,
+      new Date("2026-08-19T10:00:00+08:00"),
+      ["frontend", "fullstack", "frontend", "  "],
+    );
+
+    expect(plan.profile_ids).toEqual(["frontend", "fullstack"]);
+    expect(describePeriodicPlan(plan)).toContain("轮转 2 个方案");
   });
 });
 

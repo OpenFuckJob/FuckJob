@@ -24,12 +24,42 @@ use uuid::Uuid;
 
 use crate::config::{self, BrowserConfig};
 
-static RETAINED_TASK_TABS: Lazy<Mutex<std::collections::HashSet<String>>> =
-    Lazy::new(|| Mutex::new(std::collections::HashSet::new()));
+const MAX_RETAINED_TASK_TABS: usize = 64;
+
+#[derive(Default)]
+struct RetainedTabRegistry {
+    ids: std::collections::HashSet<String>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl RetainedTabRegistry {
+    fn insert(&mut self, id: String) {
+        if self.ids.insert(id.clone()) {
+            self.order.push_back(id);
+            while self.order.len() > MAX_RETAINED_TASK_TABS {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.ids.remove(&oldest);
+                }
+            }
+        }
+    }
+
+    fn filter_to_close<T>(&mut self, tabs: Vec<T>, key: impl Fn(&T) -> String) -> Vec<T> {
+        let remaining = tabs_to_close(tabs, &mut self.ids, key);
+        self.order.retain(|id| self.ids.contains(id));
+        remaining
+    }
+}
+
+static RETAINED_TASK_TABS: Lazy<Mutex<RetainedTabRegistry>> =
+    Lazy::new(|| Mutex::new(RetainedTabRegistry::default()));
 
 /// Keep a verification page open after its task exits so it can be handled in Chrome.
 pub fn retain_task_tab(page: &Page) -> Result<()> {
-    RETAINED_TASK_TABS.lock().map_err(|error|anyhow!("保留任务页面失败: {error}"))?.insert(page.tab_id().to_owned());
+    RETAINED_TASK_TABS
+        .lock()
+        .map_err(|error| anyhow!("保留任务页面失败: {error}"))?
+        .insert(page.tab_id().to_owned());
     Ok(())
 }
 
@@ -166,7 +196,7 @@ const DEFAULT_RPA_DEBUG_PORT: u16 = 9876;
 /// 工具的默认监听端口，固定单端口会让本应用在这些环境里完全无法启动浏览器。
 const FALLBACK_RPA_DEBUG_PORT_COUNT: u16 = 4;
 const BROWSER_START_ATTEMPTS: usize = 3;
-const CDP_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
+const CDP_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 /// 探测响应的读取上限。非 CDP 服务（如管理后台）可能返回很大的 HTML 页面，
 /// 判定所需的信息只在头部，读满即可停止。
 const CDP_PROBE_MAX_BYTES: usize = 16 * 1024;
@@ -264,9 +294,11 @@ impl TaskBrowserLease {
             .lock()
             .map_err(|e| anyhow!("获取任务标签页锁失败: {}", e))?
             .drain();
-        let tabs={
-            let mut retained=RETAINED_TASK_TABS.lock().map_err(|error|anyhow!("保留任务页面失败: {error}"))?;
-            tabs_to_close(tabs,&mut retained,|page|page.tab_id().to_owned())
+        let tabs = {
+            let mut retained = RETAINED_TASK_TABS
+                .lock()
+                .map_err(|error| anyhow!("保留任务页面失败: {error}"))?;
+            retained.filter_to_close(tabs, |page| page.tab_id().to_owned())
         };
         close_task_owned_tabs(tabs)
     }
@@ -369,25 +401,39 @@ pub fn init_browser_session(config: &BrowserConfig) -> Result<()> {
     Ok(())
 }
 
-/// 向调试端口发起一次 `GET /json/version`，返回原始响应字节。
+enum CdpFetchOutcome {
+    Unreachable,
+    Response(Vec<u8>),
+    ReadTimedOut(Vec<u8>),
+}
+
+/// 向调试端口发起一次 `GET /json/version`，区分连接失败、正常返回与读超时。
 ///
 /// 这里不复用 `ChromiumPage::connect`：探测失败是正常分支而非异常，走 CDP 客户端
 /// 会额外承担建立 WebSocket 的开销与噪音日志。CDP 的 HTTP 端点是明文 HTTP/1.1，
 /// 手写请求即可，也避免为一次探活引入 HTTP 客户端依赖。
-fn fetch_cdp_version_response(port: u16) -> Option<Vec<u8>> {
+fn fetch_cdp_version_outcome(port: u16) -> CdpFetchOutcome {
     let address = SocketAddr::from(([127, 0, 0, 1], port));
-    let mut stream = TcpStream::connect_timeout(&address, CDP_PROBE_TIMEOUT).ok()?;
-    stream.set_read_timeout(Some(CDP_PROBE_TIMEOUT)).ok()?;
-    stream.set_write_timeout(Some(CDP_PROBE_TIMEOUT)).ok()?;
+    let Ok(mut stream) = TcpStream::connect_timeout(&address, CDP_PROBE_TIMEOUT) else {
+        return CdpFetchOutcome::Unreachable;
+    };
+    if stream.set_read_timeout(Some(CDP_PROBE_TIMEOUT)).is_err()
+        || stream.set_write_timeout(Some(CDP_PROBE_TIMEOUT)).is_err()
+    {
+        return CdpFetchOutcome::Unreachable;
+    }
 
     // Chrome 会校验 Host 头必须是 IP 或 localhost，这里固定用回环地址。
     let request = format!(
         "GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
     );
-    stream.write_all(request.as_bytes()).ok()?;
+    if stream.write_all(request.as_bytes()).is_err() {
+        return CdpFetchOutcome::Unreachable;
+    }
 
     let mut response = Vec::new();
     let mut chunk = [0u8; 4096];
+    let mut timed_out = false;
     loop {
         match stream.read(&mut chunk) {
             Ok(0) => break,
@@ -397,12 +443,33 @@ fn fetch_cdp_version_response(port: u16) -> Option<Vec<u8>> {
                     break;
                 }
             }
-            // 读超时或连接被对端重置时，已读到的部分同样足够判定。
-            Err(_) => break,
+            Err(err) => {
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) {
+                    timed_out = true;
+                }
+                // 读超时或连接被对端重置时，已读到的部分同样足够判定。
+                break;
+            }
         }
     }
 
-    Some(response)
+    if timed_out {
+        CdpFetchOutcome::ReadTimedOut(response)
+    } else {
+        CdpFetchOutcome::Response(response)
+    }
+}
+
+fn fetch_cdp_version_response(port: u16) -> Option<Vec<u8>> {
+    match fetch_cdp_version_outcome(port) {
+        CdpFetchOutcome::Unreachable => None,
+        CdpFetchOutcome::Response(response) | CdpFetchOutcome::ReadTimedOut(response) => {
+            Some(response)
+        }
+    }
 }
 
 /// 判断响应是否来自 Chrome 的 CDP 端点。
@@ -471,10 +538,65 @@ fn connect_browser_cdp(port: u16) -> Result<CdpClient> {
 }
 
 fn probe_debug_port(port: u16) -> DebugPortProbe {
-    match fetch_cdp_version_response(port) {
-        None => DebugPortProbe::Free,
-        Some(response) if is_cdp_version_response(&response) => DebugPortProbe::Cdp,
-        Some(_) => DebugPortProbe::Occupied,
+    match fetch_cdp_version_outcome(port) {
+        CdpFetchOutcome::Unreachable => DebugPortProbe::Free,
+        CdpFetchOutcome::Response(response) => {
+            if is_cdp_version_response(&response) {
+                DebugPortProbe::Cdp
+            } else {
+                DebugPortProbe::Occupied
+            }
+        }
+        CdpFetchOutcome::ReadTimedOut(response) => {
+            if is_cdp_version_response(&response) {
+                return DebugPortProbe::Cdp;
+            }
+            // Chrome 短暂高负载时单次读取可能超时，重试一次后再判定为非 CDP 占用
+            std::thread::sleep(Duration::from_millis(150));
+            match fetch_cdp_version_outcome(port) {
+                CdpFetchOutcome::Unreachable => DebugPortProbe::Free,
+                CdpFetchOutcome::Response(retry) | CdpFetchOutcome::ReadTimedOut(retry) => {
+                    if is_cdp_version_response(&retry) {
+                        DebugPortProbe::Cdp
+                    } else {
+                        DebugPortProbe::Occupied
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+    #[cfg(windows)]
+    {
+        Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .is_ok_and(|output| {
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains(&pid.to_string())
+            })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        false
     }
 }
 
@@ -685,7 +807,35 @@ fn create_browser(config: &BrowserConfig) -> Result<ChromiumPage> {
         }
     }
 
-    // 3. 没有可复用的 CDP 实例时，由应用直接启动并记录 PID。不能交给
+    // 3. 在拉起新 Chrome 之前，先确认同 user_data_dir 的托管进程是否仍然存活。
+    // 若仍存活，说明调试端口可能短暂未就绪，等待并重探原端口而不是重复拉起第二个 Chrome。
+    if let Some(record) = managed_record
+        .as_ref()
+        .filter(|record| record.user_data_dir == config.user_data_dir && is_process_alive(record.pid))
+    {
+        for _ in 0..6 {
+            std::thread::sleep(Duration::from_millis(500));
+            if is_cdp_port_active(record.port) {
+                let browser = connect_to_browser(record.port)?;
+                if let Ok(mut guard) = ACTIVE_DEBUG_PORT.write() {
+                    *guard = Some(record.port);
+                }
+                return Ok(browser);
+            }
+            if !is_process_alive(record.pid) {
+                break;
+            }
+        }
+        if is_process_alive(record.pid) {
+            return Err(anyhow!(
+                "检测到已有托管浏览器进程（PID {}，端口 {}）正在使用当前用户数据目录，但调试端口暂未响应；已拒绝启动第二个浏览器以保护个人资料",
+                record.pid,
+                record.port
+            ));
+        }
+    }
+
+    // 4. 没有可复用的 CDP 实例时，由应用直接启动并记录 PID。不能交给
     // rust_drission::ChromiumPage::new()，它会删除 profile 锁文件。
     let target_port = launch_port.ok_or_else(|| {
         anyhow!(
@@ -769,6 +919,7 @@ where
         Ok(browser) => browser,
         Err(error) => {
             ACTIVE_TASK_BROWSER_LEASES.fetch_sub(1, Ordering::AcqRel);
+            invalidate_browser_session_if_disconnected(&error);
             return Err(error);
         }
     };
@@ -776,6 +927,7 @@ where
         Ok(tab) => tab,
         Err(error) => {
             ACTIVE_TASK_BROWSER_LEASES.fetch_sub(1, Ordering::AcqRel);
+            invalidate_browser_session_if_disconnected(&error);
             return Err(error);
         }
     };
@@ -789,6 +941,9 @@ where
         counted_active: true,
     };
     let result = op(lease.browser(), lease.tab()).await;
+    if let Err(ref err) = result {
+        invalidate_browser_session_if_disconnected(err);
+    }
     // Closing a tab after its renderer/browser has already exited is benign
     // for task cleanup. Never turn an otherwise successful RPA task into a
     // failure solely because best-effort teardown could not close a dead tab.
@@ -814,7 +969,7 @@ fn ensure_managed_browser_for_task(config: &BrowserConfig) -> Result<u16> {
 }
 
 fn close_task_owned_tabs(tabs: Vec<Page>) -> Result<()> {
-    close_owned_items(tabs, |tab| tab.close().map_err(anyhow::Error::from))
+    close_owned_items(tabs, |tab| close_task_target(&tab))
 }
 
 /// Close every owned resource even when one close fails. Returning the first
@@ -1025,6 +1180,86 @@ pub fn new_stealth_tab(browser: &ChromiumPage) -> Result<Page> {
     Ok(tab)
 }
 
+/// RAII 标签页守卫：离开作用域时自动通过 `close_task_target` 关闭标签页，
+/// 除非调用方显式调用 [`Self::retain`]（例如保留安全验证页面供人工处理）。
+pub struct ScopedTab {
+    page: Option<Page>,
+    retained: bool,
+}
+
+impl ScopedTab {
+    pub fn new(page: Page) -> Self {
+        Self {
+            page: Some(page),
+            retained: false,
+        }
+    }
+
+    pub fn page(&self) -> &Page {
+        self.page
+            .as_ref()
+            .expect("ScopedTab page is always present before drop")
+    }
+
+    pub fn retain(&mut self) {
+        self.retained = true;
+        if let Some(ref page) = self.page {
+            let _ = retain_task_tab(page);
+        }
+    }
+}
+
+impl Drop for ScopedTab {
+    fn drop(&mut self) {
+        if !self.retained {
+            if let Some(page) = self.page.take() {
+                let _ = close_task_target(&page);
+            }
+        }
+    }
+}
+
+/// 带有限次重试的页面导航，缓解瞬时网络抖动或渲染器短时未响应。
+/// 遇到浏览器断连或任务已请求停止时立即退出，不盲目重试。
+pub fn navigate_with_retry(page: &Page, url: &str, attempts: usize) -> Result<()> {
+    retry_navigation(
+        attempts,
+        || page.get(url).map(|_| ()).map_err(anyhow::Error::from),
+        crate::rpa::run_flow::is_job_task_stop_requested,
+        |delay| std::thread::sleep(delay),
+    )
+}
+
+fn retry_navigation<Op, Stop, Sleep>(
+    attempts: usize,
+    mut op: Op,
+    stop_requested: Stop,
+    mut sleep: Sleep,
+) -> Result<()>
+where
+    Op: FnMut() -> Result<()>,
+    Stop: Fn() -> bool,
+    Sleep: FnMut(Duration),
+{
+    let total = attempts.max(1);
+    for attempt in 1..=total {
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if attempt >= total || is_browser_disconnected_error(&err) || stop_requested() {
+                    return Err(err);
+                }
+                let backoff_secs = (attempt as u64).min(2);
+                sleep(Duration::from_secs(backoff_secs));
+                if stop_requested() {
+                    return Err(err);
+                }
+            }
+        }
+    }
+    unreachable!("total is at least 1")
+}
+
 // 开启一个tab 执行op后 关闭tab
 pub async fn with_new_tab<T, F>(op: F) -> Result<T>
 where
@@ -1043,12 +1278,26 @@ where
     };
 
     let result = op(&tab).await;
-    let close_result = tab.close();
+    if let Err(ref err) = result {
+        invalidate_browser_session_if_disconnected(err);
+    }
+    let close_result = close_task_target(&tab);
 
     match (result, close_result) {
         (Ok(value), Ok(())) => Ok(value),
         (Err(err), _) => Err(err),
-        (Ok(_), Err(err)) => Err(err.into()),
+        (Ok(_), Err(err)) => Err(err),
+    }
+}
+
+fn invalidate_browser_session_if_disconnected(error: &anyhow::Error) {
+    if !is_browser_disconnected_error(error) {
+        return;
+    }
+    if let Ok(mut session) = BROWSER_SESSION.write() {
+        if matches!(&*session, BrowserSession::Ready(_)) {
+            *session = BrowserSession::Empty;
+        }
     }
 }
 
@@ -1410,5 +1659,76 @@ mod tests {
         let close=tabs_to_close(vec!["finished","verification"],&mut retained,|tab|(*tab).to_owned());
         assert_eq!(close,vec!["finished"]);
         assert_eq!(retained,std::collections::HashSet::from(["other-worker".to_owned()]));
+    }
+
+    #[test]
+    fn retained_tab_registry_caps_size_and_evicts_oldest() {
+        let mut registry = RetainedTabRegistry::default();
+        for idx in 0..(MAX_RETAINED_TASK_TABS + 5) {
+            registry.insert(format!("tab-{idx}"));
+        }
+        assert_eq!(registry.ids.len(), MAX_RETAINED_TASK_TABS);
+        assert!(!registry.ids.contains("tab-0"));
+        assert!(!registry.ids.contains("tab-4"));
+        assert!(registry.ids.contains("tab-5"));
+        assert!(registry
+            .ids
+            .contains(&format!("tab-{}", MAX_RETAINED_TASK_TABS + 4)));
+    }
+
+    #[test]
+    fn retry_navigation_retries_transient_errors_with_backoff_and_stops_on_disconnect() {
+        let mut attempts = 0usize;
+        let mut sleeps = Vec::new();
+        retry_navigation(
+            3,
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(anyhow!("navigation timeout"))
+                } else {
+                    Ok(())
+                }
+            },
+            || false,
+            |delay| sleeps.push(delay),
+        )
+        .unwrap();
+        assert_eq!(attempts, 3);
+        assert_eq!(sleeps, vec![Duration::from_secs(1), Duration::from_secs(2)]);
+
+        let mut disconnect_attempts = 0usize;
+        let err = retry_navigation(
+            3,
+            || {
+                disconnect_attempts += 1;
+                Err(anyhow!("Connection closed"))
+            },
+            || false,
+            |_| panic!("断连错误不应重试睡眠"),
+        )
+        .unwrap_err();
+        assert_eq!(disconnect_attempts, 1);
+        assert!(is_browser_disconnected_error(&err));
+
+        let mut stop_attempts = 0usize;
+        let err = retry_navigation(
+            3,
+            || {
+                stop_attempts += 1;
+                Err(anyhow!("temporary timeout"))
+            },
+            || true,
+            |_| panic!("停止请求已发出时不应重试睡眠"),
+        )
+        .unwrap_err();
+        assert_eq!(stop_attempts, 1);
+        assert!(err.to_string().contains("temporary timeout"));
+    }
+
+    #[test]
+    fn is_process_alive_distinguishes_zero_and_current_process() {
+        assert!(!is_process_alive(0));
+        assert!(is_process_alive(std::process::id()));
     }
 }

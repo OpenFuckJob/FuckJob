@@ -42,6 +42,7 @@ fn default_job_filter_config() -> JobFilterConfig {
     JobFilterConfig {
         query: Some("Rust 工程师".to_string()),
         city: None,
+        cities: Vec::new(),
         job_type: 0,
         salary: 0,
         experience: Vec::new(),
@@ -136,6 +137,7 @@ pub fn default_app_config() -> AppRuntimeConfig {
         periodic_delivery_config: PeriodicDeliveryConfig::default(),
         humanize_config: HumanizeConfig::default(),
         notification_config: NotificationConfig::default(),
+        global_company_blacklist: Vec::new(),
         browser_config: default_browser_config(),
         resume_config,
     }
@@ -724,6 +726,10 @@ pub struct AppRuntimeConfig {
     #[serde(default)]
     pub notification_config: NotificationConfig,
 
+    /// 跨求职方案与跨平台生效的全局公司屏蔽名单（子串匹配，不区分大小写）
+    #[serde(default)]
+    pub global_company_blacklist: Vec<String>,
+
     /// 浏览器运行配置
     #[serde(default = "default_browser_config")]
     pub browser_config: BrowserConfig,
@@ -821,6 +827,7 @@ pub fn resolve_job_profile(
     snapshot.greet_config = profile.greet_config;
     snapshot.replay_config = profile.replay_config;
     snapshot.analysis_config = profile.analysis_config;
+    snapshot.global_company_blacklist = config.global_company_blacklist.clone();
     snapshot.active_job_profile = Some(active);
 
     Ok(ResolvedJobProfile {
@@ -1187,6 +1194,9 @@ pub struct JobFilterConfig {
     pub query: Option<String>,
     /// 目标城市
     pub city: Option<i64>,
+    /// 多城市目标列表（为空时回退到单城市 `city`）
+    #[serde(default)]
+    pub cities: Vec<i64>,
 
     /// 求职类型 jobType
     pub job_type: i64,
@@ -1248,6 +1258,48 @@ pub struct JobFilterConfig {
 
     /// 正则筛选规则
     pub regex_rules: Vec<RegexRule>,
+}
+
+impl JobFilterConfig {
+    /// 将逗号、顿号、分号或换行分隔的多关键词拆分为去重后的查询列表（保留原顺序，大小写不敏感去重）。
+    pub fn split_search_queries(raw: Option<&str>) -> Vec<String> {
+        let Some(raw) = raw else {
+            return Vec::new();
+        };
+        let mut seen = HashSet::new();
+        let mut queries = Vec::new();
+        for part in raw.split(|ch| matches!(ch, ',' | '，' | '、' | ';' | '；' | '\n')) {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if seen.insert(trimmed.to_lowercase()) {
+                queries.push(trimmed.to_string());
+            }
+        }
+        queries
+    }
+
+    pub fn effective_queries(&self) -> Vec<String> {
+        Self::split_search_queries(self.query.as_deref())
+    }
+
+    pub fn effective_cities(&self) -> Vec<Option<i64>> {
+        if !self.cities.is_empty() {
+            let mut seen = HashSet::new();
+            let deduped: Vec<Option<i64>> = self
+                .cities
+                .iter()
+                .copied()
+                .filter(|c| *c > 0 && seen.insert(*c))
+                .map(Some)
+                .collect();
+            if !deduped.is_empty() {
+                return deduped;
+            }
+        }
+        vec![self.city]
+    }
 }
 
 // ================================
@@ -2111,7 +2163,9 @@ mod tests {
         config.notification_config.enabled = true;
         config.notification_config.provider = NotificationProvider::Wecom;
         config.notification_config.webhook_url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test".to_string();
+        config.global_company_blacklist = vec!["某外包公司".to_string()];
         config.job_profiles[0].job_filter_config.query = Some("Rust 后端".to_string());
+        config.job_profiles[0].job_filter_config.cities = vec![101010100, 101020100];
         config.job_profiles[0].job_filter_config.min_salary_k = Some(20);
         config.job_profiles[0].job_filter_config.max_salary_span_ratio = Some(2.0);
         config.job_profiles[0].job_filter_config.exclude_negotiable = true;
@@ -3396,5 +3450,101 @@ job_profiles: []
         let result = parse_resume_pdf_inner("/tmp/resume.txt");
         assert!(result.is_err());
         assert_eq!(result.unwrap_err(), "请选择 PDF 格式的简历文件");
+    }
+
+    #[test]
+    fn split_search_queries_handles_all_delimiters_and_deduplicates_case_insensitively() {
+        assert!(JobFilterConfig::split_search_queries(None).is_empty());
+        assert!(JobFilterConfig::split_search_queries(Some("  , ，、;；\n ")).is_empty());
+
+        let queries = JobFilterConfig::split_search_queries(Some(
+            " Rust 工程师 , go 后端，AI Agent、rust 工程师;Python；GO 后端\n前端开发 ",
+        ));
+        assert_eq!(
+            queries,
+            vec!["Rust 工程师", "go 后端", "AI Agent", "Python", "前端开发"]
+        );
+
+        let mut filter = default_job_filter_config();
+        filter.query = Some("Rust, Go".to_string());
+        assert_eq!(filter.effective_queries(), vec!["Rust", "Go"]);
+    }
+
+    #[test]
+    fn effective_cities_deduplicates_positive_entries_and_falls_back_to_single_city() {
+        let mut filter = default_job_filter_config();
+        filter.city = Some(101020100);
+        filter.cities = Vec::new();
+        assert_eq!(filter.effective_cities(), vec![Some(101020100)]);
+
+        filter.cities = vec![0, -1, 101010100, 101020100, 101010100];
+        assert_eq!(
+            filter.effective_cities(),
+            vec![Some(101010100), Some(101020100)]
+        );
+
+        filter.cities = vec![0, -5];
+        assert_eq!(filter.effective_cities(), vec![Some(101020100)]);
+    }
+
+    #[test]
+    fn legacy_yaml_without_cities_or_global_company_blacklist_deserializes_to_empty() {
+        let yaml = r#"
+schema_version: 3
+default_job_profile_id: default
+job_profiles:
+  - id: default
+    name: 默认求职方案
+    job_filter_config:
+      query: Rust 工程师
+      city: 101020100
+      job_type: 0
+      salary: 0
+      experience: []
+      dgree: []
+      industry: []
+      scale: []
+      stage: []
+      keywords: []
+      exclude_keywords: []
+      company_keywords: []
+      company_exclude_keywords: []
+      regex_rules: []
+    resume_config:
+      resume_path: null
+      resume_content: null
+    greet_config:
+      enable_llm: false
+      reply_prompt: null
+      default_template: []
+    replay_config:
+      enable_template_reply: false
+      templates: []
+      enable_llm: false
+      reply_prompt: null
+"#;
+        let parsed = parse_config_content(yaml).expect("缺少新字段的旧配置必须可反序列化");
+        assert!(parsed.global_company_blacklist.is_empty());
+        assert!(parsed.job_filter_config.cities.is_empty());
+        assert_eq!(
+            parsed.job_filter_config.effective_cities(),
+            vec![Some(101020100)]
+        );
+    }
+
+    #[test]
+    fn resolve_job_profile_preserves_global_company_blacklist() {
+        let mut config = default_app_config();
+        config.global_company_blacklist = vec!["某外包".to_string(), "BlacklistCorp".to_string()];
+        let mut second = config.job_profiles[0].clone();
+        second.id = "go-backend".to_string();
+        second.name = "Go 后端".to_string();
+        config.job_profiles.push(second);
+
+        let resolved = resolve_job_profile(&config, Some("go-backend")).unwrap();
+        assert_eq!(
+            resolved.config.global_company_blacklist,
+            vec!["某外包".to_string(), "BlacklistCorp".to_string()]
+        );
     }
 }

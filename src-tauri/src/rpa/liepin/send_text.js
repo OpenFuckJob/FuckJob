@@ -2,10 +2,12 @@ const CHAT_CONTAINER_SELECTOR = ".im-ui-msg-list-content";
 const INPUT_SELECTOR = "textarea, input[type='text'], [contenteditable='true']";
 const SEND_BUTTON_SELECTOR = ".ant-im-btn, button.im-ui-basic-send-btn, button.ant-im-btn-primary";
 const MODAL_SELECTOR = "[role='dialog'], .ant-modal";
+const TOAST_SELECTOR = ".ant-message, .ant-message-notice, .ant-notification-notice, [role='alert']";
 const MODAL_MASK_SELECTOR = ".ant-modal-mask, .ant-modal-wrap";
 const CHAT_INPUT_MARKER = "data-fj-liepin-chat-input";
 const MODAL_CLOSE_TIMEOUT_MS = 3000;
 const SEND_REQUEST_RE = /chat\.send-push|chat\.send|send-push/i;
+const DAILY_CAP_RE = /今日沟通.*上限|沟通次数已达上限|今日打招呼.*上限|打招呼.*上限|次数已用完/;
 const PRIORITY_HINT_RE = /优先沟通/;
 const PRIORITY_FEATURE_RE = /(体验|购买|开通|支付|送\d+次|赠\d+次|扫码|¥|￥)/;
 const BLOCKING_MODAL_RE = /(登录|验证码|验证|手机号|密码|安全验证|扫码|滑块)/;
@@ -93,6 +95,9 @@ async function closePriorityModal(modal, document, sleep) {
 function classifyModal(modal) {
   if (modal.querySelector(".im-ui-contact-list-item, [class*='im-ui-msg-list-content']")) return "other";
   const text = textOf(modal);
+  if (DAILY_CAP_RE.test(text)) {
+    return "daily_cap";
+  }
   const hasPriorityTitle = Array.from(modal.querySelectorAll("h1, h2, h3, [class*='title'], [class*='header'], div, span"))
     .some((node) => textOf(node) === "优先沟通");
   if (hasPriorityTitle && PRIORITY_HINT_RE.test(text) && PRIORITY_FEATURE_RE.test(text)) {
@@ -104,13 +109,51 @@ function classifyModal(modal) {
   return "other";
 }
 
+function findDailyCapNotice(document) {
+  const visibleModals = Array.from(document.querySelectorAll(MODAL_SELECTOR)).filter(isVisible);
+  const dailyCapModal = visibleModals.find((modal) => classifyModal(modal) === "daily_cap");
+  if (dailyCapModal) {
+    return textOf(dailyCapModal);
+  }
+  const visibleToasts = Array.from(document.querySelectorAll(TOAST_SELECTOR)).filter(isVisible);
+  const dailyCapToast = visibleToasts.find((node) => DAILY_CAP_RE.test(textOf(node)));
+  if (dailyCapToast) {
+    return textOf(dailyCapToast);
+  }
+  return "";
+}
+
+function findDailyCapInRecords(records, since) {
+  for (const record of records) {
+    if (!isAfter(record, since)) continue;
+    const body = String(record?.body || "");
+    if (body && DAILY_CAP_RE.test(body)) {
+      return body.slice(0, 200);
+    }
+  }
+  return "";
+}
+
 async function handleKnownModal(document, sleep) {
+  const dailyCapDetail = findDailyCapNotice(document);
+  if (dailyCapDetail) {
+    return {
+      blocked: true,
+      dailyCap: true,
+      reason: "daily_cap",
+      detail: dailyCapDetail,
+      closed: false,
+    };
+  }
+
   const visibleModals = Array.from(document.querySelectorAll(MODAL_SELECTOR)).filter(isVisible);
   const blocking = visibleModals.find((modal) => classifyModal(modal) === "blocking");
   if (blocking) {
     return {
       blocked: true,
+      dailyCap: false,
       reason: `blocked-modal:${textOf(blocking)}`,
+      detail: "",
       closed: false,
     };
   }
@@ -122,7 +165,9 @@ async function handleKnownModal(document, sleep) {
     if (!currentClosed) {
       return {
         blocked: true,
+        dailyCap: false,
         reason: "priority-modal-close-timeout",
+        detail: "",
         closed,
       };
     }
@@ -131,7 +176,9 @@ async function handleKnownModal(document, sleep) {
 
   return {
     blocked: false,
+    dailyCap: false,
     reason: "",
+    detail: "",
     closed,
   };
 }
@@ -389,6 +436,16 @@ async function runLiepinSend(document, {
   const records = requestRecords || document.defaultView?.__fjRequestRecords || [];
 
   const modalState = await handleKnownModal(document, wait);
+  if (modalState.dailyCap) {
+    return {
+      ...result,
+      ok: false,
+      success: false,
+      blockedModal: true,
+      reason: "daily_cap",
+      detail: modalState.detail,
+    };
+  }
   if (modalState.blocked) {
     return { ...result, blockedModal: true, reason: modalState.reason };
   }
@@ -399,7 +456,20 @@ async function runLiepinSend(document, {
     const input = findChatInput(container);
     return container && input ? { container, input } : null;
   }, inputTimeoutMs, wait);
-  if (!composer) return { ...result, reason: "chat-composer-timeout" };
+  if (!composer) {
+    const composerCap = findDailyCapNotice(document);
+    if (composerCap) {
+      return {
+        ...result,
+        ok: false,
+        success: false,
+        blockedModal: true,
+        reason: "daily_cap",
+        detail: composerCap,
+      };
+    }
+    return { ...result, reason: "chat-composer-timeout" };
+  }
 
   let { container, input } = composer;
 
@@ -420,6 +490,18 @@ async function runLiepinSend(document, {
   result.bubbleSeen = firstAttempt.bubbleSeen;
   result.inputCleared = firstAttempt.inputCleared;
 
+  const firstCap = findDailyCapNotice(document) || findDailyCapInRecords(records, requestSince);
+  if (firstCap) {
+    return {
+      ...result,
+      ok: false,
+      success: false,
+      blockedModal: true,
+      reason: "daily_cap",
+      detail: firstCap,
+    };
+  }
+
   if (firstAttempt.requestSucceeded || firstAttempt.bubbleSeen) {
     return {
       ...result,
@@ -437,6 +519,17 @@ async function runLiepinSend(document, {
   }
 
   const retryModalState = await handleKnownModal(document, wait);
+  if (retryModalState.dailyCap) {
+    return {
+      ...result,
+      attempts: 1,
+      ok: false,
+      success: false,
+      blockedModal: true,
+      reason: "daily_cap",
+      detail: retryModalState.detail,
+    };
+  }
   if (retryModalState.blocked) {
     return {
       ...result,
@@ -462,6 +555,20 @@ async function runLiepinSend(document, {
     proofTimeoutMs,
     initialBubbleCount: matchingBubbleCount(container, text),
   });
+
+  const secondCap = findDailyCapNotice(document) || findDailyCapInRecords(records, requestSince);
+  if (secondCap) {
+    return {
+      ...result,
+      attempts: 2,
+      retried: true,
+      ok: false,
+      success: false,
+      blockedModal: true,
+      reason: "daily_cap",
+      detail: secondCap,
+    };
+  }
 
   return {
     ...result,

@@ -59,12 +59,17 @@ import type {
 import {
   buildPeriodicPlan,
   countJobTasks,
+  countPausedAuthTasks,
   describePeriodicDelivery,
   describePeriodicPlan,
   isActiveJobTask,
 } from "../../types/rpa";
 import type { PeriodicPlan } from "../../types/rpa";
-import type { JobListItem, JobPipelineStage } from "../../types/job-detail";
+import type {
+  JobListItem,
+  JobPipelineStage,
+  PlatformSyncMeta,
+} from "../../types/job-detail";
 import { useJobDataRefresh } from "../../hooks/useJobDataRefresh";
 import ManualReviewDrawer, { useManualReview } from "./manual-review-drawer";
 import {
@@ -82,7 +87,7 @@ import {
   type ReplyPollingConfig,
 } from "../../types/app-config";
 import type { ConfigViewMode } from "../config";
-import { getCityLabel } from "../../lib/constants";
+import { getCitiesLabel } from "../../lib/constants";
 import { describeSafetySummary } from "../../lib/safety-presets";
 import PeriodicDeliverySection, {
   canResetPeriodicDelivery,
@@ -282,6 +287,7 @@ export function getTaskProfileLabel(
 const TASK_STATE_ORDER: Record<JobTaskInfo["status"], number> = {
   running: 0,
   starting: 0,
+  paused_for_auth: 0,
   stopping: 0,
   queued: 1,
   failed: 2,
@@ -315,6 +321,7 @@ function taskStateLabel(status: JobTaskInfo["status"]): string {
     queued: "排队中",
     starting: "启动中",
     running: "运行中",
+    paused_for_auth: "登录已失效",
     stopping: "停止中",
     succeeded: "已完成",
     failed: "失败",
@@ -327,11 +334,53 @@ function taskStateColor(status: JobTaskInfo["status"]): string {
     queued: "default",
     starting: "processing",
     running: "processing",
+    paused_for_auth: "warning",
     stopping: "warning",
     succeeded: "success",
     failed: "error",
     cancelled: "default",
   }[status];
+}
+
+export function formatLocalDateYmd(date: Date = new Date()): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+export function findPlatformSyncMeta(
+  list: PlatformSyncMeta[],
+  platform: PlatformKind,
+): PlatformSyncMeta | null {
+  return (
+    list.find(
+      (meta) =>
+        meta.platform === platform ||
+        (platform === "51job" && meta.platform === "job51"),
+    ) ?? null
+  );
+}
+
+export function resolvePlatformQuotaStatus(
+  meta: PlatformSyncMeta | null | undefined,
+  now: Date = new Date(),
+): { kind: "daily_cap" | "cooldown"; label: string } | null {
+  if (!meta) return null;
+  if (meta.daily_cap_hit_date && meta.daily_cap_hit_date === formatLocalDateYmd(now)) {
+    return { kind: "daily_cap", label: "已达平台今日上限" };
+  }
+  if (
+    typeof meta.cooldown_until_ms === "number" &&
+    Number.isFinite(meta.cooldown_until_ms) &&
+    meta.cooldown_until_ms > now.getTime()
+  ) {
+    const until = new Date(meta.cooldown_until_ms);
+    const hh = String(until.getHours()).padStart(2, "0");
+    const mm = String(until.getMinutes()).padStart(2, "0");
+    return { kind: "cooldown", label: `风控冷却至 ${hh}:${mm}` };
+  }
+  return null;
 }
 
 export function describePeriodicBlocker(
@@ -388,6 +437,10 @@ export function requestStopJobTask(taskId: string): Promise<CommandResult<void>>
   return invoke<CommandResult<void>>("stop_job_task", { taskId });
 }
 
+export function requestResumeAuthPausedTask(taskId: string): Promise<CommandResult<JobTaskInfo>> {
+  return invoke<CommandResult<JobTaskInfo>>("resume_auth_paused_task", { taskId });
+}
+
 /* ────────── Component ────────── */
 
 const WorkspacePage = ({
@@ -428,6 +481,9 @@ const WorkspacePage = ({
   const [selectedProfileId, setSelectedProfileId] = useState<string>(
     () => getDefaultJobProfile(config).id,
   );
+  const [periodicProfileIds, setPeriodicProfileIds] = useState<string[]>(() => [
+    getDefaultJobProfile(config).id,
+  ]);
   const [platform, setPlatform] = useState<PlatformKind>("boss");
   const [reviewDrawerOpen, setReviewDrawerOpen] = useState(false);
   const usesExternalReview = onOpenManualReview !== undefined;
@@ -436,6 +492,7 @@ const WorkspacePage = ({
   const [pendingStartPlatforms, setPendingStartPlatforms] = useState<
     Partial<Record<PlatformKind, boolean>>
   >({});
+  const [resumingTaskIds, setResumingTaskIds] = useState<Record<string, boolean>>({});
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [queueFilter, setQueueFilter] = useState<QueueFilter>("all");
   const [jobs, setJobs] = useState<JobListItem[]>([]);
@@ -444,6 +501,7 @@ const WorkspacePage = ({
     liepin: 0,
     job51: 0,
   });
+  const [syncMetaList, setSyncMetaList] = useState<PlatformSyncMeta[]>([]);
   const [readinessReport, setReadinessReport] = useState<ReadinessReport | null>(null);
   const [readinessLoading, setReadinessLoading] = useState(false);
   const [logCollapsed, setLogCollapsed] = useState(true);
@@ -460,18 +518,26 @@ const WorkspacePage = ({
   const activeProfile =
     availableProfiles.find((profile) => profile.id === selectedProfileId) ??
     getDefaultJobProfile(config);
+  const availableProfileIdSet = new Set(availableProfiles.map((profile) => profile.id));
+  const effectivePeriodicProfileIds = periodicProfileIds.filter((id) =>
+    availableProfileIdSet.has(id),
+  );
 
   const loadJobs = useCallback(async () => {
     try {
-      const [jobsResult, countsResult] = await Promise.all([
+      const [jobsResult, countsResult, syncResult] = await Promise.all([
         invoke<CommandResult<JobListItem[]>>("job_list_with_status"),
         invoke<CommandResult<TodayGreetCounts>>("job_today_greet_counts").catch(() => null),
+        invoke<CommandResult<PlatformSyncMeta[]>>("job_sync_status").catch(() => null),
       ]);
       if (jobsResult.success && jobsResult.data) {
         setJobs(jobsResult.data);
       }
       if (countsResult?.success && countsResult.data) {
         setTodayCounts(countsResult.data);
+      }
+      if (syncResult?.success && syncResult.data) {
+        setSyncMetaList(syncResult.data);
       }
     } catch {
       // ignore
@@ -485,7 +551,13 @@ const WorkspacePage = ({
 
     const request = (async () => {
       try {
-        const result = await invoke<CommandResult<JobTaskOverview>>("get_job_task_status");
+        const [result, syncResult] = await Promise.all([
+          invoke<CommandResult<JobTaskOverview>>("get_job_task_status"),
+          invoke<CommandResult<PlatformSyncMeta[]>>("job_sync_status").catch(() => null),
+        ]);
+        if (syncResult?.success && syncResult.data) {
+          setSyncMetaList(syncResult.data);
+        }
         if (result.success && result.data) {
           const nextActiveIds = new Set(
             result.data.tasks.filter(isActiveJobTask).map((task) => task.task_id),
@@ -554,10 +626,14 @@ const WorkspacePage = ({
     setReadinessLoading(true);
     const needsProfile =
       selectedMode === "job_hunting" || selectedMode === "periodic_job_hunting";
+    const readinessProfileId =
+      selectedMode === "periodic_job_hunting"
+        ? effectivePeriodicProfileIds[0] ?? activeProfile.id
+        : activeProfile.id;
     void invoke<CommandResult<ReadinessReport>>("get_readiness_report", {
       platform: modalPlatform,
       mode: selectedMode,
-      profileId: needsProfile ? activeProfile.id : undefined,
+      profileId: needsProfile ? readinessProfileId : undefined,
     })
       .then((result) => {
         if (!stale && result.success && result.data) {
@@ -573,7 +649,7 @@ const WorkspacePage = ({
     return () => {
       stale = true;
     };
-  }, [activeProfile.id, modalPlatform, selectedMode, startModalOpen]);
+  }, [activeProfile.id, effectivePeriodicProfileIds, modalPlatform, selectedMode, startModalOpen]);
 
   useEffect(() => {
     if (logRef.current) {
@@ -663,10 +739,11 @@ const WorkspacePage = ({
       setModalPlatform(targetPlatform);
       setSelectedMode(defaultMode);
       setPeriodicDraft(getPeriodicDeliveryConfig(config));
+      setPeriodicProfileIds([activeProfile.id]);
       setParamsDrawerOpen(false);
       setStartModalOpen(true);
     },
-    [config],
+    [activeProfile.id, config],
   );
 
   const closeParamsDrawer = useCallback(() => setParamsDrawerOpen(false), []);
@@ -677,17 +754,33 @@ const WorkspacePage = ({
 
   const handleStartConfirm = useCallback(async () => {
     closeStartModal();
+    const rotationProfileIds =
+      selectedMode === "periodic_job_hunting"
+        ? availableProfiles.length >= 2
+          ? effectivePeriodicProfileIds.length > 0
+            ? effectivePeriodicProfileIds
+            : [activeProfile.id]
+          : [activeProfile.id]
+        : undefined;
+    const targetProfileId =
+      selectedMode === "periodic_job_hunting"
+        ? rotationProfileIds?.[0] ?? activeProfile.id
+        : selectedMode === "job_hunting"
+          ? activeProfile.id
+          : undefined;
     await handleRpaFlow(
       modalPlatform,
       selectedMode,
-      selectedMode === "periodic_job_hunting" ? buildPeriodicPlan(periodicDraft) : undefined,
-      selectedMode === "job_hunting" || selectedMode === "periodic_job_hunting"
-        ? activeProfile.id
+      selectedMode === "periodic_job_hunting"
+        ? buildPeriodicPlan(periodicDraft, new Date(), rotationProfileIds)
         : undefined,
+      targetProfileId,
     );
   }, [
     activeProfile.id,
+    availableProfiles.length,
     closeStartModal,
+    effectivePeriodicProfileIds,
     handleRpaFlow,
     modalPlatform,
     periodicDraft,
@@ -711,6 +804,26 @@ const WorkspacePage = ({
     [messageApi, refreshTaskStatus],
   );
 
+  const handleResumeAuthTask = useCallback(
+    async (taskId: string) => {
+      setResumingTaskIds((current) => ({ ...current, [taskId]: true }));
+      try {
+        const result = await requestResumeAuthPausedTask(taskId);
+        if (!result.success) {
+          messageApi.error(commandErrorMessage(result.error, "恢复运行失败"));
+          return;
+        }
+        await refreshTaskStatus();
+        messageApi.success("任务已恢复运行");
+      } catch (error: unknown) {
+        messageApi.error(error instanceof Error ? error.message : "恢复运行失败");
+      } finally {
+        setResumingTaskIds((current) => ({ ...current, [taskId]: false }));
+      }
+    },
+    [messageApi, refreshTaskStatus],
+  );
+
   const handleCopyLog = useCallback(() => {
     if (!logContent) return;
     void navigator.clipboard.writeText(filterTaskLogContent(logContent, selectedTaskId));
@@ -719,6 +832,7 @@ const WorkspacePage = ({
 
   const activeTasks = taskOverview.tasks.filter(isActiveJobTask);
   const taskCounts = countJobTasks(taskOverview.tasks);
+  const pausedAuthCount = countPausedAuthTasks(taskOverview.tasks);
   const modalTaskStartPending = pendingStartPlatforms[modalPlatform] === true;
   const queueTasks = sortTasksNewestFirst(taskOverview.tasks);
   const visibleQueueTasks = filterTasksByPlatform(queueTasks, queueFilter);
@@ -727,7 +841,9 @@ const WorkspacePage = ({
   );
   const currentPlatformMeta = PLATFORM_META[platform];
   const currentEnvironment = environmentStates[platform];
-  const currentPlatformHasActiveTask = activeTasks.some((task) => task.platform === platform);
+  const currentPlatformHasRunningTask = activeTasks.some(
+    (task) => task.platform === platform && task.status !== "paused_for_auth",
+  );
   const currentStartPending = pendingStartPlatforms[platform] === true;
   const currentStepIndex = currentEnvironment.result
     ? getStepIndex(currentEnvironment.result.current_step)
@@ -773,16 +889,20 @@ const WorkspacePage = ({
       : platform === "liepin"
         ? todayCounts.liepin
         : todayCounts.job51;
+  const currentSyncMeta = findPlatformSyncMeta(syncMetaList, platform);
+  const quotaStatus = resolvePlatformQuotaStatus(currentSyncMeta);
   const quotaPct = dailyLimit > 0 ? Math.min(100, Math.round((todayUsed / dailyLimit) * 100)) : 0;
   const quotaColor =
-    dailyLimit > 0 && todayUsed >= dailyLimit
+    quotaStatus?.kind === "daily_cap" || (dailyLimit > 0 && todayUsed >= dailyLimit)
       ? "#ef4444"
-      : dailyLimit > 0 && todayUsed >= Math.ceil(dailyLimit * 0.8)
+      : quotaStatus?.kind === "cooldown" ||
+          (dailyLimit > 0 && todayUsed >= Math.ceil(dailyLimit * 0.8))
         ? "#f59e0b"
         : "#10b981";
 
   /* ── Readiness lamps for the active profile ── */
   const filter = activeProfile.job_filter_config;
+  const citySummary = getCitiesLabel(filter.cities, filter.city);
   const queryText = (filter.query ?? "").trim();
   const hasIntent = Boolean(queryText);
   const hasResume = Boolean((activeProfile.resume_config.resume_content ?? "").trim());
@@ -796,7 +916,11 @@ const WorkspacePage = ({
     : "固定话术打招呼";
 
   const periodicBlocker =
-    selectedMode === "periodic_job_hunting" ? describePeriodicBlocker(periodicDraft) : null;
+    selectedMode === "periodic_job_hunting"
+      ? availableProfiles.length >= 2 && effectivePeriodicProfileIds.length === 0
+        ? "请至少选择一个求职方案"
+        : describePeriodicBlocker(periodicDraft)
+      : null;
 
   const summaryRow = (label: string, content: React.ReactNode) => (
     <>
@@ -806,6 +930,8 @@ const WorkspacePage = ({
       <div style={{ minWidth: 0 }}>{content}</div>
     </>
   );
+
+  const defaultProfileId = config.default_job_profile_id || getDefaultJobProfile(config).id;
 
   const profileRow =
     availableProfiles.length > 1
@@ -818,7 +944,28 @@ const WorkspacePage = ({
             onChange={setSelectedProfileId}
             options={availableProfiles.map((profile) => ({
               value: profile.id,
-              label: `${profile.name}${profile.id === (config.default_job_profile_id || getDefaultJobProfile(config).id) ? "（默认）" : ""}`,
+              label:
+                profile.id === defaultProfileId ? `${profile.name} · 默认` : profile.name,
+            }))}
+          />,
+        )
+      : null;
+
+  const periodicProfileRow =
+    availableProfiles.length >= 2
+      ? summaryRow(
+          "轮转求职方案",
+          <Select
+            mode="multiple"
+            aria-label="轮转求职方案"
+            style={{ width: "100%" }}
+            placeholder="选择一个或多个求职方案按轮次交替投递"
+            value={effectivePeriodicProfileIds}
+            onChange={(ids: string[]) => setPeriodicProfileIds(ids)}
+            options={availableProfiles.map((profile) => ({
+              value: profile.id,
+              label:
+                profile.id === defaultProfileId ? `${profile.name} · 默认` : profile.name,
             }))}
           />,
         )
@@ -832,7 +979,7 @@ const WorkspacePage = ({
       case "periodic_job_hunting":
         return (
           <>
-            {profileRow}
+            {periodicProfileRow}
             {summaryRow(
               "运行节奏",
               <div>
@@ -906,7 +1053,14 @@ const WorkspacePage = ({
             <IconShieldCheck size={19} />
           </span>
           <span className="ws-strip-meta">
-            <span className="ws-strip-label">{currentPlatformMeta.shortLabel} 今日安全额度</span>
+            <span className="ws-strip-label-row">
+              <span className="ws-strip-label">{currentPlatformMeta.shortLabel} 今日安全额度</span>
+              {quotaStatus && (
+                <span className={`ws-quota-pill is-${quotaStatus.kind}`}>
+                  {quotaStatus.label}
+                </span>
+              )}
+            </span>
             <span className="ws-strip-value">
               {todayUsed}
               {dailyLimit > 0 ? ` / ${dailyLimit}` : " 条"}
@@ -1032,7 +1186,7 @@ const WorkspacePage = ({
                     {queryText ? `目标岗位：${queryText}` : "尚未填写目标岗位关键词"}
                   </div>
                   <div className="ws-goal-tags" style={{ marginTop: 7 }}>
-                    <span className="ws-goal-chip">{getCityLabel(filter.city)}</span>
+                    <span className="ws-goal-chip">{citySummary}</span>
                     <span className="ws-goal-chip">
                       {filter.min_salary_k ? `月薪 ≥ ${filter.min_salary_k}K` : "薪资不限"}
                     </span>
@@ -1083,7 +1237,7 @@ const WorkspacePage = ({
                   <span className={`ws-lamp-dot ${hasIntent ? "is-ready" : "is-warn"}`} />
                 </span>
                 <span className="ws-lamp-sub">
-                  {hasIntent ? `${queryText} · ${getCityLabel(filter.city)}` : "点击填写岗位与城市"}
+                  {hasIntent ? `${queryText} · ${citySummary}` : "点击填写岗位与城市"}
                 </span>
               </button>
 
@@ -1119,7 +1273,7 @@ const WorkspacePage = ({
                 disabled={
                   currentEnvironment.phase === "checking" ||
                   currentStartPending ||
-                  currentPlatformHasActiveTask
+                  currentPlatformHasRunningTask
                 }
                 onClick={() => void handleCheckEnv(platform)}
               >
@@ -1303,7 +1457,14 @@ const WorkspacePage = ({
               </Typography.Title>
               <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                 {taskCounts.active > 0
-                  ? `运行中 ${taskCounts.running} · 排队 ${taskCounts.queued} · 点击任务可查看日志`
+                  ? [
+                      taskCounts.running > 0 ? `运行中 ${taskCounts.running}` : null,
+                      taskCounts.queued > 0 ? `排队 ${taskCounts.queued}` : null,
+                      pausedAuthCount > 0 ? `登录已失效 ${pausedAuthCount}` : null,
+                      "点击任务可查看日志",
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")
                   : "任务入队后会在此实时展示状态"}
               </Typography.Text>
             </div>
@@ -1346,6 +1507,7 @@ const WorkspacePage = ({
             >
               {visibleQueueTasks.map((task) => {
                 const selected = selectedTaskId === task.task_id;
+                const isPausedAuth = task.status === "paused_for_auth";
                 const queuePosition =
                   task.status === "queued"
                     ? queuedTasksInExecutionOrder.findIndex(
@@ -1357,7 +1519,9 @@ const WorkspacePage = ({
                     key={task.task_id}
                     role="button"
                     tabIndex={0}
-                    className={`ws-queue-item${selected ? " is-selected" : ""}`}
+                    className={`ws-queue-item${selected ? " is-selected" : ""}${
+                      isPausedAuth ? " is-paused-auth" : ""
+                    }`}
                     onClick={() => {
                       setSelectedTaskId(task.task_id);
                       setLogCollapsed(false);
@@ -1414,6 +1578,40 @@ const WorkspacePage = ({
                       </Button>
                     ) : (
                       <span />
+                    )}
+                    {isPausedAuth && (
+                      <div
+                        className="ws-auth-pause-bar"
+                        onClick={(event) => event.stopPropagation()}
+                      >
+                        <Typography.Text className="ws-auth-pause-reason">
+                          {task.auth_pause_reason?.trim() || "登录态已失效，请重新扫码后继续"}
+                        </Typography.Text>
+                        <Space size={6} wrap>
+                          <Button
+                            size="small"
+                            loading={environmentStates[task.platform].phase === "checking"}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              setPlatform(task.platform);
+                              void handleCheckEnv(task.platform);
+                            }}
+                          >
+                            重新扫码
+                          </Button>
+                          <Button
+                            size="small"
+                            type="primary"
+                            loading={resumingTaskIds[task.task_id] === true}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              void handleResumeAuthTask(task.task_id);
+                            }}
+                          >
+                            已扫码，继续运行
+                          </Button>
+                        </Space>
+                      </div>
                     )}
                   </div>
                 );
@@ -1571,7 +1769,7 @@ const WorkspacePage = ({
           <div
             style={{
               display: "grid",
-              gridTemplateColumns: "68px 1fr",
+              gridTemplateColumns: "86px 1fr",
               alignItems: "start",
               rowGap: 12,
               columnGap: 12,

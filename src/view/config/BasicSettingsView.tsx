@@ -28,6 +28,7 @@ import {
   IconTarget,
 } from "@/components/icons";
 import {
+  getEffectiveCities,
   isLlmActive,
   type AppRuntimeConfig,
   type ConfigGroup,
@@ -40,7 +41,11 @@ import {
   type ResumeConfig,
 } from "@/types/app-config";
 import { BLACKLIST_PRESETS, mergeUniqueKeywords } from "@/lib/blacklist-presets";
-import { cityTreeOptions, findCityPath } from "@/lib/constants";
+import {
+  cityTreeOptions,
+  findCityPaths,
+  normalizeCityCascaderChange,
+} from "@/lib/constants";
 import {
   buildSafetyPresetPatch,
   detectSafetyPreset,
@@ -49,6 +54,7 @@ import {
 } from "@/lib/safety-presets";
 import { NumberField } from "@/components/NumberField";
 import { LlmConfigPanel } from "./LlmConfigPanel";
+import { GlobalBlacklistSection } from "./GlobalBlacklistSection";
 
 const { Title, Text } = Typography;
 
@@ -66,6 +72,8 @@ export interface BasicSettingsViewProps {
   dirty?: boolean;
   onSelectResumePdf: () => Promise<void>;
   updateJobFilter: (next: Partial<JobFilterConfig>) => void;
+  updateGlobalCompanyBlacklist: (companies: string[]) => void;
+  importRulePack: (raw: string) => { ok: boolean; message: string };
   updateResume: (next: Partial<ResumeConfig>) => void;
   updateGreet: (next: Partial<GreetConfig>) => void;
   updateGreetDefaultResource: (index: number, next: Partial<GreetResource>) => void;
@@ -88,6 +96,8 @@ export function BasicSettingsView({
   dirty,
   onSelectResumePdf,
   updateJobFilter,
+  updateGlobalCompanyBlacklist,
+  importRulePack,
   updateResume,
   updateGreet,
   updateGreetDefaultResource,
@@ -105,6 +115,7 @@ export function BasicSettingsView({
   const [resumePreviewOpen, setResumePreviewOpen] = useState(false);
 
   const filter = config.job_filter_config;
+  const selectedCities = getEffectiveCities(filter);
   const resume = config.resume_config;
   const greet = config.greet_config;
   const replay = config.replay_config;
@@ -209,10 +220,11 @@ export function BasicSettingsView({
         <Row gutter={[16, 14]}>
           <Col xs={24} md={10}>
             <Text strong className="mb-1.5 block text-xs">
-              目标岗位关键词
+              目标岗位
             </Text>
             <Input
-              placeholder="例如：前端开发、Java 后端、AI 应用工程师"
+              placeholder="前端开发、React、全栈工程师"
+              title="支持逗号或顿号分隔多个岗位词，自动依次轮询搜索"
               value={filter.query ?? ""}
               onChange={(event) => updateJobFilter({ query: event.target.value || null })}
             />
@@ -222,18 +234,25 @@ export function BasicSettingsView({
               目标城市
             </Text>
             <Cascader
+              multiple
               style={{ width: "100%" }}
               options={cityTreeOptions}
               placeholder="默认全国"
               showSearch
               expandTrigger="hover"
-              value={findCityPath(filter.city)}
-              displayRender={(labels) => labels[labels.length - 1]}
-              onChange={(values) =>
+              maxTagCount="responsive"
+              showCheckedStrategy={Cascader.SHOW_CHILD}
+              value={findCityPaths(selectedCities)}
+              onChange={(values) => {
+                const nextCities = normalizeCityCascaderChange(
+                  values as Array<Array<string | number>>,
+                  selectedCities,
+                );
                 updateJobFilter({
-                  city: (values?.[values.length - 1] as number) || null,
-                })
-              }
+                  cities: nextCities,
+                  city: nextCities[0] ?? null,
+                });
+              }}
             />
           </Col>
           <Col xs={14} md={4}>
@@ -298,6 +317,13 @@ export function BasicSettingsView({
               onChange={(company_exclude_keywords) =>
                 updateJobFilter({ company_exclude_keywords })
               }
+            />
+          </Col>
+          <Col xs={24}>
+            <GlobalBlacklistSection
+              config={config}
+              updateGlobalCompanyBlacklist={updateGlobalCompanyBlacklist}
+              importRulePack={importRulePack}
             />
           </Col>
         </Row>

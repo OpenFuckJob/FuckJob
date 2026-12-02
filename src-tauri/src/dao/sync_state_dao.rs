@@ -24,6 +24,12 @@ pub struct PlatformSyncMeta {
     pub last_unread_total: u32,
     #[serde(default)]
     pub last_error: Option<String>,
+    /// 平台侧触发每日沟通/投递上限的本地日期（YYYY-MM-DD），次日自动失效。
+    #[serde(default)]
+    pub daily_cap_hit_date: Option<String>,
+    /// 平台侧软风控冷却截止时刻（毫秒时间戳），过期自动失效。
+    #[serde(default)]
+    pub cooldown_until_ms: Option<i64>,
 }
 
 /// 零点击列表同步采集到的单岗位实时信号（不覆盖 `JobDetail` 主结构，保证完全向后兼容）。
@@ -130,9 +136,17 @@ pub fn merge_state(incoming: SyncStateFile) -> Result<usize> {
             let should_replace = match guard.platforms.get(&platform) {
                 None => true,
                 Some(existing) => {
+                    if meta.daily_cap_hit_date.is_none() {
+                        meta.daily_cap_hit_date = existing.daily_cap_hit_date.clone();
+                    }
+                    if meta.cooldown_until_ms.is_none() {
+                        meta.cooldown_until_ms = existing.cooldown_until_ms;
+                    }
                     meta.watermark_ms > existing.watermark_ms
                         || (meta.watermark_ms == existing.watermark_ms
                             && meta.last_synced_at > existing.last_synced_at)
+                        || meta.daily_cap_hit_date > existing.daily_cap_hit_date
+                        || meta.cooldown_until_ms > existing.cooldown_until_ms
                 }
             };
             if should_replace {
@@ -239,17 +253,101 @@ pub fn get_platform_meta(platform: &str) -> PlatformSyncMeta {
         })
 }
 
+fn upsert_platform_meta_in(state: &mut SyncStateFile, mut meta: PlatformSyncMeta) {
+    if let Some(existing) = state.platforms.get(&meta.platform) {
+        if meta.daily_cap_hit_date.is_none() {
+            meta.daily_cap_hit_date = existing.daily_cap_hit_date.clone();
+        }
+        if meta.cooldown_until_ms.is_none() {
+            meta.cooldown_until_ms = existing.cooldown_until_ms;
+        }
+    }
+    state.platforms.insert(meta.platform.clone(), meta);
+}
+
+fn mark_daily_cap_hit_in(state: &mut SyncStateFile, platform: &str, date: &str) {
+    let entry = state
+        .platforms
+        .entry(platform.to_string())
+        .or_insert_with(|| PlatformSyncMeta {
+            platform: platform.to_string(),
+            ..Default::default()
+        });
+    entry.daily_cap_hit_date = Some(date.trim().to_string());
+}
+
+fn is_daily_cap_hit_on(meta: &PlatformSyncMeta, today: &str) -> bool {
+    meta.daily_cap_hit_date.as_deref() == Some(today)
+}
+
+fn set_cooldown_until_in(state: &mut SyncStateFile, platform: &str, until_ms: i64) {
+    let entry = state
+        .platforms
+        .entry(platform.to_string())
+        .or_insert_with(|| PlatformSyncMeta {
+            platform: platform.to_string(),
+            ..Default::default()
+        });
+    entry.cooldown_until_ms = Some(until_ms);
+}
+
+fn active_cooldown_from(meta: &PlatformSyncMeta, now_ms: i64) -> Option<i64> {
+    meta.cooldown_until_ms.filter(|&ts| ts > now_ms)
+}
+
 pub fn save_platform_meta(meta: PlatformSyncMeta) -> Result<()> {
     let Some(store) = STORE.get() else {
         return Ok(());
     };
     {
         let mut guard = store.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.platforms.insert(meta.platform.clone(), meta);
+        upsert_platform_meta_in(&mut guard, meta);
         persist_locked(&store.path, &guard)?;
     }
     super::notify_job_data_changed();
     Ok(())
+}
+
+pub fn mark_daily_cap_hit(platform: &str, date: &str) -> Result<()> {
+    let Some(store) = STORE.get() else {
+        return Ok(());
+    };
+    let trimmed = date.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    {
+        let mut guard = store.state.lock().unwrap_or_else(|e| e.into_inner());
+        mark_daily_cap_hit_in(&mut guard, platform, trimmed);
+        persist_locked(&store.path, &guard)?;
+    }
+    super::notify_job_data_changed();
+    Ok(())
+}
+
+pub fn is_daily_cap_hit_today(platform: &str) -> bool {
+    let today = Local::now().format("%Y-%m-%d").to_string();
+    let meta = get_platform_meta(platform);
+    is_daily_cap_hit_on(&meta, &today)
+}
+
+pub fn set_cooldown_until(platform: &str, until_ms: i64) -> Result<()> {
+    let Some(store) = STORE.get() else {
+        return Ok(());
+    };
+    {
+        let mut guard = store.state.lock().unwrap_or_else(|e| e.into_inner());
+        set_cooldown_until_in(&mut guard, platform, until_ms);
+        persist_locked(&store.path, &guard)?;
+    }
+    super::notify_job_data_changed();
+    Ok(())
+}
+
+pub fn active_cooldown_until_ms(platform: &str) -> Option<i64> {
+    let now_ms = Local::now().timestamp_millis();
+    let meta = get_platform_meta(platform);
+    active_cooldown_from(&meta, now_ms)
 }
 
 pub fn list_signals() -> HashMap<String, SyncedJobSignal> {
@@ -524,5 +622,51 @@ mod tests {
         let merged_higher = merge_signal(&dated, dom_higher);
         assert_eq!(merged_higher.unread_count, 3);
         assert_eq!(merged_higher.platform_status_tag.as_deref(), Some("收到约面"));
+    }
+
+    #[test]
+    fn daily_cap_hit_matches_only_today_and_survives_meta_sync_updates() {
+        let mut state = SyncStateFile::default();
+        mark_daily_cap_hit_in(&mut state, "boss", "2026-12-02");
+
+        let meta = state.platforms.get("boss").unwrap();
+        assert!(is_daily_cap_hit_on(meta, "2026-12-02"));
+        assert!(!is_daily_cap_hit_on(meta, "2026-12-03"));
+
+        // 同步聊天历史写回基础元数据时不应误清今日上限标记与冷却时间
+        upsert_platform_meta_in(
+            &mut state,
+            PlatformSyncMeta {
+                platform: "boss".into(),
+                last_synced_at: Some("2026-12-02 12:00:00".into()),
+                watermark_ms: 999,
+                last_scanned: 10,
+                last_updated: 2,
+                last_unread_total: 1,
+                last_error: None,
+                daily_cap_hit_date: None,
+                cooldown_until_ms: None,
+            },
+        );
+        let preserved = state.platforms.get("boss").unwrap();
+        assert!(is_daily_cap_hit_on(preserved, "2026-12-02"));
+        assert_eq!(preserved.watermark_ms, 999);
+    }
+
+    #[test]
+    fn cooldown_expires_once_current_time_reaches_or_passes_deadline() {
+        let mut state = SyncStateFile::default();
+        set_cooldown_until_in(&mut state, "boss", 10_000);
+
+        let meta = state.platforms.get("boss").unwrap();
+        assert_eq!(active_cooldown_from(meta, 9_999), Some(10_000));
+        assert_eq!(active_cooldown_from(meta, 10_000), None);
+        assert_eq!(active_cooldown_from(meta, 15_000), None);
+
+        // 向后兼容反序列化：缺少新字段时默认均为 None
+        let legacy: PlatformSyncMeta =
+            serde_json::from_str(r#"{"platform":"boss","watermark_ms":42}"#).unwrap();
+        assert_eq!(legacy.daily_cap_hit_date, None);
+        assert_eq!(legacy.cooldown_until_ms, None);
     }
 }

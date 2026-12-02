@@ -3,6 +3,8 @@ import {
   copyJobProfile,
   getAppConfigSaveValidationError,
   getDefaultJobProfile,
+  getEffectiveCities,
+  getGlobalCompanyBlacklist,
   getJobProfiles,
   getReplyPollingConfig,
   selectProfileAfterRemoval,
@@ -11,6 +13,12 @@ import {
   DEFAULT_REPLY_POLLING_CONFIG,
   type AppRuntimeConfig,
 } from "./app-config";
+import {
+  findCityPaths,
+  getCitiesLabel,
+  nationwideCityCode,
+  normalizeCityCascaderChange,
+} from "@/lib/constants";
 
 describe("app config save validation", () => {
   const primary = {
@@ -151,5 +159,46 @@ describe("reply polling config", () => {
     });
     expect(DEFAULT_AUTO_REPLY_WINDOW_HOURS).toBe(24);
     expect(DEFAULT_NOTIFICATION_CONFIG.notify_hr_reply).toBe(true);
+  });
+});
+
+describe("multi-city and global company blacklist helpers", () => {
+  it("defaults global_company_blacklist to empty array", () => {
+    expect(getGlobalCompanyBlacklist({})).toEqual([]);
+    expect(getGlobalCompanyBlacklist({ global_company_blacklist: ["软通动力"] })).toEqual([
+      "软通动力",
+    ]);
+  });
+
+  it("resolves effective cities with backward compatibility to legacy city", () => {
+    expect(getEffectiveCities({ city: null })).toEqual([]);
+    expect(getEffectiveCities({ city: 101010100 })).toEqual([101010100]);
+    expect(getEffectiveCities({ city: 101010100, cities: [101020100, 101280600] })).toEqual([
+      101020100,
+      101280600,
+    ]);
+  });
+
+  it("normalizes cascader multi-city selections including nationwide toggle", () => {
+    expect(
+      normalizeCityCascaderChange([[101010000, 101010100], [101020000, 101020100]]),
+    ).toEqual([101010100, 101020100]);
+    // Selecting nationwide when cities exist replaces them with nationwide
+    expect(
+      normalizeCityCascaderChange([[101010000, 101010100], [nationwideCityCode]], [101010100]),
+    ).toEqual([nationwideCityCode]);
+    // Selecting a city when nationwide was active removes nationwide
+    expect(
+      normalizeCityCascaderChange(
+        [[nationwideCityCode], [101010000, 101010100]],
+        [nationwideCityCode],
+      ),
+    ).toEqual([101010100]);
+    expect(findCityPaths([101010100, 101020100])).toEqual([
+      [101010000, 101010100],
+      [101020000, 101020100],
+    ]);
+    expect(getCitiesLabel([101010100, 101020100])).toBe("北京 · 上海");
+    expect(getCitiesLabel([], null)).toBe("全国");
   });
 });

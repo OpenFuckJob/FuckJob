@@ -14,9 +14,10 @@ import {
 } from "@/components/icons";
 import { useAppConfig } from "@/hooks/useAppConfig";
 import { mergeUniqueKeywords } from "@/lib/blacklist-presets";
+import { mergeRulePackIntoConfig, parseSanitizedRulePack } from "@/lib/rule-pack";
 import { THEME_MODE_LABELS, useThemeMode, type ThemeMode } from "@/lib/theme";
 import type { CommandResult } from "@/types/command";
-import { countJobTasks, type JobTaskOverview } from "@/types/rpa";
+import { countJobTasks, countPausedAuthTasks, type JobTaskOverview } from "@/types/rpa";
 import {
   copyJobProfile,
   DEFAULT_REGEX_RULE_LIMIT,
@@ -110,7 +111,12 @@ function MainShell({
   }>({ group: "job", mode: "basic", seq: 0 });
   const [activeProfileId, setActiveProfileId] = useState(() => getDefaultJobProfile(config).id);
   const [reviewDrawerOpen, setReviewDrawerOpen] = useState(false);
-  const [headerTaskCounts, setHeaderTaskCounts] = useState({ active: 0, running: 0, queued: 0 });
+  const [headerTaskCounts, setHeaderTaskCounts] = useState({
+    active: 0,
+    running: 0,
+    queued: 0,
+    pausedAuth: 0,
+  });
   const manualReview = useManualReview();
 
   // 全局任务运行态感知：离开首页时顶栏仍能看到后台任务是否运行中
@@ -121,7 +127,10 @@ function MainShell({
       try {
         const res = await invoke<CommandResult<JobTaskOverview>>("get_job_task_status");
         if (!disposed && res.success && res.data) {
-          setHeaderTaskCounts(countJobTasks(res.data.tasks));
+          setHeaderTaskCounts({
+            ...countJobTasks(res.data.tasks),
+            pausedAuth: countPausedAuthTasks(res.data.tasks),
+          });
         }
       } catch {
         // ignore transient poll errors
@@ -233,19 +242,65 @@ function MainShell({
     update((c) => ({ ...c, humanize_config: { ...getHumanizeConfig(c), ...next } }));
   const updateNotification = (next: Partial<NotificationConfig>) =>
     update((c) => ({ ...c, notification_config: { ...getNotificationConfig(c), ...next } }));
+  const updateGlobalCompanyBlacklist = (companies: string[]) =>
+    update((c) => ({
+      ...c,
+      global_company_blacklist: mergeUniqueKeywords([], companies),
+    }));
+  const importRulePack = (raw: string): { ok: boolean; message: string } => {
+    try {
+      const pack = parseSanitizedRulePack(raw);
+      const { jobFilterPatch, globalBlacklist, addedCount } = mergeRulePackIntoConfig(
+        profileConfig,
+        pack,
+      );
+      update((c) => {
+        const currentProfiles = getJobProfiles(c);
+        const selected =
+          currentProfiles.find((profile) => profile.id === activeProfileId) ??
+          getDefaultJobProfile(c);
+        const nextProfiles = currentProfiles.map((profile) =>
+          profile.id === selected.id
+            ? {
+                ...profile,
+                job_filter_config: {
+                  ...profile.job_filter_config,
+                  ...jobFilterPatch,
+                },
+              }
+            : profile,
+        );
+        return {
+          ...c,
+          global_company_blacklist: globalBlacklist,
+          job_profiles: nextProfiles,
+          default_job_profile_id: c.default_job_profile_id || selected.id,
+        };
+      });
+      return {
+        ok: true,
+        message:
+          addedCount > 0
+            ? `已增量合并 ${addedCount} 条规则与黑名单配置`
+            : "规则包中的条目均已存在",
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        message: error instanceof Error ? error.message : "规则包解析失败",
+      };
+    }
+  };
   const blacklistCompany = (companyName: string): { ok: boolean; warning?: string } => {
     const trimmed = companyName.trim();
     if (!trimmed) return { ok: false };
     const blocked = status === "error";
-    updateActiveProfile((profile) => ({
-      ...profile,
-      job_filter_config: {
-        ...profile.job_filter_config,
-        company_exclude_keywords: mergeUniqueKeywords(
-          profile.job_filter_config.company_exclude_keywords,
-          [trimmed],
-        ),
-      },
+    update((c) => ({
+      ...c,
+      global_company_blacklist: mergeUniqueKeywords(
+        c.global_company_blacklist,
+        [trimmed],
+      ),
     }));
     if (blocked) {
       return {
@@ -314,6 +369,8 @@ function MainShell({
       updateLlmRetryConfig={(llm_retry_config) => update((c) => ({ ...c, llm_retry_config }))}
       persistConfig={() => save()}
       updateJobFilter={(v: Partial<JobFilterConfig>) => updateProfileSection("job_filter_config", v)}
+      updateGlobalCompanyBlacklist={updateGlobalCompanyBlacklist}
+      importRulePack={importRulePack}
       updatePlatformFilter={updatePlatformFilter}
       updateGreet={(v: Partial<GreetConfig>) => updateProfileSection("greet_config", v)}
       updateGreetDefaultResource={(i: number, v: Partial<GreetResource>) =>
@@ -542,13 +599,24 @@ function MainShell({
             <Tooltip title="点击返回「自动投递」查看实时进度">
               <button
                 type="button"
-                className="header-status-pill is-running"
+                className={`header-status-pill ${
+                  headerTaskCounts.pausedAuth > 0 && headerTaskCounts.running === 0
+                    ? "is-paused-auth"
+                    : "is-running"
+                }`}
                 onClick={() => navigate("workspace")}
               >
                 <span className="of-pulse-dot" />
                 <span>
-                  运行中 {headerTaskCounts.running}
-                  {headerTaskCounts.queued > 0 ? ` · 排队 ${headerTaskCounts.queued}` : ""}
+                  {[
+                    headerTaskCounts.running > 0 ? `运行中 ${headerTaskCounts.running}` : null,
+                    headerTaskCounts.queued > 0 ? `排队 ${headerTaskCounts.queued}` : null,
+                    headerTaskCounts.pausedAuth > 0
+                      ? `登录已失效 ${headerTaskCounts.pausedAuth}`
+                      : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ") || `进行中 ${headerTaskCounts.active}`}
                 </span>
               </button>
             </Tooltip>

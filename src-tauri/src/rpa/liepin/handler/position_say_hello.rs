@@ -1,10 +1,13 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::{
     auto_analysis, browser,
-    config::{AnalysisTrigger, AppRuntimeConfig, ReplayResourceType, ReplyResource},
+    config::{
+        AnalysisTrigger, AppRuntimeConfig, JobFilterConfig, ReplayResourceType, ReplyResource,
+    },
     dao::{job_detail_dao, model::JobDetail},
     logger,
     rpa::{
@@ -14,17 +17,73 @@ use crate::{
         human_input,
         human_pace::GreetPacer,
         liepin::LIEPIN_SITE_URL,
-        run_flow::is_job_task_stop_requested,
+        run_flow::{current_job_task_id, is_job_task_stop_requested, PLATFORM_DAILY_CAP_PREFIX},
         schedule::{BudgetVerdict, RoundBudget},
     },
     utils::salary::decode_salary,
     verify,
 };
 use chrono::Local;
+use once_cell::sync::Lazy;
 use rust_drission::{utils::sleep_random_ms, ChromiumPage, Page};
 use serde::Deserialize;
 use serde_json::Value;
 use urlencoding::encode;
+
+static LIEPIN_ROTATION_CURSOR: Lazy<Mutex<HashMap<String, usize>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+fn build_search_pairs(job_filter_config: &JobFilterConfig) -> Vec<(String, Option<i64>)> {
+    let queries = job_filter_config.effective_queries();
+    let cities = job_filter_config.effective_cities();
+    let queries = if queries.is_empty() {
+        vec![String::new()]
+    } else {
+        queries
+    };
+    let cities = if cities.is_empty() {
+        vec![None]
+    } else {
+        cities
+    };
+    let mut pairs = Vec::with_capacity(queries.len() * cities.len());
+    for query in &queries {
+        for &city in &cities {
+            pairs.push((query.clone(), city));
+        }
+    }
+    pairs
+}
+
+fn next_rotation_start(
+    cursors: &mut HashMap<String, usize>,
+    cursor_key: &str,
+    count: usize,
+) -> usize {
+    if count <= 1 {
+        return 0;
+    }
+    if cursors.len() > 256 && !cursors.contains_key(cursor_key) {
+        cursors.clear();
+    }
+    let entry = cursors.entry(cursor_key.to_string()).or_insert(0);
+    let start = *entry % count;
+    *entry = (start + 1) % count;
+    start
+}
+
+fn take_liepin_rotation_start(config: &AppRuntimeConfig, count: usize) -> usize {
+    if count <= 1 {
+        return 0;
+    }
+    let cursor_key = current_job_task_id()
+        .or_else(|| config.active_job_profile.as_ref().map(|p| p.id.clone()))
+        .unwrap_or_else(|| "default".to_string());
+    LIEPIN_ROTATION_CURSOR
+        .lock()
+        .map(|mut cursors| next_rotation_start(&mut cursors, &cursor_key, count))
+        .unwrap_or(0)
+}
 
 pub async fn position_say_hello(
     config: &AppRuntimeConfig,
@@ -52,8 +111,10 @@ pub async fn position_say_hello_on_page(
     let mut round_greeted = 0u32;
     let mut consecutive_greet_failures = 0u32;
     let mut consecutive_detail_failures = 0u32;
-    let mut consecutive_pages_without_new_jobs = 0u32;
-    let search_url = build_job_search_url(&config);
+    let mut search_pairs = build_search_pairs(&config.job_filter_config);
+    let rotation_start = take_liepin_rotation_start(&config, search_pairs.len());
+    search_pairs.rotate_left(rotation_start);
+
     let mut processed_job_ids: HashSet<String> = job_detail_dao::list()
         .unwrap_or_default()
         .into_iter()
@@ -70,16 +131,7 @@ pub async fn position_say_hello_on_page(
     // 停顿仍是改造前那段固定间隔
     let mut pacer = GreetPacer::new(&config.humanize_config, budget.max_greets);
 
-    logger::info(format!("正在打开猎聘职位搜索页: {}", search_url))?;
-    page.get(&search_url)?;
-    sleep_random_ms(1200, 2000);
-    if liepin_security_challenge_present(page)? {
-        return Err(report_liepin_security_challenge());
-    }
-    apply_liepin_filters(page, &config)?;
-    sleep_random_ms(1200, 1800);
-
-    loop {
+    for (pair_idx, (active_query, active_city)) in search_pairs.iter().enumerate() {
         if is_job_task_stop_requested() {
             logger::info("猎聘求职任务已结束")?;
             return Ok(());
@@ -97,23 +149,41 @@ pub async fn position_say_hello_on_page(
                     "猎聘求职任务连续打招呼失败熔断",
                     reason,
                 );
+                return Err(anyhow::anyhow!("{reason}"));
             }
             return Ok(());
         }
+
+        let search_url = build_job_search_url_for(&config, active_query, *active_city);
+        if search_pairs.len() > 1 {
+            let city_label = active_city
+                .and_then(crate::utils::site::get_name_by_code)
+                .unwrap_or_else(|| "不限".to_string());
+            let query_label = if active_query.trim().is_empty() {
+                "不限"
+            } else {
+                active_query.as_str()
+            };
+            logger::info(format!(
+                "猎聘切换搜索条件（{}/{}）：关键词「{}」· 城市「{}」",
+                pair_idx + 1,
+                search_pairs.len(),
+                query_label,
+                city_label
+            ))?;
+        }
+        logger::info(format!("正在打开猎聘职位搜索页: {}", search_url))?;
+        browser::navigate_with_retry(page, &search_url, 2)?;
+        sleep_random_ms(1200, 2000);
         if liepin_security_challenge_present(page)? {
             return Err(report_liepin_security_challenge());
         }
+        apply_liepin_filters_for(page, &config, *active_city)?;
+        sleep_random_ms(1200, 1800);
 
-        let jobs = collect_jobs(page)?;
-        if jobs.is_empty() {
-            logger::info("猎聘暂无可处理岗位")?;
-            return Ok(());
-        }
+        let mut consecutive_pages_without_new_jobs = 0u32;
 
-        logger::info(format!("猎聘当前加载到{}条岗位", jobs.len()))?;
-        let mut stats = RoundStats::default();
-        let mut found_new_job = false;
-        for job in jobs {
+        loop {
             if is_job_task_stop_requested() {
                 logger::info("猎聘求职任务已结束")?;
                 return Ok(());
@@ -124,7 +194,6 @@ pub async fn position_say_hello_on_page(
                 round_started,
                 consecutive_greet_failures,
             ) {
-                logger::info(stats.summary())?;
                 logger::info(reason)?;
                 if verdict == BudgetVerdict::FailureLimit {
                     crate::notification::notify_current(
@@ -132,147 +201,226 @@ pub async fn position_say_hello_on_page(
                         "猎聘求职任务连续打招呼失败熔断",
                         reason,
                     );
+                    return Err(anyhow::anyhow!("{reason}"));
                 }
                 return Ok(());
             }
+            if liepin_security_challenge_present(page)? {
+                return Err(report_liepin_security_challenge());
+            }
 
-            stats.scanned += 1;
-            let db_id = format!("liepin:{}", job.platform_job_id);
-            if processed_job_ids.contains(&db_id)
-                || processed_job_ids.contains(&job.platform_job_id)
-            {
-                // 逐条打会把日志刷满，这里只计数，本页结束时汇总
-                stats.skipped_processed += 1;
-                continue;
+            let jobs = collect_jobs(page)?;
+            if jobs.is_empty() {
+                logger::info("猎聘暂无可处理岗位")?;
+                break;
             }
-            if seen_job_ids.contains(&job.platform_job_id) {
-                stats.skipped_seen_this_round += 1;
-                continue;
-            }
-            seen_job_ids.insert(job.platform_job_id.clone());
-            found_new_job = true;
 
-            let pre_decision = verify::pre_filter_decision(
-                &job.title,
-                &job.company_name,
-                &job.salary,
-                &config.job_filter_config,
-            );
-            if !pre_decision.matched {
-                stats.skipped_rule += 1;
-                processed_job_ids.insert(db_id.clone());
-                let _ = crate::dao::processed_job_dao::record(&db_id);
-                continue;
-            }
-            if config.job_filter_config.max_greets_per_company > 0 {
-                let existing_company_greets =
-                    job_detail_dao::count_by_company_normalized(&job.company_name).unwrap_or(0);
-                if let Some(reason) = verify::company_greet_limit_reason(
-                    &job.company_name,
-                    existing_company_greets,
-                    config.job_filter_config.max_greets_per_company,
+            logger::info(format!("猎聘当前加载到{}条岗位", jobs.len()))?;
+            let mut stats = RoundStats::default();
+            let mut found_new_job = false;
+            for job in jobs {
+                if is_job_task_stop_requested() {
+                    logger::info("猎聘求职任务已结束")?;
+                    return Ok(());
+                }
+                if let Some((verdict, reason)) = budget_stop_reason(
+                    &budget,
+                    round_greeted,
+                    round_started,
+                    consecutive_greet_failures,
                 ) {
+                    logger::info(stats.summary())?;
+                    logger::info(reason)?;
+                    if verdict == BudgetVerdict::FailureLimit {
+                        crate::notification::notify_current(
+                            crate::notification::NotificationEvent::RiskAlert,
+                            "猎聘求职任务连续打招呼失败熔断",
+                            reason,
+                        );
+                        return Err(anyhow::anyhow!("{reason}"));
+                    }
+                    return Ok(());
+                }
+
+                stats.scanned += 1;
+                let db_id = format!("liepin:{}", job.platform_job_id);
+                if processed_job_ids.contains(&db_id)
+                    || processed_job_ids.contains(&job.platform_job_id)
+                {
+                    // 逐条打会把日志刷满，这里只计数，本页结束时汇总
+                    stats.skipped_processed += 1;
+                    continue;
+                }
+                if seen_job_ids.contains(&job.platform_job_id) {
+                    stats.skipped_seen_this_round += 1;
+                    continue;
+                }
+                seen_job_ids.insert(job.platform_job_id.clone());
+                found_new_job = true;
+
+                let pre_decision = verify::pre_filter_decision_with_global(
+                    &job.title,
+                    &job.company_name,
+                    &job.salary,
+                    &config.job_filter_config,
+                    &config.global_company_blacklist,
+                );
+                if !pre_decision.matched {
                     stats.skipped_rule += 1;
-                    logger::info(format!("猎聘跳过 {}：{}", job.title, reason))?;
                     processed_job_ids.insert(db_id.clone());
                     let _ = crate::dao::processed_job_dao::record(&db_id);
                     continue;
                 }
-            }
-            // 「每个符合条件的岗位都投」是人做不到的事。放在语义复核之前，
-            // 跳过的岗位不烧模型额度
-            if pacer.should_skim() {
-                stats.skipped_humanize += 1;
-                logger::info(format!("拟人化跳过本岗位：{}", job.title))?;
-                continue;
+                if config.job_filter_config.max_greets_per_company > 0 {
+                    let existing_company_greets =
+                        job_detail_dao::count_by_company_normalized(&job.company_name).unwrap_or(0);
+                    if let Some(reason) = verify::company_greet_limit_reason(
+                        &job.company_name,
+                        existing_company_greets,
+                        config.job_filter_config.max_greets_per_company,
+                    ) {
+                        stats.skipped_rule += 1;
+                        logger::info(format!("猎聘跳过 {}：{}", job.title, reason))?;
+                        processed_job_ids.insert(db_id.clone());
+                        let _ = crate::dao::processed_job_dao::record(&db_id);
+                        continue;
+                    }
+                }
+                // 「每个符合条件的岗位都投」是人做不到的事。放在语义复核之前，
+                // 跳过的岗位不烧模型额度
+                if pacer.should_skim() {
+                    stats.skipped_humanize += 1;
+                    logger::info(format!("拟人化跳过本岗位：{}", job.title))?;
+                    continue;
+                }
+
+                logger::info(format!(
+                    "猎聘处理岗位：{} - {}",
+                    job.title, job.company_name
+                ))?;
+                let greeted = match greet_job(
+                    connection,
+                    job.clone(),
+                    config.clone(),
+                    active_query.as_str(),
+                )
+                .await
+                {
+                    Ok(GreetOutcome::Held) => {
+                        stats.skipped_hold += 1;
+                        consecutive_greet_failures = 0;
+                        false
+                    }
+                    Ok(GreetOutcome::DetailMissing) => {
+                        stats.skipped_detail += 1;
+                        consecutive_greet_failures = 0;
+                        consecutive_detail_failures += 1;
+                        if consecutive_detail_failures >= 3 {
+                            logger::warning("猎聘连续 3 个岗位未读取到职责，已停止本轮以避免重复访问")?;
+                            return Ok(());
+                        }
+                        false
+                    }
+                    Ok(GreetOutcome::RuleRejected) => {
+                        stats.skipped_rule += 1;
+                        consecutive_greet_failures = 0;
+                        consecutive_detail_failures = 0;
+                        processed_job_ids.insert(db_id.clone());
+                        let _ = crate::dao::processed_job_dao::record(&db_id);
+                        false
+                    }
+                    Ok(GreetOutcome::SemanticRejected) => {
+                        stats.skipped_ai += 1;
+                        consecutive_greet_failures = 0;
+                        processed_job_ids.insert(db_id.clone());
+                        let _ = crate::dao::processed_job_dao::record(&db_id);
+                        false
+                    }
+                    Ok(GreetOutcome::Greeted) => {
+                        stats.greeted += 1;
+                        round_greeted += 1;
+                        consecutive_greet_failures = 0;
+                        consecutive_detail_failures = 0;
+                        processed_job_ids.insert(format!("liepin:{}", job.platform_job_id));
+                        processed_job_ids.insert(job.platform_job_id.clone());
+                        true
+                    }
+                    Err(error) => {
+                        if browser::is_browser_disconnected_error(&error) {
+                            return Err(error.context("猎聘浏览器连接已断开，当前消息发送状态未确认；下一次操作重新连接"));
+                        }
+                        if error.to_string().contains(PLATFORM_DAILY_CAP_PREFIX) {
+                            let message = format!(
+                                "{} 猎聘今日沟通已达上限，已冻结今日投递",
+                                PLATFORM_DAILY_CAP_PREFIX
+                            );
+                            logger::warning(&message)?;
+                            crate::notification::notify_current(
+                                crate::notification::NotificationEvent::RiskAlert,
+                                "猎聘今日沟通已达上限",
+                                &message,
+                            );
+                            return Err(anyhow::anyhow!(message));
+                        }
+                        if error.to_string().contains("猎聘安全验证") {
+                            return Err(report_liepin_security_challenge());
+                        }
+                        stats.greet_failed += 1;
+                        consecutive_greet_failures += 1;
+                        logger::warning(greet_failure_message(&job.title, &job.company_name, &error))?;
+                        false
+                    }
+                };
+                // 停顿、以及连投若干条之后的休息都在这里面。收到停止请求时立即收尾，
+                // 不能让用户等完一段十几分钟的休息
+                if !pacer.after_greet(greeted).await {
+                    logger::info(stats.summary())?;
+                    logger::info("猎聘求职任务已结束")?;
+                    return Ok(());
+                }
             }
 
-            logger::info(format!(
-                "猎聘处理岗位：{} - {}",
-                job.title, job.company_name
-            ))?;
-            let greeted = match greet_job(connection, job.clone(), config.clone()).await {
-                Ok(GreetOutcome::Held) => {
-                    stats.skipped_hold += 1;
-                    consecutive_greet_failures = 0;
-                    false
+            logger::info(stats.summary())?;
+            if let Some(summary) = pacer.summary() {
+                logger::info(summary)?;
+            }
+
+            if let Some((verdict, reason)) = budget_stop_reason(
+                &budget,
+                round_greeted,
+                round_started,
+                consecutive_greet_failures,
+            ) {
+                logger::info(reason)?;
+                if verdict == BudgetVerdict::FailureLimit {
+                    crate::notification::notify_current(
+                        crate::notification::NotificationEvent::RiskAlert,
+                        "猎聘求职任务连续打招呼失败熔断",
+                        reason,
+                    );
+                    return Err(anyhow::anyhow!("{reason}"));
                 }
-                Ok(GreetOutcome::DetailMissing) => {
-                    stats.skipped_detail += 1;
-                    consecutive_greet_failures = 0;
-                    consecutive_detail_failures += 1;
-                    if consecutive_detail_failures >= 3 {
-                        logger::warning("猎聘连续 3 个岗位未读取到职责，已停止本轮以避免重复访问")?;
-                        return Ok(());
-                    }
-                    false
-                }
-                Ok(GreetOutcome::RuleRejected) => {
-                    stats.skipped_rule += 1;
-                    consecutive_greet_failures = 0;
-                    consecutive_detail_failures = 0;
-                    processed_job_ids.insert(db_id.clone());
-                    let _ = crate::dao::processed_job_dao::record(&db_id);
-                    false
-                }
-                Ok(GreetOutcome::SemanticRejected) => {
-                    stats.skipped_ai += 1;
-                    consecutive_greet_failures = 0;
-                    processed_job_ids.insert(db_id.clone());
-                    let _ = crate::dao::processed_job_dao::record(&db_id);
-                    false
-                }
-                Ok(GreetOutcome::Greeted) => {
-                    stats.greeted += 1;
-                    round_greeted += 1;
-                    consecutive_greet_failures = 0;
-                    consecutive_detail_failures = 0;
-                    processed_job_ids.insert(format!("liepin:{}", job.platform_job_id));
-                    processed_job_ids.insert(job.platform_job_id.clone());
-                    true
-                }
-                Err(error) => {
-                    if browser::is_browser_disconnected_error(&error) {
-                        return Err(error.context("猎聘浏览器连接已断开，当前消息发送状态未确认；下一次操作重新连接"));
-                    }
-                    if error.to_string().contains("猎聘安全验证") {
-                        return Err(report_liepin_security_challenge());
-                    }
-                    stats.greet_failed += 1;
-                    consecutive_greet_failures += 1;
-                    logger::warning(greet_failure_message(&job.title, &job.company_name, &error))?;
-                    false
-                }
-            };
-            // 停顿、以及连投若干条之后的休息都在这里面。收到停止请求时立即收尾，
-            // 不能让用户等完一段十几分钟的休息
-            if !pacer.after_greet(greeted).await {
-                logger::info(stats.summary())?;
-                logger::info("猎聘求职任务已结束")?;
                 return Ok(());
             }
-        }
 
-        logger::info(stats.summary())?;
-        if let Some(summary) = pacer.summary() {
-            logger::info(summary)?;
-        }
-
-        if found_new_job {
-            consecutive_pages_without_new_jobs = 0;
-        } else {
-            consecutive_pages_without_new_jobs += 1;
-            if consecutive_pages_without_new_jobs >= 2 {
-                logger::info("猎聘连续两次滚动未加载新岗位，结束本轮扫描")?;
-                return Ok(());
+            if found_new_job {
+                consecutive_pages_without_new_jobs = 0;
+            } else {
+                consecutive_pages_without_new_jobs += 1;
+                if consecutive_pages_without_new_jobs >= 2 {
+                    logger::info("猎聘连续两次滚动未加载新岗位，结束当前搜索条件扫描")?;
+                    break;
+                }
             }
-        }
 
-        if !scroll_next(page)? {
-            logger::info("猎聘岗位列表已触底")?;
-            return Ok(());
+            if !scroll_next(page)? {
+                logger::info("猎聘岗位列表已触底")?;
+                break;
+            }
         }
     }
+
+    Ok(())
 }
 
 fn report_liepin_security_challenge() -> anyhow::Error {
@@ -356,15 +504,23 @@ impl RoundStats {
     }
 }
 
+#[allow(dead_code)]
 fn build_job_search_url(config: &AppRuntimeConfig) -> String {
-    let query = config
-        .job_filter_config
-        .query
-        .as_deref()
-        .unwrap_or_default()
-        .trim();
+    build_job_search_url_for(
+        config,
+        config.job_filter_config.query.as_deref().unwrap_or_default(),
+        config.job_filter_config.city,
+    )
+}
 
-    let liepin_filter = resolve_liepin_filter(config);
+fn build_job_search_url_for(
+    config: &AppRuntimeConfig,
+    query: &str,
+    city: Option<i64>,
+) -> String {
+    let query = query.trim();
+
+    let liepin_filter = resolve_liepin_filter_for(config, city);
     let mut params = vec!["inputFrom=".to_string()];
 
     if !query.is_empty() {
@@ -403,13 +559,20 @@ struct ResolvedLiepinFilter {
     comp_tag: Vec<String>,
 }
 
+#[allow(dead_code)]
 fn resolve_liepin_filter(config: &AppRuntimeConfig) -> ResolvedLiepinFilter {
+    resolve_liepin_filter_for(config, config.job_filter_config.city)
+}
+
+fn resolve_liepin_filter_for(
+    config: &AppRuntimeConfig,
+    city: Option<i64>,
+) -> ResolvedLiepinFilter {
     let common = &config.job_filter_config;
     let override_filter = &config.platform_filter_config.liepin;
 
     ResolvedLiepinFilter {
-        dq: common
-            .city
+        dq: city
             .and_then(map_common_city_to_liepin_dq)
             .or_else(|| override_filter.dq.clone()),
         salary_code: override_filter
@@ -495,8 +658,17 @@ fn push_vec_param(params: &mut Vec<String>, key: &str, values: &[String]) {
     }
 }
 
+#[allow(dead_code)]
 fn apply_liepin_filters(page: &Page, config: &AppRuntimeConfig) -> Result<(), anyhow::Error> {
-    let value = page.run_js_await(&build_apply_liepin_filter_script(config))?;
+    apply_liepin_filters_for(page, config, config.job_filter_config.city)
+}
+
+fn apply_liepin_filters_for(
+    page: &Page,
+    config: &AppRuntimeConfig,
+    city: Option<i64>,
+) -> Result<(), anyhow::Error> {
+    let value = page.run_js_await(&build_apply_liepin_filter_script_for(config, city))?;
     let result = value.get("value").cloned().unwrap_or(value);
 
     // 顺利应用时不必汇报，只有页面上没找到对应筛选项才值得提醒
@@ -520,8 +692,16 @@ fn apply_liepin_filters(page: &Page, config: &AppRuntimeConfig) -> Result<(), an
     Ok(())
 }
 
+#[allow(dead_code)]
 fn build_apply_liepin_filter_script(config: &AppRuntimeConfig) -> String {
-    let filter = resolve_liepin_filter(config);
+    build_apply_liepin_filter_script_for(config, config.job_filter_config.city)
+}
+
+fn build_apply_liepin_filter_script_for(
+    config: &AppRuntimeConfig,
+    city: Option<i64>,
+) -> String {
+    let filter = resolve_liepin_filter_for(config, city);
     let mut items: Vec<(&str, &str)> = Vec::new();
 
     if let Some(value) = filter
@@ -781,117 +961,118 @@ async fn greet_job(
     browser_page: &ChromiumPage,
     mut job: RpaJob,
     config: AppRuntimeConfig,
+    active_query: &str,
 ) -> Result<GreetOutcome, anyhow::Error> {
     if job.detail_url.is_empty() {
         logger::warning("猎聘岗位缺少详情链接，跳过")?;
         return Ok(GreetOutcome::DetailMissing);
     }
 
-    let page = browser::new_stealth_tab(browser_page)?;
-    let result = async {
-        page.get(&job.detail_url)?;
-        sleep_random_ms(1200, 2000);
-        if liepin_security_challenge_present(&page)? {
-            anyhow::bail!("猎聘安全验证")
-        }
+    let mut scoped_tab = browser::ScopedTab::new(browser::new_stealth_tab(browser_page)?);
+    let mut retain_for_challenge = false;
+    let result = {
+        let page = scoped_tab.page();
+        async {
+            browser::navigate_with_retry(page, &job.detail_url, 2)?;
+            sleep_random_ms(1200, 2000);
+            if liepin_security_challenge_present(page)? {
+                let _ = browser::retain_task_tab(page);
+                retain_for_challenge = true;
+                anyhow::bail!("猎聘安全验证")
+            }
 
-        job.detail = text_from_first(
-            &page,
-            &[
-                ".job-intro-container",
-                ".job-detail-box",
-                ".job-description",
-                "[class*='job-intro']",
-                "[class*='description']",
-            ],
-        )?;
-        if job.detail.trim().is_empty() {
-            logger::warning(format!("猎聘岗位 {} 未读取到职责，跳过", job.title))?;
-            return Ok(GreetOutcome::DetailMissing);
-        }
+            job.detail = text_from_first(
+                page,
+                &[
+                    ".job-intro-container",
+                    ".job-detail-box",
+                    ".job-description",
+                    "[class*='job-intro']",
+                    "[class*='description']",
+                ],
+            )?;
+            if job.detail.trim().is_empty() {
+                logger::warning(format!("猎聘岗位 {} 未读取到职责，跳过", job.title))?;
+                return Ok(GreetOutcome::DetailMissing);
+            }
 
-        let filter_decision = verify::filter_decision(&job, &config);
-        if !filter_decision.matched {
-            logger::info(format!(
-                "猎聘岗位规则筛选未通过，跳过：{}（{}）",
-                job.title, filter_decision.reason
-            ))?;
-            return Ok(GreetOutcome::RuleRejected);
-        }
+            let filter_decision = verify::filter_decision(&job, &config);
+            if !filter_decision.matched {
+                logger::info(format!(
+                    "猎聘岗位规则筛选未通过，跳过：{}（{}）",
+                    job.title, filter_decision.reason
+                ))?;
+                return Ok(GreetOutcome::RuleRejected);
+            }
 
-        if config.job_filter_config.enable_semantic_filter {
-            match crate::llm::evaluate_job_match(&config, &job).await {
-                Ok(decision) if decision.matched => logger::info(format!(
-                    "猎聘 AI 岗位复核通过（{}分）：{}",
-                    decision.score, decision.reason
-                ))?,
-                Ok(decision) => {
-                    logger::info(format!(
-                        "猎聘 AI 岗位复核未通过，跳过（{}分）：{}",
+            if config.job_filter_config.enable_semantic_filter {
+                match crate::llm::evaluate_job_match(&config, &job).await {
+                    Ok(decision) if decision.matched => logger::info(format!(
+                        "猎聘 AI 岗位复核通过（{}分）：{}",
                         decision.score, decision.reason
-                    ))?;
-                    return Ok(GreetOutcome::SemanticRejected);
-                }
-                Err(error) => {
-                    logger::warning(format!(
-                        "猎聘 AI 岗位复核失败，为避免误投已跳过：{}",
-                        error
-                    ))?;
-                    return Ok(GreetOutcome::SemanticRejected);
+                    ))?,
+                    Ok(decision) => {
+                        logger::info(format!(
+                            "猎聘 AI 岗位复核未通过，跳过（{}分）：{}",
+                            decision.score, decision.reason
+                        ))?;
+                        return Ok(GreetOutcome::SemanticRejected);
+                    }
+                    Err(error) => {
+                        logger::warning(format!(
+                            "猎聘 AI 岗位复核失败，为避免误投已跳过：{}",
+                            error
+                        ))?;
+                        return Ok(GreetOutcome::SemanticRejected);
+                    }
                 }
             }
-        }
 
-        auto_analysis::schedule(
-            &build_job_detail(&job, &config, false),
-            AnalysisTrigger::FilterPassed,
-            &config,
-        );
+            auto_analysis::schedule(
+                &build_job_detail(&job, &config, false, Some(active_query)),
+                AnalysisTrigger::FilterPassed,
+                &config,
+            );
 
-        if is_external_apply_only(&page)? {
-            logger::info(format!(
-                "猎聘跳过 {}，该岗位仅支持外部网申，未生成或发送站内消息",
-                job.title
-            ))?;
-            return Ok(GreetOutcome::Held);
-        }
-
-        let resume_sent = match build_greet_resources(&config, &job).await? {
-            // 整轮取消：既不发文本也不发图片，也不记为已沟通
-            SendVerdict::Hold(reason) => {
-                logger::info(format!("猎聘跳过 {}，未发送任何内容：{reason}", job.title))?;
+            if is_external_apply_only(page)? {
+                logger::info(format!(
+                    "猎聘跳过 {}，该岗位仅支持外部网申，未生成或发送站内消息",
+                    job.title
+                ))?;
                 return Ok(GreetOutcome::Held);
             }
-            SendVerdict::Send(resources) => {
-                let entry = click_first(
-                    &page,
-                    LIEPIN_CONTACT_ENTRY_SELECTORS,
-                )?;
-                if entry_sends_resume(entry) {
-                    logger::info("猎聘已点击投简历入口，继续发送招呼消息")?;
-                }
-                sleep_random_ms(800, 1200);
-                send_resources(&page, resources)?;
-                let resume_sent = confirm_resume_delivery(&page)?;
-                if !resume_sent {
-                    logger::warning("猎聘消息已发送，但尚未确认简历投递，保留简历未投递状态")?;
-                }
-                resume_sent
-            }
-        };
-        let saved = save_job_detail(&job, &config, resume_sent);
-        auto_analysis::schedule(&saved, AnalysisTrigger::GreetSent, &config);
-        logger::info(format!("猎聘 {} 初次沟通成功", job.title))?;
-        Ok(GreetOutcome::Greeted)
-    }
-    .await;
-    let close_result = page.close();
 
-    match (result, close_result) {
-        (Ok(sent), Ok(())) => Ok(sent),
-        (Err(err), _) => Err(err),
-        (Ok(_), Err(err)) => Err(err.into()),
+            let resume_sent = match build_greet_resources(&config, &job).await? {
+                // 整轮取消：既不发文本也不发图片，也不记为已沟通
+                SendVerdict::Hold(reason) => {
+                    logger::info(format!("猎聘跳过 {}，未发送任何内容：{reason}", job.title))?;
+                    return Ok(GreetOutcome::Held);
+                }
+                SendVerdict::Send(resources) => {
+                    let entry = click_first(page, LIEPIN_CONTACT_ENTRY_SELECTORS)?;
+                    if entry_sends_resume(entry) {
+                        logger::info("猎聘已点击投简历入口，继续发送招呼消息")?;
+                    }
+                    sleep_random_ms(800, 1200);
+                    send_resources(page, resources)?;
+                    let resume_sent = confirm_resume_delivery(page)?;
+                    if !resume_sent {
+                        logger::warning("猎聘消息已发送，但尚未确认简历投递，保留简历未投递状态")?;
+                    }
+                    resume_sent
+                }
+            };
+            let saved = save_job_detail(&job, &config, resume_sent, Some(active_query));
+            auto_analysis::schedule(&saved, AnalysisTrigger::GreetSent, &config);
+            logger::info(format!("猎聘 {} 初次沟通成功", job.title))?;
+            Ok(GreetOutcome::Greeted)
+        }
+        .await
+    };
+    if retain_for_challenge {
+        scoped_tab.retain();
     }
+    result
 }
 
 fn greet_failure_message(title: &str, company_name: &str, error: &anyhow::Error) -> String {
@@ -1273,6 +1454,23 @@ fn send_text_resource(page: &Page, text: &str) -> Result<(), anyhow::Error> {
         .get("reason")
         .and_then(|value| value.as_str())
         .unwrap_or("unknown");
+    let detail = result
+        .get("detail")
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
+
+    if reason == "daily_cap" || is_liepin_daily_cap_text(detail) || is_liepin_daily_cap_text(reason)
+    {
+        return Err(anyhow::anyhow!(
+            "{} 猎聘今日沟通已达上限，已冻结今日投递{}",
+            PLATFORM_DAILY_CAP_PREFIX,
+            if detail.trim().is_empty() {
+                String::new()
+            } else {
+                format!("（{}）", detail.trim())
+            }
+        ));
+    }
 
     if !success {
         return Err(anyhow::anyhow!("消息发送失败：{}", reason));
@@ -1346,17 +1544,65 @@ fn build_send_text_script(text: &str) -> String {
     script
 }
 
+pub(crate) fn is_liepin_daily_cap_text(text: &str) -> bool {
+    const CAP_PHRASES: &[&str] = &[
+        "今日沟通人数已达上限",
+        "今日沟通次数已达上限",
+        "今日沟通已达上限",
+        "今日沟通数已达上限",
+        "沟通次数已达上限",
+        "今日打招呼已达上限",
+        "今日打招呼次数已达上限",
+        "打招呼已达上限",
+        "打招呼次数已达上限",
+        "次数已用完",
+    ];
+    let normalized: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    if CAP_PHRASES.iter().any(|phrase| normalized.contains(phrase)) {
+        return true;
+    }
+    (normalized.contains("今日沟通") && normalized.contains("上限"))
+        || (normalized.contains("今日打招呼") && normalized.contains("上限"))
+        || (normalized.contains("打招呼") && normalized.contains("上限"))
+}
+
+fn greet_mode_label(config: &AppRuntimeConfig) -> String {
+    if config.greet_config.enable_llm && config.llm_active() {
+        "llm".to_string()
+    } else {
+        "static".to_string()
+    }
+}
+
 /// 按当前任务上下文拼出岗位记录。
 /// 打招呼后落库和「筛选通过即分析」共用它——后者触发时岗位还没入库，只能拿这份内存数据去分析。
-fn build_job_detail(job: &RpaJob, config: &AppRuntimeConfig, resume_sent: bool) -> JobDetail {
+fn build_job_detail(
+    job: &RpaJob,
+    config: &AppRuntimeConfig,
+    resume_sent: bool,
+    active_query: Option<&str>,
+) -> JobDetail {
     let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let active = config.active_job_profile.as_ref();
+    let search_query = active_query
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            config
+                .job_filter_config
+                .query
+                .as_deref()
+                .map(str::trim)
+                .filter(|q| !q.is_empty())
+                .map(str::to_string)
+        });
     JobDetail {
         resume_delivery_pending: false,
         source_url: Some(job.detail_url.clone()),
         id: format!("liepin:{}", job.platform_job_id),
         platform: "liepin".to_string(),
-        source_task_id: crate::rpa::run_flow::current_job_task_id(),
+        source_task_id: current_job_task_id(),
         profile_id: active.map(|profile| profile.id.clone()),
         profile_name: active.map(|profile| profile.name.clone()),
         profile_snapshot_id: active.map(|profile| profile.snapshot_id.clone()),
@@ -1373,11 +1619,18 @@ fn build_job_detail(job: &RpaJob, config: &AppRuntimeConfig, resume_sent: bool) 
         pipeline_stage: None,
         notes: None,
         interview_at: None,
+        search_query,
+        greet_mode: Some(greet_mode_label(config)),
     }
 }
 
-fn save_job_detail(job: &RpaJob, config: &AppRuntimeConfig, resume_sent: bool) -> JobDetail {
-    let job_detail = build_job_detail(job, config, resume_sent);
+fn save_job_detail(
+    job: &RpaJob,
+    config: &AppRuntimeConfig,
+    resume_sent: bool,
+    active_query: Option<&str>,
+) -> JobDetail {
+    let job_detail = build_job_detail(job, config, resume_sent, active_query);
 
     if let Err(e) = job_detail_dao::create(job_detail.clone()) {
         let _ = logger::warning(format!("保存猎聘岗位数据失败: {}", e));
@@ -1707,8 +1960,7 @@ mod tests {
         let body = &source[start..end];
         assert!(!body.contains("Page.bringToFront"));
         assert!(!body.contains("Target.activateTarget"));
-        assert!(body.contains("let close_result = page.close()"));
-        assert!(body.contains("match (result, close_result)"));
+        assert!(body.contains("browser::ScopedTab::new"));
     }
 
     #[test]
@@ -1771,10 +2023,12 @@ mod tests {
         };
         let job = candidate_to_rpa_job(candidate).unwrap();
 
-        let detail = build_job_detail(&job, &default_app_config(), true);
+        let detail = build_job_detail(&job, &default_app_config(), true, Some("AI应用工程师"));
 
         assert!(detail.is_send_resume);
         assert!(detail.resume_sent_at.is_some());
+        assert_eq!(detail.search_query.as_deref(), Some("AI应用工程师"));
+        assert_eq!(detail.greet_mode.as_deref(), Some("static"));
     }
 
 
@@ -1973,5 +2227,67 @@ mod tests {
             parse_salary_from_link_text("Spark 架构师 【 上海 】 1.5-2.5万/月"),
             "1.5-2.5万/月"
         );
+    }
+
+    #[test]
+    fn liepin_daily_cap_text_matches_cap_phrases_and_ignores_ordinary_errors() {
+        for text in [
+            "今日沟通人数已达上限",
+            "您的沟通次数已达上限，请明天再来",
+            "今日打招呼已达上限",
+            "打招呼次数已达上限",
+            "今日免费沟通次数已用完",
+        ] {
+            assert!(
+                is_liepin_daily_cap_text(text),
+                "expected daily cap match for: {text}"
+            );
+        }
+        for normal in [
+            "send-button-missing",
+            "chat-composer-timeout",
+            "priority-modal-close-timeout",
+            "blocked-modal:安全验证",
+            "",
+        ] {
+            assert!(
+                !is_liepin_daily_cap_text(normal),
+                "unexpected daily cap match for: {normal}"
+            );
+        }
+    }
+
+    #[test]
+    fn send_text_script_includes_daily_cap_detection() {
+        let script = build_send_text_script("你好");
+        assert!(script.contains("DAILY_CAP_RE"));
+        assert!(script.contains("reason: \"daily_cap\""));
+    }
+
+    #[test]
+    fn liepin_search_pairs_rotate_round_robin_and_build_pair_urls() {
+        let mut config = default_app_config();
+        config.job_filter_config.query = Some("大模型应用, Rust".to_string());
+        config.job_filter_config.cities = vec![101020100, 101280600];
+        let pairs = build_search_pairs(&config.job_filter_config);
+        assert_eq!(
+            pairs,
+            vec![
+                ("大模型应用".to_string(), Some(101020100)),
+                ("大模型应用".to_string(), Some(101280600)),
+                ("Rust".to_string(), Some(101020100)),
+                ("Rust".to_string(), Some(101280600)),
+            ]
+        );
+
+        let mut cursors = HashMap::new();
+        assert_eq!(next_rotation_start(&mut cursors, "lp-task", 3), 0);
+        assert_eq!(next_rotation_start(&mut cursors, "lp-task", 3), 1);
+        assert_eq!(next_rotation_start(&mut cursors, "lp-task", 3), 2);
+        assert_eq!(next_rotation_start(&mut cursors, "lp-task", 3), 0);
+
+        let url = build_job_search_url_for(&config, "Rust 开发", Some(101280600));
+        assert!(url.contains("key=Rust"));
+        assert!(url.contains("dq=050090"));
     }
 }

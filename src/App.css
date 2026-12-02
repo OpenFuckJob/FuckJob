@@ -296,6 +296,16 @@ input {
   color: #34d399;
 }
 
+.header-status-pill.is-paused-auth {
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.12);
+  color: #b45309;
+}
+
+[data-theme="dark"] .header-status-pill.is-paused-auth {
+  color: #fbbf24;
+}
+
 .header-status-pill.is-urgent {
   border-color: rgba(244, 63, 94, 0.42);
   background: rgba(244, 63, 94, 0.1);

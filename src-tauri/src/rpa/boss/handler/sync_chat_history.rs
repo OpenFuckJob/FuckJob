@@ -800,6 +800,8 @@ pub(super) fn live_job_context(job_id: &str, body: &str) -> Option<JobDetail> {
         pipeline_stage: None,
         notes: None,
         interview_at: None,
+        search_query: None,
+        greet_mode: None,
         created_at: String::new(),
         resume_sent_at: None,
         updated_at: String::new(),
@@ -1009,6 +1011,8 @@ fn apply_boss_list_entry(
         pipeline_stage: None,
         notes: None,
         interview_at: None,
+        search_query: None,
+        greet_mode: None,
         created_at: created_at.clone(),
         resume_sent_at: entry.resume_sent.then_some(created_at),
         updated_at: now,
@@ -1147,7 +1151,7 @@ pub async fn sync_chat_history_on_page(
     // 整轮同步仅保留单个 CDP 监听器，避免循环内反复创建 WebSocket 监听线程泄漏
     let friend_list_listener = page.listen_url("zprelation/friend/").ok();
 
-    page.get(BOSS_CHAT_URL).context("打开 BOSS 沟通页面失败")?;
+    browser::navigate_with_retry(page, BOSS_CHAT_URL, 2).context("打开 BOSS 沟通页面失败")?;
     chat_list::wait_for_chat_page(page, Duration::from_secs(45))?;
 
     if matches!(
@@ -1163,6 +1167,7 @@ pub async fn sync_chat_history_on_page(
             last_updated: 0,
             last_unread_total: 0,
             last_error: None,
+            ..Default::default()
         });
         return Ok(ChatHistorySyncResult::default());
     }
@@ -1390,6 +1395,7 @@ pub async fn sync_chat_history_on_page(
         last_updated: result.jobs_updated + result.jobs_inserted,
         last_unread_total: result.unread_total,
         last_error: None,
+        ..Default::default()
     })?;
 
     logger::info(format!(
@@ -1770,6 +1776,8 @@ mod tests {
             pipeline_stage: None,
             notes: None,
             interview_at: None,
+            search_query: None,
+            greet_mode: None,
             created_at: String::new(),
             resume_sent_at: None,
             updated_at: String::new(),

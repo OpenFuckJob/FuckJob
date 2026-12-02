@@ -46,6 +46,7 @@ import {
   NotificationConfig,
   DEFAULT_PERIODIC_DELIVERY_CONFIG,
   getAnalysisConfig,
+  getEffectiveCities,
   getJobProfiles,
   getReplyPollingConfig,
   getPeriodicDeliveryConfig,
@@ -84,8 +85,9 @@ import {
   stageOptions,
   scaleOptions,
   industryTreeOptions,
-  nationwideCityCode,
   cityTreeOptions,
+  findCityPaths,
+  normalizeCityCascaderChange,
 } from "@/lib/constants";
 import {
   ProductOutlined,
@@ -133,6 +135,7 @@ import { LlmConfigPanel } from "./LlmConfigPanel";
 import { DataManagementPanel } from "./DataManagementPanel";
 import { AboutPanel } from "./AboutPanel";
 import { BasicSettingsView } from "./BasicSettingsView";
+import { GlobalBlacklistSection } from "./GlobalBlacklistSection";
 import { AiFeatureGate } from "@/components/AiFeatureGate";
 
 const { Title, Text } = Typography;
@@ -434,6 +437,8 @@ export interface ConfigPageProps {
   updateLlmRetryConfig: (next: AppRuntimeConfig["llm_retry_config"]) => void;
   persistConfig: () => Promise<boolean>;
   updateJobFilter: (next: Partial<JobFilterConfig>) => void;
+  updateGlobalCompanyBlacklist: (companies: string[]) => void;
+  importRulePack: (raw: string) => { ok: boolean; message: string };
   updatePlatformFilter: (next: Partial<PlatformFilterConfig>) => void;
   updateGreet: (next: Partial<GreetConfig>) => void;
   updateGreetDefaultResource: (
@@ -1026,22 +1031,9 @@ export function ConfigPage(props: ConfigPageProps) {
 
   // 当外部配置改变时（如首次加载），更新表单
   useEffect(() => {
-    // 转换城市和行业代码为 Cascader 要求的路径格式
+    // 转换行业代码为 Cascader 要求的路径格式
     const config = { ...props.config };
     const jobFilter = { ...config.job_filter_config };
-
-    // 全国是单层虚拟节点；普通城市仍是 Cascader 路径。
-    if (jobFilter.city === nationwideCityCode) {
-      (jobFilter as any).city = [nationwideCityCode];
-    } else if (jobFilter.city) {
-      for (const prov of cityTreeOptions) {
-        const city = prov.children?.find((c) => c.value === jobFilter.city);
-        if (city) {
-          (jobFilter as any).city = [prov.value, city.value];
-          break;
-        }
-      }
-    }
 
     // 还原行业路径 [[parentCode, childCode], ...]
     if (jobFilter.industry && jobFilter.industry.length > 0) {
@@ -1156,11 +1148,12 @@ export function ConfigPage(props: ConfigPageProps) {
             <Row gutter={[24, 16]}>
               <Col xs={24} md={12}>
                 <Form.Item
-                  label="岗位关键词"
+                  label="目标岗位"
                   name={["job_filter_config", "query"]}
                 >
                   <Input
-                    placeholder="输入搜索关键词"
+                    placeholder="前端开发、React、全栈工程师"
+                    title="支持逗号或顿号分隔多个岗位词，自动依次轮询搜索"
                     onChange={(e) =>
                       props.updateJobFilter({ query: e.target.value || null })
                     }
@@ -1190,21 +1183,31 @@ export function ConfigPage(props: ConfigPageProps) {
                 </Form.Item>
               </Col>
               <Col xs={24} md={12}>
-                <Form.Item
-                  label="目标城市"
-                  name={["job_filter_config", "city"]}
-                >
+                <Form.Item label="目标城市">
                   <Cascader
+                    multiple
                     options={cityTreeOptions}
-                    placeholder="选择目标城市"
+                    placeholder="默认全国"
                     showSearch
                     expandTrigger="hover"
-                    onChange={(v) =>
+                    maxTagCount="responsive"
+                    showCheckedStrategy={Cascader.SHOW_CHILD}
+                    value={findCityPaths(
+                      getEffectiveCities(props.config.job_filter_config),
+                    )}
+                    onChange={(values) => {
+                      const prevCities = getEffectiveCities(
+                        props.config.job_filter_config,
+                      );
+                      const nextCities = normalizeCityCascaderChange(
+                        values as Array<Array<string | number>>,
+                        prevCities,
+                      );
                       props.updateJobFilter({
-                        city: (v?.[v.length - 1] as number) || null,
-                      })
-                    }
-                    displayRender={(labels) => labels[labels.length - 1]}
+                        cities: nextCities,
+                        city: nextCities[0] ?? null,
+                      });
+                    }}
                   />
                 </Form.Item>
               </Col>
@@ -1383,6 +1386,13 @@ export function ConfigPage(props: ConfigPageProps) {
                     }
                   />
                 </Form.Item>
+              </Col>
+              <Col xs={24}>
+                <GlobalBlacklistSection
+                  config={props.config}
+                  updateGlobalCompanyBlacklist={props.updateGlobalCompanyBlacklist}
+                  importRulePack={props.importRulePack}
+                />
               </Col>
             </Row>
             </div>
@@ -2965,6 +2975,8 @@ export function ConfigPage(props: ConfigPageProps) {
               dirty={props.dirty}
               onSelectResumePdf={selectResumePdf}
               updateJobFilter={props.updateJobFilter}
+              updateGlobalCompanyBlacklist={props.updateGlobalCompanyBlacklist}
+              importRulePack={props.importRulePack}
               updateResume={props.updateResume}
               updateGreet={props.updateGreet}
               updateGreetDefaultResource={props.updateGreetDefaultResource}

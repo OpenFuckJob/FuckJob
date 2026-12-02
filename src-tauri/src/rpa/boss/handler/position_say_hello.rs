@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::{
@@ -15,17 +16,75 @@ use crate::{
         greet::build_greet_resources,
         human_input,
         human_pace::GreetPacer,
-        run_flow::is_job_task_stop_requested,
-        run_flow::PlatformKind,
+        run_flow::{
+            current_job_task_id, is_job_task_stop_requested, PlatformKind,
+            PLATFORM_DAILY_CAP_PREFIX,
+        },
         schedule::{BudgetVerdict, RoundBudget},
     },
     utils::salary::decode_salary,
     verify,
 };
 use chrono::Local;
+use once_cell::sync::Lazy;
 use rust_drission::{utils::sleep_random_ms, ChromiumPage, DataPacket, Element, Page};
 use serde_json::Value;
 use urlencoding::encode;
+
+static BOSS_ROTATION_CURSOR: Lazy<Mutex<HashMap<String, usize>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+fn build_search_pairs(job_filter_config: &JobFilterConfig) -> Vec<(String, Option<i64>)> {
+    let queries = job_filter_config.effective_queries();
+    let cities = job_filter_config.effective_cities();
+    let queries = if queries.is_empty() {
+        vec![String::new()]
+    } else {
+        queries
+    };
+    let cities = if cities.is_empty() {
+        vec![None]
+    } else {
+        cities
+    };
+    let mut pairs = Vec::with_capacity(queries.len() * cities.len());
+    for query in &queries {
+        for &city in &cities {
+            pairs.push((query.clone(), city));
+        }
+    }
+    pairs
+}
+
+fn next_rotation_start(
+    cursors: &mut HashMap<String, usize>,
+    cursor_key: &str,
+    count: usize,
+) -> usize {
+    if count <= 1 {
+        return 0;
+    }
+    if cursors.len() > 256 && !cursors.contains_key(cursor_key) {
+        cursors.clear();
+    }
+    let entry = cursors.entry(cursor_key.to_string()).or_insert(0);
+    let start = *entry % count;
+    *entry = (start + 1) % count;
+    start
+}
+
+fn take_boss_rotation_start(config: &AppRuntimeConfig, count: usize) -> usize {
+    if count <= 1 {
+        return 0;
+    }
+    let cursor_key = current_job_task_id()
+        .or_else(|| config.active_job_profile.as_ref().map(|p| p.id.clone()))
+        .unwrap_or_else(|| "default".to_string());
+    BOSS_ROTATION_CURSOR
+        .lock()
+        .map(|mut cursors| next_rotation_start(&mut cursors, &cursor_key, count))
+        .unwrap_or(0)
+}
 
 // 岗位打招呼轰炸
 pub async fn position_say_hello(
@@ -51,7 +110,10 @@ pub async fn position_say_hello_on_page(
 ) -> Result<(), anyhow::Error> {
     let app_runtime_config = app_runtime_config.clone();
     let round_started = Instant::now();
-    let search_url = build_job_search_url(&app_runtime_config.job_filter_config);
+    let mut search_pairs = build_search_pairs(&app_runtime_config.job_filter_config);
+    let rotation_start = take_boss_rotation_start(&app_runtime_config, search_pairs.len());
+    search_pairs.rotate_left(rotation_start);
+
     // 加载本地已处理的岗位ID，用于去重
     let mut processed_job_ids: HashSet<String> = job_detail_dao::list()
         .unwrap_or_default()
@@ -61,40 +123,6 @@ pub async fn position_say_hello_on_page(
         .collect();
     logger::info(format!("本地已存储 {} 条岗位记录", processed_job_ids.len()))?;
 
-    // 在 page.get 之前开始监听，捕获首次加载触发的 joblist 请求
-    let joblist_listener = page.listen_url("wapi/zpgeek/search/joblist.json")?;
-
-    for attempt in 1..=JOB_LIST_LOAD_ATTEMPTS {
-        page.get(&search_url)?;
-        if page.wait(".rec-job-list", JOB_LIST_WAIT_TIMEOUT).is_ok() {
-            break;
-        }
-        if attempt == JOB_LIST_LOAD_ATTEMPTS {
-            // 直接把 CDP 超时抛给用户没有任何可操作性，这里补齐当前页面上下文再给中文提示
-            let current_url = page.url().unwrap_or_else(|_| "未知 URL".to_string());
-            let page_text = page_text_snippet(page);
-            return Err(anyhow::anyhow!(job_list_wait_error(
-                &current_url,
-                &page_text,
-                "连续重载后仍未加载岗位列表",
-            )));
-        }
-        logger::warning(format!(
-            "岗位列表加载超时，正在重载（第 {attempt}/{} 次）",
-            JOB_LIST_LOAD_ATTEMPTS
-        ))?;
-    }
-
-    // 消费首次 page.get 触发的 joblist 响应，初始化 seen_job_ids 并检测风控状态码
-    let mut seen_job_ids: HashSet<String> = HashSet::new();
-    if let Ok(Some(packet)) = joblist_listener.wait(Duration::from_secs(10)) {
-        let parsed = parse_joblist_response(&packet);
-        if let Some(risk_err) = parsed.risk_error() {
-            return Err(anyhow::anyhow!(risk_err));
-        }
-        seen_job_ids.extend(parsed.job_ids);
-    }
-    let mut no_new_count = 0u32;
     let mut stats = RoundStats::default();
     // 休息节奏从用户设的单轮上限派生。拟人化关着时它是个空壳，
     // 停顿仍是改造前那段 3-5 秒
@@ -102,27 +130,79 @@ pub async fn position_say_hello_on_page(
     // 撞上平台每日沟通上限之后打招呼会一条接一条地失败，而列表还能一直往下滚。
     // 这个计数是那种「零产出却停不下来」的唯一出口
     let mut consecutive_greet_failures = 0u32;
+    let mut final_stop_reason = StopReason::EmptyList;
 
-    let stop_reason = 'outer: loop {
+    'pairs: for (pair_idx, (active_query, active_city)) in search_pairs.iter().enumerate() {
         if is_job_task_stop_requested() {
-            break 'outer StopReason::UserStopped;
+            final_stop_reason = StopReason::UserStopped;
+            break 'pairs;
         }
         if let Some(reason) =
             budget_stop_reason(&budget, &stats, round_started, consecutive_greet_failures)
         {
-            break 'outer reason;
+            final_stop_reason = reason;
+            break 'pairs;
         }
 
-        let jeb_card_area_eles = page.eles(".card-area")?;
-        logger::info(format!("页面加载到{}条岗位卡片", jeb_card_area_eles.len()))?;
-        if jeb_card_area_eles.is_empty() {
-            break 'outer StopReason::EmptyList;
+        let search_url = build_job_search_url_for(
+            &app_runtime_config.job_filter_config,
+            active_query,
+            *active_city,
+        );
+        if search_pairs.len() > 1 {
+            let city_label = active_city
+                .and_then(crate::utils::site::get_name_by_code)
+                .unwrap_or_else(|| "不限".to_string());
+            let query_label = if active_query.trim().is_empty() {
+                "不限"
+            } else {
+                active_query.as_str()
+            };
+            logger::info(format!(
+                "BOSS 切换搜索条件（{}/{}）：关键词「{}」· 城市「{}」",
+                pair_idx + 1,
+                search_pairs.len(),
+                query_label,
+                city_label
+            ))?;
         }
 
-        // 记录进入本页时的累计值，页末据此算出“本页”增量
-        let round_base = stats.clone();
+        // 在导航之前开始监听，捕获首次加载触发的 joblist 请求
+        let joblist_listener = page.listen_url("wapi/zpgeek/search/joblist.json")?;
 
-        for job_card_area_ele in jeb_card_area_eles {
+        for attempt in 1..=JOB_LIST_LOAD_ATTEMPTS {
+            browser::navigate_with_retry(page, &search_url, 2)?;
+            if page.wait(".rec-job-list", JOB_LIST_WAIT_TIMEOUT).is_ok() {
+                break;
+            }
+            if attempt == JOB_LIST_LOAD_ATTEMPTS {
+                // 直接把 CDP 超时抛给用户没有任何可操作性，这里补齐当前页面上下文再给中文提示
+                let current_url = page.url().unwrap_or_else(|_| "未知 URL".to_string());
+                let page_text = page_text_snippet(page);
+                return Err(anyhow::anyhow!(job_list_wait_error(
+                    &current_url,
+                    &page_text,
+                    "连续重载后仍未加载岗位列表",
+                )));
+            }
+            logger::warning(format!(
+                "岗位列表加载超时，正在重载（第 {attempt}/{} 次）",
+                JOB_LIST_LOAD_ATTEMPTS
+            ))?;
+        }
+
+        // 消费首次导航触发的 joblist 响应，初始化 seen_job_ids 并检测风控状态码
+        let mut seen_job_ids: HashSet<String> = HashSet::new();
+        if let Ok(Some(packet)) = joblist_listener.wait(Duration::from_secs(10)) {
+            let parsed = parse_joblist_response(&packet);
+            if let Some(risk_err) = parsed.risk_error() {
+                return Err(anyhow::anyhow!(risk_err));
+            }
+            seen_job_ids.extend(parsed.job_ids);
+        }
+        let mut no_new_count = 0u32;
+
+        let pair_stop_reason = 'outer: loop {
             if is_job_task_stop_requested() {
                 break 'outer StopReason::UserStopped;
             }
@@ -131,15 +211,35 @@ pub async fn position_say_hello_on_page(
             {
                 break 'outer reason;
             }
-            stats.scanned += 1;
-            let greet_job = match read_job_card(
-                page,
-                &job_card_area_ele,
-                &mut processed_job_ids,
-                &app_runtime_config.job_filter_config,
-                &app_runtime_config.platform_filter_config.boss,
-                &mut pacer,
-            ) {
+
+            let jeb_card_area_eles = page.eles(".card-area")?;
+            logger::info(format!("页面加载到{}条岗位卡片", jeb_card_area_eles.len()))?;
+            if jeb_card_area_eles.is_empty() {
+                break 'outer StopReason::EmptyList;
+            }
+
+            // 记录进入本页时的累计值，页末据此算出“本页”增量
+            let round_base = stats.clone();
+
+            for job_card_area_ele in jeb_card_area_eles {
+                if is_job_task_stop_requested() {
+                    break 'outer StopReason::UserStopped;
+                }
+                if let Some(reason) =
+                    budget_stop_reason(&budget, &stats, round_started, consecutive_greet_failures)
+                {
+                    break 'outer reason;
+                }
+                stats.scanned += 1;
+                let greet_job = match read_job_card(
+                    page,
+                    &job_card_area_ele,
+                    &mut processed_job_ids,
+                    &app_runtime_config.job_filter_config,
+                    &app_runtime_config.global_company_blacklist,
+                    &app_runtime_config.platform_filter_config.boss,
+                    &mut pacer,
+                ) {
                     Ok(CardOutcome::Ready(greet_job)) => *greet_job,
                     Ok(CardOutcome::Skipped(reason)) => {
                         stats.record_skip(reason);
@@ -164,204 +264,256 @@ pub async fn position_say_hello_on_page(
                         logger::warning(card_failure_message(&error))?;
                         continue;
                     }
-            };
+                };
 
-            logger::info(format!(
-                "当前处理岗位:{} 公司:{}",
-                greet_job.title, greet_job.company_name
-            ))?;
+                logger::info(format!(
+                    "当前处理岗位:{} 公司:{}",
+                    greet_job.title, greet_job.company_name
+                ))?;
 
-            if let Some(reason) = inactive_recruiter_skip_reason(
-                &greet_job.recruiter_active_time,
-                &app_runtime_config.platform_filter_config.boss,
-            ) {
-                stats.skipped_inactive += 1;
-                logger::info(format!("岗位招聘者活跃度不满足要求，跳过：{reason}"))?;
-                processed_job_ids.insert(greet_job.platform_job_id.clone());
-                reject_job(&greet_job.platform_job_id);
-                if !pacer.after_detail_view().await {
-                    break 'outer StopReason::UserStopped;
-                }
-                continue;
-            }
-
-            let filter_decision = verify::filter_decision(&greet_job, &app_runtime_config);
-            if !filter_decision.matched {
-                stats.skipped_rule += 1;
-                logger::info(format!("岗位不匹配，跳过：{}", filter_decision.reason))?;
-                processed_job_ids.insert(greet_job.platform_job_id.clone());
-                reject_job(&greet_job.platform_job_id);
-                if !pacer.after_detail_view().await {
-                    break 'outer StopReason::UserStopped;
-                }
-                continue;
-            }
-            if app_runtime_config.job_filter_config.enable_semantic_filter {
-                match crate::llm::evaluate_job_match(&app_runtime_config, &greet_job).await {
-                    Ok(decision) if decision.matched => logger::info(format!(
-                        "AI 岗位复核通过（{}分）：{}",
-                        decision.score, decision.reason
-                    ))?,
-                    Ok(decision) => {
-                        stats.skipped_ai += 1;
-                        logger::info(format!(
-                            "AI 岗位复核未通过，跳过（{}分）：{}",
-                            decision.score, decision.reason
-                        ))?;
-                        processed_job_ids.insert(greet_job.platform_job_id.clone());
-                        reject_job(&greet_job.platform_job_id);
-                        if !pacer.after_detail_view().await {
-                            break 'outer StopReason::UserStopped;
-                        }
-                        continue;
-                    }
-                    Err(error) => {
-                        stats.skipped_ai += 1;
-                        logger::warning(format!("AI 岗位复核失败，为避免误投已跳过：{}", error))?;
-                        if !pacer.after_detail_view().await {
-                            break 'outer StopReason::UserStopped;
-                        }
-                        continue;
-                    }
-                }
-            }
-            // 「筛选通过即分析」不关心后面招呼发没发出去，所以在进入打招呼之前就登记
-            auto_analysis::schedule(
-                &build_job_detail(&greet_job.platform_job_id, &greet_job, &app_runtime_config),
-                AnalysisTrigger::FilterPassed,
-                &app_runtime_config,
-            );
-            match handle_greet(connection, greet_job.clone(), app_runtime_config.clone()).await {
-                Ok(true) => consecutive_greet_failures = 0,
-                Ok(false) => {
-                    consecutive_greet_failures = 0;
+                if let Some(reason) = inactive_recruiter_skip_reason(
+                    &greet_job.recruiter_active_time,
+                    &app_runtime_config.platform_filter_config.boss,
+                ) {
+                    stats.skipped_inactive += 1;
+                    logger::info(format!("岗位招聘者活跃度不满足要求，跳过：{reason}"))?;
                     processed_job_ids.insert(greet_job.platform_job_id.clone());
-                    if !pacer.after_greet(false).await {
+                    reject_job(&greet_job.platform_job_id);
+                    if !pacer.after_detail_view().await {
                         break 'outer StopReason::UserStopped;
                     }
                     continue;
                 }
-                Err(error) => {
-                    if browser::is_browser_disconnected_error(&error) {
-                        return Err(error.context("BOSS 浏览器连接已断开，当前消息发送状态未确认；下一次操作重新连接"));
+
+                let filter_decision = verify::filter_decision(&greet_job, &app_runtime_config);
+                if !filter_decision.matched {
+                    stats.skipped_rule += 1;
+                    logger::info(format!("岗位不匹配，跳过：{}", filter_decision.reason))?;
+                    processed_job_ids.insert(greet_job.platform_job_id.clone());
+                    reject_job(&greet_job.platform_job_id);
+                    if !pacer.after_detail_view().await {
+                        break 'outer StopReason::UserStopped;
                     }
-                    stats.greet_failed += 1;
-                    consecutive_greet_failures += 1;
-                    logger::warning(greet_failure_message(
-                        &greet_job.title,
-                        &greet_job.company_name,
-                        &error,
-                    ))?;
-                    if should_continue_after_greet_failure() {
+                    continue;
+                }
+                if app_runtime_config.job_filter_config.enable_semantic_filter {
+                    match crate::llm::evaluate_job_match(&app_runtime_config, &greet_job).await {
+                        Ok(decision) if decision.matched => logger::info(format!(
+                            "AI 岗位复核通过（{}分）：{}",
+                            decision.score, decision.reason
+                        ))?,
+                        Ok(decision) => {
+                            stats.skipped_ai += 1;
+                            logger::info(format!(
+                                "AI 岗位复核未通过，跳过（{}分）：{}",
+                                decision.score, decision.reason
+                            ))?;
+                            processed_job_ids.insert(greet_job.platform_job_id.clone());
+                            reject_job(&greet_job.platform_job_id);
+                            if !pacer.after_detail_view().await {
+                                break 'outer StopReason::UserStopped;
+                            }
+                            continue;
+                        }
+                        Err(error) => {
+                            stats.skipped_ai += 1;
+                            logger::warning(format!("AI 岗位复核失败，为避免误投已跳过：{}", error))?;
+                            if !pacer.after_detail_view().await {
+                                break 'outer StopReason::UserStopped;
+                            }
+                            continue;
+                        }
+                    }
+                }
+                // 「筛选通过即分析」不关心后面招呼发没发出去，所以在进入打招呼之前就登记
+                auto_analysis::schedule(
+                    &build_job_detail(
+                        &greet_job.platform_job_id,
+                        &greet_job,
+                        &app_runtime_config,
+                        Some(active_query.as_str()),
+                    ),
+                    AnalysisTrigger::FilterPassed,
+                    &app_runtime_config,
+                );
+                match handle_greet(
+                    connection,
+                    greet_job.clone(),
+                    app_runtime_config.clone(),
+                    active_query.as_str(),
+                )
+                .await
+                {
+                    Ok(true) => consecutive_greet_failures = 0,
+                    Ok(false) => {
+                        consecutive_greet_failures = 0;
+                        processed_job_ids.insert(greet_job.platform_job_id.clone());
                         if !pacer.after_greet(false).await {
                             break 'outer StopReason::UserStopped;
                         }
                         continue;
                     }
-                    // 目前 should_continue_after_greet_failure 恒为 true，
-                    // 这里仅作为“单次失败即终止”策略的兜底出口
-                    break 'outer StopReason::GreetFailureAborted;
+                    Err(error) => {
+                        if browser::is_browser_disconnected_error(&error) {
+                            return Err(error.context("BOSS 浏览器连接已断开，当前消息发送状态未确认；下一次操作重新连接"));
+                        }
+                        if error.to_string().contains(PLATFORM_DAILY_CAP_PREFIX) {
+                            break 'outer StopReason::PlatformDailyCap;
+                        }
+                        stats.greet_failed += 1;
+                        consecutive_greet_failures += 1;
+                        logger::warning(greet_failure_message(
+                            &greet_job.title,
+                            &greet_job.company_name,
+                            &error,
+                        ))?;
+                        if should_continue_after_greet_failure() {
+                            if !pacer.after_greet(false).await {
+                                break 'outer StopReason::UserStopped;
+                            }
+                            continue;
+                        }
+                        // 目前 should_continue_after_greet_failure 恒为 true，
+                        // 这里仅作为“单次失败即终止”策略的兜底出口
+                        break 'outer StopReason::GreetFailureAborted;
+                    }
                 }
-            }
-            if is_job_task_stop_requested() {
-                break 'outer StopReason::UserStopped;
-            }
-
-            stats.greet_success += 1;
-            logger::info(format!("{} 初次沟通成功", greet_job.title))?;
-            processed_job_ids.insert(greet_job.platform_job_id.clone());
-            // 停顿、以及连投若干条之后的休息都在这里面。收到停止请求时立即收尾，
-            // 不能让用户等完一段十几分钟的休息
-            if !pacer.after_greet(true).await {
-                break 'outer StopReason::UserStopped;
-            }
-        }
-
-        // 本页处理结果汇总：一条都没进入打招呼流程时给出聚合提示，避免界面长时间无输出
-        let round = stats.since(&round_base);
-        if round.scanned > 0 {
-            if round.engaged() == 0 {
-                logger::info(format!(
-                    "本页 {} 条岗位均已处理过或不匹配，继续向下加载",
-                    round.scanned
-                ))?;
-            } else {
-                logger::info(format!("本页处理完成：{}", round.summary()))?;
-            }
-        }
-
-        // 检查是否已触底
-        if page.ele(".loading-wait")?.is_none() {
-            break 'outer StopReason::ReachedBottom;
-        }
-
-        // 设置监听 → 滚动 → 等待 joblist API 响应，检测是否有新岗位
-        let joblist_listener = page.listen_url("wapi/zpgeek/search/joblist.json")?;
-        let scroll_probe = scroll_bottom_probe(page)?;
-
-        match joblist_listener.wait(Duration::from_secs(10)) {
-            Ok(Some(packet)) => {
-                let parsed = parse_joblist_response(&packet);
-                if let Some(risk_err) = parsed.risk_error() {
-                    return Err(anyhow::anyhow!(risk_err));
-                }
-                let api_ids = parsed.job_ids;
-                let has_more = parsed.has_more;
-
-                if !has_more {
-                    break 'outer StopReason::NoMoreFromApi;
+                if is_job_task_stop_requested() {
+                    break 'outer StopReason::UserStopped;
                 }
 
-                let new_ids: HashSet<String> = api_ids
-                    .into_iter()
-                    .filter(|id| !seen_job_ids.contains(id))
-                    .collect();
+                stats.greet_success += 1;
+                logger::info(format!("{} 初次沟通成功", greet_job.title))?;
+                processed_job_ids.insert(greet_job.platform_job_id.clone());
+                // 停顿、以及连投若干条之后的休息都在这里面。收到停止请求时立即收尾，
+                // 不能让用户等完一段十几分钟的休息
+                if !pacer.after_greet(true).await {
+                    break 'outer StopReason::UserStopped;
+                }
+            }
 
-                if new_ids.is_empty() {
+            // 本页处理结果汇总：一条都没进入打招呼流程时给出聚合提示，避免界面长时间无输出
+            let round = stats.since(&round_base);
+            if round.scanned > 0 {
+                if round.engaged() == 0 {
+                    logger::info(format!(
+                        "本页 {} 条岗位均已处理过或不匹配，继续向下加载",
+                        round.scanned
+                    ))?;
+                } else {
+                    logger::info(format!("本页处理完成：{}", round.summary()))?;
+                }
+            }
+
+            if let Some(reason) =
+                budget_stop_reason(&budget, &stats, round_started, consecutive_greet_failures)
+            {
+                break 'outer reason;
+            }
+
+            // 检查是否已触底
+            if page.ele(".loading-wait")?.is_none() {
+                break 'outer StopReason::ReachedBottom;
+            }
+
+            // 设置监听 → 滚动 → 等待 joblist API 响应，检测是否有新岗位
+            let joblist_listener = page.listen_url("wapi/zpgeek/search/joblist.json")?;
+            let scroll_probe = scroll_bottom_probe(page)?;
+
+            match joblist_listener.wait(Duration::from_secs(10)) {
+                Ok(Some(packet)) => {
+                    let parsed = parse_joblist_response(&packet);
+                    if let Some(risk_err) = parsed.risk_error() {
+                        return Err(anyhow::anyhow!(risk_err));
+                    }
+                    let api_ids = parsed.job_ids;
+                    let has_more = parsed.has_more;
+
+                    if !has_more {
+                        break 'outer StopReason::NoMoreFromApi;
+                    }
+
+                    let new_ids: HashSet<String> = api_ids
+                        .into_iter()
+                        .filter(|id| !seen_job_ids.contains(id))
+                        .collect();
+
+                    if new_ids.is_empty() {
+                        no_new_count += 1;
+                        if no_new_count >= MAX_NO_NEW_RETRY {
+                            break 'outer StopReason::NoNewJobs;
+                        }
+                        logger::info(format!(
+                            "第 {}/{} 次滚动未加载到新岗位，重试中",
+                            no_new_count, MAX_NO_NEW_RETRY
+                        ))?;
+                        continue;
+                    }
+
+                    no_new_count = 0;
+                    seen_job_ids.extend(new_ids);
+                }
+                _ => {
                     no_new_count += 1;
                     if no_new_count >= MAX_NO_NEW_RETRY {
-                        break 'outer StopReason::NoNewJobs;
+                        break 'outer StopReason::ApiTimeout;
                     }
                     logger::info(format!(
-                        "第 {}/{} 次滚动未加载到新岗位，重试中",
-                        no_new_count, MAX_NO_NEW_RETRY
+                        "第 {}/{} 次等待岗位接口响应超时，重试中（{}）",
+                        no_new_count,
+                        MAX_NO_NEW_RETRY,
+                        scroll_probe.describe()
                     ))?;
                     continue;
                 }
+            }
+        };
 
-                no_new_count = 0;
-                seen_job_ids.extend(new_ids);
-            }
-            _ => {
-                no_new_count += 1;
-                if no_new_count >= MAX_NO_NEW_RETRY {
-                    break 'outer StopReason::ApiTimeout;
-                }
-                logger::info(format!(
-                    "第 {}/{} 次等待岗位接口响应超时，重试中（{}）",
-                    no_new_count,
-                    MAX_NO_NEW_RETRY,
-                    scroll_probe.describe()
-                ))?;
-                continue;
-            }
+        final_stop_reason = pair_stop_reason;
+        match pair_stop_reason {
+            StopReason::ReachedBottom
+            | StopReason::NoMoreFromApi
+            | StopReason::NoNewJobs
+            | StopReason::ApiTimeout
+            | StopReason::EmptyList => continue 'pairs,
+            StopReason::UserStopped
+            | StopReason::GreetFailureAborted
+            | StopReason::GreetQuotaReached
+            | StopReason::TimeLimitReached
+            | StopReason::TooManyGreetFailures
+            | StopReason::PlatformDailyCap => break 'pairs,
         }
-    };
+    }
 
+    let stop_reason = final_stop_reason;
     logger::info(format!(
         "本轮求职任务结束：{}。{}",
         stop_reason.describe(),
         stats.total_summary()
     ))?;
+    if let Some(summary) = pacer.summary() {
+        logger::info(summary)?;
+    }
+    if stop_reason == StopReason::PlatformDailyCap {
+        crate::notification::notify_current(
+            crate::notification::NotificationEvent::RiskAlert,
+            "BOSS 今日沟通人数已达上限",
+            format!("{}。{}", stop_reason.describe(), stats.total_summary()),
+        );
+        return Err(anyhow::anyhow!(
+            "{} BOSS 今日沟通人数已达上限，已冻结今日投递",
+            PLATFORM_DAILY_CAP_PREFIX
+        ));
+    }
     if stop_reason == StopReason::TooManyGreetFailures {
         crate::notification::notify_current(
             crate::notification::NotificationEvent::RiskAlert,
             "BOSS 求职任务连续打招呼失败熔断",
             format!("{}。{}", stop_reason.describe(), stats.total_summary()),
         );
-    }
-    if let Some(summary) = pacer.summary() {
-        logger::info(summary)?;
+        return Err(anyhow::anyhow!(
+            "BOSS 连续打招呼失败已达熔断上限，本轮中止"
+        ));
     }
 
     Ok(())
@@ -530,6 +682,8 @@ enum StopReason {
     TimeLimitReached,
     /// 连续多次打招呼失败，本轮熔断
     TooManyGreetFailures,
+    /// 命中平台每日沟通人数/次数上限
+    PlatformDailyCap,
 }
 
 impl StopReason {
@@ -546,6 +700,7 @@ impl StopReason {
             StopReason::TooManyGreetFailures => {
                 "连续多次打招呼失败，可能已达平台每日沟通上限或触发了安全验证，本轮提前结束"
             }
+            StopReason::PlatformDailyCap => "BOSS 今日沟通人数已达上限，已冻结今日投递",
             StopReason::NoNewJobs => {
                 "连续多次滚动均未加载到新岗位，判定已到列表末尾，这是正常结束、不是程序崩溃；可更换岗位关键词/城市，或改用周期投递持续跟进"
             }
@@ -637,6 +792,7 @@ fn read_job_card(
     job_card_area_ele: &Element,
     processed_job_ids: &mut HashSet<String>,
     job_filter_config: &JobFilterConfig,
+    global_company_blacklist: &[String],
     boss_filter_config: &BossFilterConfig,
     pacer: &mut GreetPacer,
 ) -> Result<CardOutcome, anyhow::Error> {
@@ -682,8 +838,13 @@ fn read_job_card(
         .ok_or_else(|| anyhow::anyhow!("未找到公司名称"))?
         .text_content()?;
 
-    let pre_decision =
-        verify::pre_filter_decision(&job_name, &company_text, &decoded_salary, job_filter_config);
+    let pre_decision = verify::pre_filter_decision_with_global(
+        &job_name,
+        &company_text,
+        &decoded_salary,
+        job_filter_config,
+        global_company_blacklist,
+    );
     if !pre_decision.matched {
         let _ = logger::info(format!(
             "列表前置过滤跳过：{} - {}（{}）",
@@ -1378,13 +1539,26 @@ fn join_vec(values: &[i64]) -> Option<String> {
 }
 
 // https://www.zhipin.com/web/geek/jobs?city=101290100&position=100121,101313&jobType=1901&salary=405&experience=102,101&degree=208,202,206&industry=100007,100003,100028&scale=302,303&stage=803,805,804&query=Python
+#[allow(dead_code)]
 fn build_job_search_url(job_filter_config: &JobFilterConfig) -> String {
+    build_job_search_url_for(
+        job_filter_config,
+        job_filter_config.query.as_deref().unwrap_or_default(),
+        job_filter_config.city,
+    )
+}
+
+fn build_job_search_url_for(
+    job_filter_config: &JobFilterConfig,
+    query: &str,
+    city: Option<i64>,
+) -> String {
     let base_url = "https://www.zhipin.com/web/geek/jobs";
 
     let mut params: Vec<String> = Vec::new();
 
     // city
-    if let Some(city) = job_filter_config.city {
+    if let Some(city) = city {
         params.push(format!("city={}", city));
     }
 
@@ -1424,10 +1598,9 @@ fn build_job_search_url(job_filter_config: &JobFilterConfig) -> String {
     }
 
     // query
-    if let Some(query) = &job_filter_config.query {
-        if !query.trim().is_empty() {
-            params.push(format!("query={}", encode(query)));
-        }
+    let trimmed_query = query.trim();
+    if !trimmed_query.is_empty() {
+        params.push(format!("query={}", encode(trimmed_query)));
     }
 
     if params.is_empty() {
@@ -1447,17 +1620,43 @@ fn extract_job_id(url: &str) -> Option<&str> {
     Some(&url[start..end])
 }
 
+fn greet_mode_label(config: &AppRuntimeConfig) -> String {
+    if config.greet_config.enable_llm && config.llm_active() {
+        "llm".to_string()
+    } else {
+        "static".to_string()
+    }
+}
+
 /// 按当前任务上下文拼出岗位记录。
 /// 打招呼后落库和「筛选通过即分析」共用它——后者触发时岗位还没入库，只能拿这份内存数据去分析。
-fn build_job_detail(job_id: &str, greet_job: &GreetJob, config: &AppRuntimeConfig) -> JobDetail {
+fn build_job_detail(
+    job_id: &str,
+    greet_job: &GreetJob,
+    config: &AppRuntimeConfig,
+    active_query: Option<&str>,
+) -> JobDetail {
     let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let active = config.active_job_profile.as_ref();
+    let search_query = active_query
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            config
+                .job_filter_config
+                .query
+                .as_deref()
+                .map(str::trim)
+                .filter(|q| !q.is_empty())
+                .map(str::to_string)
+        });
     JobDetail {
         resume_delivery_pending: false,
         source_url: Some(greet_job.detail_url.clone()),
         id: job_id.to_string(),
         platform: "boss".to_string(),
-        source_task_id: crate::rpa::run_flow::current_job_task_id(),
+        source_task_id: current_job_task_id(),
         profile_id: active.map(|profile| profile.id.clone()),
         profile_name: active.map(|profile| profile.name.clone()),
         profile_snapshot_id: active.map(|profile| profile.snapshot_id.clone()),
@@ -1474,11 +1673,18 @@ fn build_job_detail(job_id: &str, greet_job: &GreetJob, config: &AppRuntimeConfi
         pipeline_stage: None,
         notes: None,
         interview_at: None,
+        search_query,
+        greet_mode: Some(greet_mode_label(config)),
     }
 }
 
-fn save_job_detail(job_id: &str, greet_job: &GreetJob, config: &AppRuntimeConfig) -> JobDetail {
-    let job_detail = build_job_detail(job_id, greet_job, config);
+fn save_job_detail(
+    job_id: &str,
+    greet_job: &GreetJob,
+    config: &AppRuntimeConfig,
+    active_query: Option<&str>,
+) -> JobDetail {
+    let job_detail = build_job_detail(job_id, greet_job, config, active_query);
 
     if let Err(e) = job_detail_dao::create(job_detail.clone()) {
         let _ = logger::warning(format!("保存岗位数据失败: {}", e));
@@ -1574,6 +1780,67 @@ fn is_greet_success_dialog_text(text: &str) -> bool {
     text.contains("已向BOSS发送消息")
 }
 
+pub(crate) fn is_boss_daily_cap_text(text: &str) -> bool {
+    const CAP_PHRASES: &[&str] = &[
+        "今日沟通人数已达上限",
+        "今日沟通次数已达上限",
+        "今日沟通已达上限",
+        "今日沟通数已达上限",
+        "沟通人数已达上限",
+        "沟通次数已用完",
+        "已达今日上限",
+    ];
+    let normalized: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    CAP_PHRASES.iter().any(|phrase| normalized.contains(phrase))
+}
+
+fn detect_boss_daily_cap_dialog(page: &Page) -> Option<String> {
+    let script = r#"
+        (() => {
+            const selectors = [
+                '.greet-boss-container',
+                '.greet-boss-dialog',
+                '.chat-block-container',
+                '.dialog-container',
+                '.dialog-layer',
+                '.dialog-wrap',
+                '.boss-popup',
+                '.boss-dialog',
+                '.el-message',
+                '.el-message-box',
+                '.toast',
+                '[role="dialog"]',
+                '[role="alert"]'
+            ];
+            const visible = (el) => {
+                if (!el) return false;
+                const style = window.getComputedStyle(el);
+                return style.display !== 'none'
+                    && style.visibility !== 'hidden'
+                    && style.opacity !== '0'
+                    && (el.offsetHeight > 0 || el.offsetWidth > 0);
+            };
+            const texts = [];
+            for (const sel of selectors) {
+                for (const el of document.querySelectorAll(sel)) {
+                    if (!visible(el)) continue;
+                    const text = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+                    if (text) texts.push(text);
+                }
+            }
+            return texts.join('\n');
+        })()
+    "#;
+    let value = page.run_js_await(script).ok()?;
+    let raw = value.get("value").unwrap_or(&value);
+    let text = raw.as_str()?.trim();
+    if !text.is_empty() && is_boss_daily_cap_text(text) {
+        Some(text.chars().take(200).collect())
+    } else {
+        None
+    }
+}
+
 fn should_continue_after_greet_failure() -> bool {
     true
 }
@@ -1588,6 +1855,12 @@ fn chat_wait_error(page: &Page, source: impl std::fmt::Display) -> anyhow::Error
         .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
         .filter(|text| !text.is_empty())
         .unwrap_or_else(|| "未检测到弹窗".to_string());
+    if is_boss_daily_cap_text(&dialog_text) {
+        return anyhow::anyhow!(
+            "{} BOSS 今日沟通人数已达上限，已冻结今日投递（页面提示：{dialog_text}）",
+            PLATFORM_DAILY_CAP_PREFIX
+        );
+    }
     anyhow::anyhow!(
         "聊天输入区未就绪，当前页面: {current_url}，页面提示: {dialog_text}，原始错误: {source}"
     )
@@ -1597,23 +1870,15 @@ async fn handle_greet(
     browser_page: &ChromiumPage,
     greet_job: GreetJob,
     config: AppRuntimeConfig,
+    active_query: &str,
 ) -> Result<bool, anyhow::Error> {
-    // 工作标签直接打开已知岗位详情，避免重新定位列表中的分页卡片。
-    let work_page = browser::new_stealth_tab(browser_page)?;
-    let result = async {
-        work_page.goto(work_tab_navigation_url(&greet_job))?;
-        work_page.wait(GREET_BUTTON_SELECTOR, Duration::from_secs(30))?;
-        sleep_random_ms(500, 800);
-        handle_greet_on_work_tab(browser_page, &work_page, greet_job, config).await
-    }
-    .await;
-    let close_result = work_page.close();
-
-    match (result, close_result) {
-        (Ok(sent), Ok(())) => Ok(sent),
-        (Err(error), _) => Err(error),
-        (Ok(_), Err(error)) => Err(error.into()),
-    }
+    // 工作标签直接打开已知岗位详情，避免重新定位列表中的分页卡片；ScopedTab 保证异常退出不泄漏标签。
+    let work_tab = browser::ScopedTab::new(browser::new_stealth_tab(browser_page)?);
+    let work_page = work_tab.page();
+    work_page.goto(work_tab_navigation_url(&greet_job))?;
+    work_page.wait(GREET_BUTTON_SELECTOR, Duration::from_secs(30))?;
+    sleep_random_ms(500, 800);
+    handle_greet_on_work_tab(browser_page, work_page, greet_job, config, active_query).await
 }
 
 fn work_tab_navigation_url(greet_job: &GreetJob) -> &str {
@@ -1625,6 +1890,7 @@ async fn handle_greet_on_work_tab(
     work_page: &Page,
     greet_job: GreetJob,
     config: AppRuntimeConfig,
+    active_query: &str,
 ) -> Result<bool, anyhow::Error> {
     // 1. 在工作标签的岗位详情页中等待并匹配沟通按钮
     let mut current_job_ready = false;
@@ -1685,13 +1951,24 @@ async fn handle_greet_on_work_tab(
         // 弹窗或带岗位 ID 的 URL。这是可用的建联成功信号。
         if is_chat_page_url(&work_page.url()?) {
             logger::info("工作标签已进入聊天页，正在发送招呼")?;
-            return handle_send_message_on_chat_page(work_page, greet_job, config).await;
+            return handle_send_message_on_chat_page(work_page, greet_job, config, active_query)
+                .await;
         }
 
         if let Ok(Some(dialog_title)) = work_page.ele(".greet-boss-dialog h3") {
             if is_greet_success_dialog_text(&dialog_title.text_content()?) {
                 greet_success_seen = true;
             }
+        }
+
+        // 在点击任何通用“确定”/“好”按钮前，先识别 BOSS 每日沟通上限弹窗或提示，
+        // 避免误点关掉上限提示后继续盲目尝试触发风控。
+        if let Some(cap_detail) = detect_boss_daily_cap_dialog(work_page) {
+            logger::warning(format!("检测到 BOSS 每日沟通上限提示：{cap_detail}"))?;
+            return Err(anyhow::anyhow!(
+                "{} BOSS 今日沟通人数已达上限，已冻结今日投递（页面提示：{cap_detail}）",
+                PLATFORM_DAILY_CAP_PREFIX
+            ));
         }
 
         // 尝试通用 JavaScript 寻找点击确认按钮
@@ -1763,8 +2040,21 @@ async fn handle_greet_on_work_tab(
     // 已显示成功提示但站点没有跳转聊天页时，默认招呼已经真实发出；不能误判为失败。
     if greet_success_seen {
         logger::info("站点已确认向 BOSS 发送消息，未跳转聊天页，当前岗位视为建联成功")?;
-        save_job_detail(&greet_job.platform_job_id, &greet_job, &config);
+        save_job_detail(
+            &greet_job.platform_job_id,
+            &greet_job,
+            &config,
+            Some(active_query),
+        );
         return Ok(true);
+    }
+
+    if let Some(cap_detail) = detect_boss_daily_cap_dialog(work_page) {
+        logger::warning(format!("检测到 BOSS 每日沟通上限提示：{cap_detail}"))?;
+        return Err(anyhow::anyhow!(
+            "{} BOSS 今日沟通人数已达上限，已冻结今日投递（页面提示：{cap_detail}）",
+            PLATFORM_DAILY_CAP_PREFIX
+        ));
     }
 
     // 4. 当前页未自动进入聊天时，使用按钮真实提供的聊天地址打开新 Tab。
@@ -1784,22 +2074,17 @@ async fn handle_greet_on_work_tab(
         }
     };
 
-    let page = browser::new_stealth_tab(browser_page)?;
+    let chat_tab = browser::ScopedTab::new(browser::new_stealth_tab(browser_page)?);
+    let page = chat_tab.page();
     page.goto(&chat_url)?;
-    let result = handle_send_message_on_chat_page(&page, greet_job, config).await;
-    let close_result = page.close();
-
-    match (result, close_result) {
-        (Ok(sent), Ok(())) => Ok(sent),
-        (Err(error), _) => Err(error),
-        (Ok(_), Err(error)) => Err(error.into()),
-    }
+    handle_send_message_on_chat_page(page, greet_job, config, active_query).await
 }
 
 async fn handle_send_message_on_chat_page(
     page: &Page,
     greet_job: GreetJob,
     config: AppRuntimeConfig,
+    active_query: &str,
 ) -> Result<bool, anyhow::Error> {
     if is_job_task_stop_requested() {
         logger::info("求职任务已结束")?;
@@ -1830,7 +2115,12 @@ async fn handle_send_message_on_chat_page(
     }
 
     // 保存该岗位至本地数据库
-    let saved = save_job_detail(&greet_job.platform_job_id, &greet_job, &config);
+    let saved = save_job_detail(
+        &greet_job.platform_job_id,
+        &greet_job,
+        &config,
+        Some(active_query),
+    );
     auto_analysis::schedule(&saved, AnalysisTrigger::GreetSent, &config);
 
     sleep_random_ms(1200, 2000);
@@ -2607,5 +2897,94 @@ mod tests {
             r#"{"code":1,"message":"登录态失效"}"#,
         );
         assert!(other_err.risk_error().unwrap().contains("code=1"));
+    }
+
+    #[test]
+    fn boss_daily_cap_text_detects_known_cap_phrases_and_ignores_normal_dialogs() {
+        for phrase in [
+            "今日沟通人数已达上限，明天再来吧",
+            "提示：今日沟通次数已达上限",
+            "今日沟通已达上限",
+            "今日沟通数已达上限",
+            "您今日沟通人数\n已达上限，请明日继续",
+            "沟通人数已达上限",
+            "免费沟通次数已用完",
+            "您的打招呼已达今日上限",
+        ] {
+            assert!(is_boss_daily_cap_text(phrase), "expected cap match for: {phrase}");
+        }
+
+        for normal in [
+            "已向BOSS发送消息",
+            "确定要继续沟通吗？",
+            "今日活跃",
+            "欢迎投递简历",
+            "",
+        ] {
+            assert!(!is_boss_daily_cap_text(normal), "unexpected cap match for: {normal}");
+        }
+    }
+
+    #[test]
+    fn boss_search_pairs_cross_queries_and_cities_and_rotate_round_robin() {
+        let mut config = crate::config::default_app_config();
+        config.job_filter_config.query = Some("Rust, Go".to_string());
+        config.job_filter_config.cities = vec![101010100, 101280600];
+
+        let pairs = build_search_pairs(&config.job_filter_config);
+        assert_eq!(
+            pairs,
+            vec![
+                ("Rust".to_string(), Some(101010100)),
+                ("Rust".to_string(), Some(101280600)),
+                ("Go".to_string(), Some(101010100)),
+                ("Go".to_string(), Some(101280600)),
+            ]
+        );
+
+        // City-only browse when query is empty
+        config.job_filter_config.query = None;
+        let city_only_pairs = build_search_pairs(&config.job_filter_config);
+        assert_eq!(
+            city_only_pairs,
+            vec![
+                (String::new(), Some(101010100)),
+                (String::new(), Some(101280600)),
+            ]
+        );
+
+        let mut cursors = HashMap::new();
+        assert_eq!(next_rotation_start(&mut cursors, "task-a", 4), 0);
+        assert_eq!(next_rotation_start(&mut cursors, "task-a", 4), 1);
+        assert_eq!(next_rotation_start(&mut cursors, "task-a", 4), 2);
+        assert_eq!(next_rotation_start(&mut cursors, "task-a", 4), 3);
+        assert_eq!(next_rotation_start(&mut cursors, "task-a", 4), 0);
+        assert_eq!(next_rotation_start(&mut cursors, "task-b", 4), 0);
+        assert_eq!(next_rotation_start(&mut cursors, "task-b", 1), 0);
+
+        let url = build_job_search_url_for(&config.job_filter_config, "Rust 后端", Some(101280600));
+        assert!(url.contains("city=101280600"));
+        assert!(url.contains("query=Rust"));
+    }
+
+    #[test]
+    fn boss_build_job_detail_records_active_query_and_greet_mode() {
+        let mut config = crate::config::default_app_config();
+        config.greet_config.enable_llm = false;
+        let job = GreetJob {
+            platform: PlatformKind::Boss,
+            platform_job_id: "job-xyz".to_string(),
+            title: "Rust 后端工程师".to_string(),
+            company_name: "示例科技".to_string(),
+            detail: "岗位职责".to_string(),
+            salary: "25-40K".to_string(),
+            location: Some("深圳".to_string()),
+            recruiter_active_time: Some("刚刚活跃".to_string()),
+            detail_url: "https://www.zhipin.com/job_detail/job-xyz.html".to_string(),
+        };
+
+        let detail = build_job_detail("job-xyz", &job, &config, Some("Rust 工程师"));
+        assert_eq!(detail.search_query.as_deref(), Some("Rust 工程师"));
+        assert_eq!(detail.greet_mode.as_deref(), Some("static"));
     }
 }

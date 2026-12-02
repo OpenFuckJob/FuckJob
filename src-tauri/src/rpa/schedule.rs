@@ -67,6 +67,10 @@ pub struct PeriodicPlan {
     /// 单日该平台最多打招呼多少条，0 表示不限
     #[serde(default)]
     pub max_greets_per_day: u32,
+
+    /// 多求职方案轮转列表（为空时使用任务主绑定方案）
+    #[serde(default)]
+    pub profile_ids: Vec<String>,
 }
 
 impl PeriodicPlan {
@@ -79,6 +83,7 @@ impl PeriodicPlan {
             max_greets_per_round: 0,
             max_round_minutes: 0,
             max_greets_per_day: 0,
+            profile_ids: Vec::new(),
         }
     }
 }
@@ -116,6 +121,13 @@ pub fn resolve_plan(
         return Err("投递时段必须落在 00:00 - 24:00 之间".to_string());
     }
     plan.windows = normalize_windows(&plan.windows);
+    let mut seen_profiles = std::collections::HashSet::new();
+    plan.profile_ids = plan
+        .profile_ids
+        .into_iter()
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty() && seen_profiles.insert(id.clone()))
+        .collect();
     if let Some(run_until) = plan.run_until {
         if run_until <= now {
             return Err("自动结束时间必须晚于当前时间".to_string());
@@ -297,6 +309,34 @@ pub fn next_delivery_at_after(
 /// 距离目标时刻还有多少秒，已经过点时返回 0
 pub fn seconds_until(target: DateTime<Local>, now: DateTime<Local>) -> u64 {
     (target - now).num_seconds().max(0) as u64
+}
+
+/// 计算次日首个投递窗口的开始时刻（用于平台每日沟通上限触发后的跨日冻结）。
+///
+/// 若未配置投递时段，默认次日 09:00；若配置了 `run_until` 且早于次日窗口起点，
+/// 则按 `run_until` 夹紧，避免超出计划总截止时间。
+pub fn next_day_first_window_start(plan: &PeriodicPlan, now: DateTime<Local>) -> DateTime<Local> {
+    let normalized = normalize_windows(&plan.windows);
+    let start_minute = normalized
+        .iter()
+        .map(|window| window.start_minute)
+        .min()
+        .unwrap_or(9 * 60);
+    let tomorrow_date = now
+        .date_naive()
+        .checked_add_days(chrono::Days::new(1))
+        .unwrap_or_else(|| (now + ChronoDuration::days(1)).date_naive());
+    let target = NaiveTime::from_hms_opt(start_minute / 60, start_minute % 60, 0)
+        .and_then(|time| {
+            Local
+                .from_local_datetime(&tomorrow_date.and_time(time))
+                .earliest()
+        })
+        .unwrap_or_else(|| now + ChronoDuration::hours(12));
+    match plan.run_until {
+        Some(deadline) => target.min(deadline),
+        None => target,
+    }
 }
 
 /// 把「零点起的分钟数」格式化成 `HH:MM`，用于日志
@@ -920,5 +960,67 @@ mod tests {
         let decoded: PeriodicPlan = serde_json::from_str(&encoded).unwrap();
 
         assert_eq!(decoded, plan);
+    }
+
+    #[test]
+    fn next_day_first_window_start_uses_earliest_window_or_defaults_to_nine_am() {
+        let now = local(2026, 8, 19, 14, 30);
+
+        let no_windows = PeriodicPlan::every(30);
+        assert_eq!(
+            next_day_first_window_start(&no_windows, now),
+            local(2026, 8, 20, 9, 0)
+        );
+
+        let multi_windows = PeriodicPlan {
+            windows: vec![window(14 * 60, 18 * 60), window(8 * 60 + 30, 12 * 60)],
+            ..PeriodicPlan::every(30)
+        };
+        assert_eq!(
+            next_day_first_window_start(&multi_windows, now),
+            local(2026, 8, 20, 8, 30)
+        );
+    }
+
+    #[test]
+    fn next_day_first_window_start_respects_earlier_run_until() {
+        let now = local(2026, 8, 19, 14, 30);
+        let earlier_deadline = local(2026, 8, 19, 23, 0);
+        let plan_earlier = PeriodicPlan {
+            windows: vec![window(9 * 60, 18 * 60)],
+            run_until: Some(earlier_deadline),
+            ..PeriodicPlan::every(30)
+        };
+        assert_eq!(
+            next_day_first_window_start(&plan_earlier, now),
+            earlier_deadline
+        );
+
+        let later_deadline = local(2026, 8, 21, 18, 0);
+        let plan_later = PeriodicPlan {
+            windows: vec![window(10 * 60, 18 * 60)],
+            run_until: Some(later_deadline),
+            ..PeriodicPlan::every(30)
+        };
+        assert_eq!(
+            next_day_first_window_start(&plan_later, now),
+            local(2026, 8, 20, 10, 0)
+        );
+    }
+
+    #[test]
+    fn resolve_plan_deduplicates_and_trims_profile_ids() {
+        let now = local(2026, 8, 19, 10, 0);
+        let plan = PeriodicPlan {
+            profile_ids: vec![
+                "  rust  ".into(),
+                "".into(),
+                "go".into(),
+                "rust".into(),
+            ],
+            ..PeriodicPlan::every(30)
+        };
+        let resolved = resolve_plan(Some(plan), now).unwrap();
+        assert_eq!(resolved.profile_ids, vec!["rust", "go"]);
     }
 }
