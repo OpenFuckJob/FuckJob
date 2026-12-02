@@ -16,6 +16,7 @@ pub(crate) fn notify_job_data_changed() {
     use tauri::Emitter;
     if let Some(handle)=crate::browser::app_handle() {
         let _=handle.emit("job-data-changed",());
+        crate::tray::refresh_tray_status(&handle);
     }
 }
 

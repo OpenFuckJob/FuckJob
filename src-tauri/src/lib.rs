@@ -13,14 +13,16 @@ pub mod notification;
 pub mod rpa;
 pub mod storage;
 pub mod task;
+pub mod tray;
 pub mod utils;
 pub mod verify;
 use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
@@ -33,9 +35,20 @@ pub fn run() {
             )
             .map_err(|e| e.to_string())?;
             browser::init_app_handle(handle.clone()).map_err(|e| e.to_string())?;
+            notification::init_app_handle(handle.clone());
             logger::init(&handle).map_err(|e| e.to_string())?;
             dao::init(&data_dir).map_err(|e| e.to_string())?;
+            tray::setup_tray(app).map_err(|e| e.to_string())?;
+            tray::refresh_tray_status(&handle);
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" && tray::should_hide_on_close(window.app_handle()) {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             command::config::load_app_config,
@@ -70,6 +83,7 @@ pub fn run() {
             command::job::job_analyze_batch,
             command::job::job_description_view,
             command::job::chat_messages_by_job,
+            command::job::draft_followup_message,
             command::manual_review::manual_review_list,
             command::manual_review::manual_review_count,
             command::manual_review::manual_review_resolve,
@@ -98,6 +112,21 @@ pub fn run() {
             command::data_management::inspect_data_bundle,
             command::data_management::import_data_bundle
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    app.run(|app_handle, event| {
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Reopen {
+            has_visible_windows,
+            ..
+        } = event
+        {
+            if !has_visible_windows {
+                tray::show_main_window(app_handle);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (app_handle, event);
+    });
 }

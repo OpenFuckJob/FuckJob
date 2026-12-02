@@ -31,6 +31,14 @@ pub fn list() -> Result<Vec<JobDetail>> {
     store().load_all()
 }
 
+/// 在初始化前也能安全调用的只读列表（供托盘刷新等非关键路径使用）。
+pub fn try_list() -> Vec<JobDetail> {
+    STORE
+        .get()
+        .and_then(|store| store.load_all().ok())
+        .unwrap_or_default()
+}
+
 pub fn get_by_id(id: &str) -> Result<Option<JobDetail>> {
     store().get_by_id(id)
 }

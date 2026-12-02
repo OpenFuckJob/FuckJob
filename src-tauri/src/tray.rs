@@ -1,0 +1,222 @@
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    OnceLock,
+};
+
+use chrono::Local;
+use tauri::{
+    menu::{Menu, MenuItem, PredefinedMenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    App, AppHandle, Emitter, Manager, Wry,
+};
+
+pub const TRAY_ID: &str = "offerflow-tray";
+
+static QUITTING: AtomicBool = AtomicBool::new(false);
+static TRAY_STATUS_ITEM: OnceLock<MenuItem<Wry>> = OnceLock::new();
+
+pub fn is_quitting() -> bool {
+    QUITTING.load(Ordering::SeqCst)
+}
+
+pub fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+pub fn setup_tray(app: &App) -> tauri::Result<()> {
+    let status_item = MenuItem::with_id(app, "tray_status", "OfferFlow · 空闲", false, None::<&str>)?;
+    let _ = TRAY_STATUS_ITEM.set(status_item.clone());
+    let sep1 = PredefinedMenuItem::separator(app)?;
+    let open_item = MenuItem::with_id(app, "tray_open", "打开 OfferFlow", true, None::<&str>)?;
+    let sync_boss_item =
+        MenuItem::with_id(app, "tray_sync_boss", "同步 BOSS 状态", true, None::<&str>)?;
+    let stop_all_item =
+        MenuItem::with_id(app, "tray_stop_all", "停止全部任务", true, None::<&str>)?;
+    let sep2 = PredefinedMenuItem::separator(app)?;
+    let quit_item = MenuItem::with_id(app, "tray_quit", "退出 OfferFlow", true, None::<&str>)?;
+
+    let menu = Menu::with_items(
+        app,
+        &[
+            &status_item,
+            &sep1,
+            &open_item,
+            &sync_boss_item,
+            &stop_all_item,
+            &sep2,
+            &quit_item,
+        ],
+    )?;
+
+    let mut builder = TrayIconBuilder::with_id(TRAY_ID)
+        .menu(&menu)
+        .tooltip("OfferFlow · 空闲")
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "tray_open" => {
+                show_main_window(app);
+            }
+            "tray_sync_boss" => {
+                show_main_window(app);
+                let _ = app.emit("tray-action", "sync_boss");
+            }
+            "tray_stop_all" => {
+                let _ = crate::task::JOB_TASK_MANAGER.stop_all();
+                refresh_tray_status(app);
+            }
+            "tray_quit" => {
+                QUITTING.store(true, Ordering::SeqCst);
+                let _ = crate::task::JOB_TASK_MANAGER.stop_all();
+                let _ = crate::browser::close_browser_session();
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+
+    builder.build(app)?;
+    Ok(())
+}
+
+/// 关闭主窗口时是否隐藏到系统托盘（退出中不拦截；任务运行中或开启 close_to_tray 时隐藏）。
+pub fn should_hide_on_close(app_handle: &AppHandle) -> bool {
+    if is_quitting() {
+        return false;
+    }
+    let overview = crate::task::JOB_TASK_MANAGER.overview();
+    if overview.running_count > 0 || overview.queued_count > 0 {
+        return true;
+    }
+    crate::config::load_app_config_inner(app_handle.clone())
+        .map(|cfg| cfg.close_to_tray)
+        .unwrap_or(true)
+}
+
+fn format_tray_texts(
+    running_count: usize,
+    queued_count: usize,
+    today_greets: u32,
+    daily_limit: u32,
+    unread_total: u32,
+) -> (String, String) {
+    let progress = if daily_limit > 0 {
+        format!("{today_greets}/{daily_limit}")
+    } else {
+        today_greets.to_string()
+    };
+
+    let active = running_count > 0 || queued_count > 0;
+    if active {
+        let status_line = if unread_total > 0 {
+            format!("运行中 · 今日 {progress} · {unread_total} 未读")
+        } else {
+            format!("运行中 · 今日 {progress}")
+        };
+        let macos_title = if unread_total > 0 {
+            format!("{progress} · {unread_total} 未读")
+        } else {
+            progress
+        };
+        (status_line, macos_title)
+    } else if unread_total > 0 {
+        let status_line = format!("OfferFlow · 空闲 · {unread_total} 未读");
+        let macos_title = if today_greets > 0 {
+            format!("{progress} · {unread_total} 未读")
+        } else {
+            format!("{unread_total} 未读")
+        };
+        (status_line, macos_title)
+    } else {
+        let status_line = if today_greets > 0 {
+            format!("OfferFlow · 空闲 · 今日 {progress}")
+        } else {
+            "OfferFlow · 空闲".to_string()
+        };
+        (status_line, String::new())
+    }
+}
+
+/// 刷新系统托盘状态菜单、悬浮提示及 macOS 菜单栏摘要标题。
+pub fn refresh_tray_status(app_handle: &AppHandle) {
+    let overview = crate::task::JOB_TASK_MANAGER.overview();
+    let jobs = crate::dao::job_detail_dao::try_list();
+    let today = Local::now().format("%Y-%m-%d").to_string();
+    let today_greets = crate::dao::job_detail_dao::count_jobs_on_date_for_platform(&jobs, "boss", &today)
+        .saturating_add(crate::dao::job_detail_dao::count_jobs_on_date_for_platform(
+            &jobs, "liepin", &today,
+        ))
+        .saturating_add(crate::dao::job_detail_dao::count_jobs_on_date_for_platform(
+            &jobs, "51job", &today,
+        ));
+
+    let daily_limit = crate::config::load_app_config_inner(app_handle.clone())
+        .map(|cfg| cfg.periodic_delivery_config.max_greets_per_day)
+        .unwrap_or(crate::config::DEFAULT_MAX_GREETS_PER_DAY);
+
+    let unread_total: u32 = crate::dao::sync_state_dao::list_signals()
+        .values()
+        .fold(0u32, |acc, sig| acc.saturating_add(sig.unread_count));
+
+    let (status_line, macos_title) = format_tray_texts(
+        overview.running_count,
+        overview.queued_count,
+        today_greets,
+        daily_limit,
+        unread_total,
+    );
+
+    if let Some(item) = TRAY_STATUS_ITEM.get() {
+        let _ = item.set_text(&status_line);
+    }
+
+    if let Some(tray) = app_handle.tray_by_id(TRAY_ID) {
+        let _ = tray.set_tooltip(Some(&status_line));
+        #[cfg(target_os = "macos")]
+        {
+            let _ = tray.set_title(Some(&macos_title));
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = macos_title;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_status_formatting_covers_idle_running_and_unread() {
+        let (status, title) = format_tray_texts(0, 0, 0, 40, 0);
+        assert_eq!(status, "OfferFlow · 空闲");
+        assert_eq!(title, "");
+
+        let (status, title) = format_tray_texts(1, 0, 18, 40, 2);
+        assert_eq!(status, "运行中 · 今日 18/40 · 2 未读");
+        assert_eq!(title, "18/40 · 2 未读");
+
+        let (status, title) = format_tray_texts(1, 0, 5, 40, 0);
+        assert_eq!(status, "运行中 · 今日 5/40");
+        assert_eq!(title, "5/40");
+
+        let (status, title) = format_tray_texts(0, 0, 12, 40, 3);
+        assert_eq!(status, "OfferFlow · 空闲 · 3 未读");
+        assert_eq!(title, "12/40 · 3 未读");
+    }
+}

@@ -1,0 +1,200 @@
+import { describe, expect, it, vi } from "vitest";
+import type { JobListItem } from "../types/job-detail";
+import {
+  buildInterviewIcs,
+  combineInterviewAt,
+  exportInterviewIcsFile,
+  findNextUpcomingInterview,
+  formatInterviewCountdown,
+  formatInterviewDateTime,
+  parseInterviewDateTime,
+} from "./ics";
+
+const NOW = new Date(2026, 11, 2, 10, 0, 0, 0); // 2026-12-02 10:00
+
+function makeJob(overrides: Partial<JobListItem> = {}): JobListItem {
+  return {
+    id: "boss:1001",
+    platform: "boss",
+    title: "资深前端工程师",
+    company_name: "星辰科技",
+    detail: "负责核心桌面端与 Web 应用架构设计，要求精通 React 与 TypeScript。",
+    salary: "30-45K",
+    location: "上海·徐汇区",
+    source_url: "https://www.zhipin.com/job_detail/1001.html",
+    is_reply: true,
+    is_send_resume: true,
+    created_at: "2026-12-01 09:00:00",
+    resume_sent_at: "2026-12-01 09:05:00",
+    updated_at: "2026-12-02 09:30:00",
+    communication_status: "interview_invited",
+    effective_stage: "interview_scheduled",
+    ...overrides,
+  };
+}
+
+describe("parseInterviewDateTime", () => {
+  it("parses YYYY-MM-DD HH:mm and preserves trailing meeting note", () => {
+    const parsed = parseInterviewDateTime("2026-12-03 14:30 一面 腾讯会议", NOW);
+    expect(parsed).not.toBeNull();
+    expect(formatInterviewDateTime(parsed!.date)).toBe("2026-12-03 14:30");
+    expect(parsed!.note).toBe("一面 腾讯会议");
+  });
+
+  it("parses YYYY/MM/DD HH:mm without note", () => {
+    const parsed = parseInterviewDateTime("2026/12/05 09:15", NOW);
+    expect(parsed).not.toBeNull();
+    expect(formatInterviewDateTime(parsed!.date)).toBe("2026-12-05 09:15");
+    expect(parsed!.note).toBe("");
+  });
+
+  it("parses relative Chinese dates (今天/明天/后天)", () => {
+    const tomorrow = parseInterviewDateTime("明天 14:30 线上二面", NOW);
+    expect(tomorrow).not.toBeNull();
+    expect(formatInterviewDateTime(tomorrow!.date)).toBe("2026-12-03 14:30");
+    expect(tomorrow!.note).toBe("线上二面");
+
+    const dayAfter = parseInterviewDateTime("后天 10:00", NOW);
+    expect(dayAfter).not.toBeNull();
+    expect(formatInterviewDateTime(dayAfter!.date)).toBe("2026-12-04 10:00");
+    expect(dayAfter!.note).toBe("");
+
+    const afternoon = parseInterviewDateTime("明天 下午 2:30 技术面", NOW);
+    expect(afternoon).not.toBeNull();
+    expect(formatInterviewDateTime(afternoon!.date)).toBe("2026-12-03 14:30");
+    expect(afternoon!.note).toBe("技术面");
+  });
+
+  it("parses short MM-DD and Chinese M月D日 formats", () => {
+    const shortDash = parseInterviewDateTime("12-05 15:00 HR面", NOW);
+    expect(shortDash).not.toBeNull();
+    expect(formatInterviewDateTime(shortDash!.date)).toBe("2026-12-05 15:00");
+    expect(shortDash!.note).toBe("HR面");
+
+    const cnDate = parseInterviewDateTime("12月5日 14:30 腾讯会议", NOW);
+    expect(cnDate).not.toBeNull();
+    expect(formatInterviewDateTime(cnDate!.date)).toBe("2026-12-05 14:30");
+    expect(cnDate!.note).toBe("腾讯会议");
+  });
+
+  it("rolls year forward for cross-year short dates", () => {
+    const nextYear = parseInterviewDateTime("1月4日 10:00", NOW);
+    expect(nextYear).not.toBeNull();
+    expect(formatInterviewDateTime(nextYear!.date)).toBe("2027-01-04 10:00");
+  });
+
+  it("returns null cleanly for invalid dates or unparseable free-text", () => {
+    expect(parseInterviewDateTime(null, NOW)).toBeNull();
+    expect(parseInterviewDateTime("", NOW)).toBeNull();
+    expect(parseInterviewDateTime("下周再约", NOW)).toBeNull();
+    expect(parseInterviewDateTime("周五 15:00 一面", NOW)).toBeNull();
+    expect(parseInterviewDateTime("2026-02-30 14:00", NOW)).toBeNull();
+    expect(parseInterviewDateTime("2026-12-05 25:00", NOW)).toBeNull();
+  });
+
+  it("combines picked date and note back into canonical string", () => {
+    const dt = new Date(2026, 11, 3, 14, 30);
+    expect(combineInterviewAt(dt, "一面 腾讯会议")).toBe("2026-12-03 14:30 一面 腾讯会议");
+    expect(combineInterviewAt(dt, "")).toBe("2026-12-03 14:30");
+    expect(combineInterviewAt(null, "本周四下午")).toBe("本周四下午");
+  });
+});
+
+describe("formatInterviewCountdown", () => {
+  it("formats same-day minutes and hours", () => {
+    expect(formatInterviewCountdown(new Date(2026, 11, 2, 10, 35), NOW)).toBe("35 分钟后");
+    expect(formatInterviewCountdown(new Date(2026, 11, 2, 12, 0), NOW)).toBe("2 小时后");
+  });
+
+  it("formats tomorrow with clock time and future days in days", () => {
+    expect(formatInterviewCountdown(new Date(2026, 11, 3, 14, 30), NOW)).toBe("明天 14:30");
+    expect(formatInterviewCountdown(new Date(2026, 11, 5, 10, 0), NOW)).toBe("3 天后");
+  });
+});
+
+describe("findNextUpcomingInterview", () => {
+  it("picks the soonest future interview within 14 days and ignores rejected/archived/past/far", () => {
+    const jobs: JobListItem[] = [
+      makeJob({ id: "past", interview_at: "2026-12-02 09:00 已过" }),
+      makeJob({ id: "rejected", effective_stage: "rejected", interview_at: "2026-12-02 11:00 一面" }),
+      makeJob({ id: "archived", effective_stage: "archived", interview_at: "2026-12-02 11:30 一面" }),
+      makeJob({ id: "far", interview_at: "2026-12-25 14:00 超过14天" }),
+      makeJob({ id: "later", interview_at: "2026-12-05 15:00 二面" }),
+      makeJob({ id: "soonest", company_name: "极光云", interview_at: "2026-12-03 14:30 一面 腾讯会议" }),
+      makeJob({ id: "freetext", interview_at: "待 HR 确认" }),
+    ];
+
+    const next = findNextUpcomingInterview(jobs, NOW);
+    expect(next).not.toBeNull();
+    expect(next!.job.id).toBe("soonest");
+    expect(next!.note).toBe("一面 腾讯会议");
+    expect(next!.countdown).toBe("明天 14:30");
+  });
+
+  it("returns null when no upcoming interview qualifies", () => {
+    const jobs = [
+      makeJob({ id: "a", interview_at: "待定" }),
+      makeJob({ id: "b", effective_stage: "rejected", interview_at: "2026-12-03 10:00" }),
+    ];
+    expect(findNextUpcomingInterview(jobs, NOW)).toBeNull();
+  });
+});
+
+describe("buildInterviewIcs & exportInterviewIcsFile", () => {
+  it("generates valid RFC 5545 VCALENDAR with CRLF endings, 60-min duration, and 30-min VALARM", () => {
+    const job = makeJob();
+    const start = new Date("2026-12-03T06:30:00.000Z");
+    const stamp = new Date("2026-12-02T02:00:00.000Z");
+
+    const ics = buildInterviewIcs(job, start, "一面, 腾讯会议; 房间号 123", stamp);
+
+    // Must strictly use CRLF
+    expect(ics.endsWith("\r\n")).toBe(true);
+    expect(ics.replace(/\r\n/g, "")).not.toContain("\n");
+
+    expect(ics).toContain("BEGIN:VCALENDAR\r\n");
+    expect(ics).toContain("VERSION:2.0\r\n");
+    expect(ics).toContain("BEGIN:VEVENT\r\n");
+    expect(ics).toContain("DTSTAMP:20261202T020000Z\r\n");
+    expect(ics).toContain("DTSTART:20261203T063000Z\r\n");
+    expect(ics).toContain("DTEND:20261203T073000Z\r\n");
+    expect(ics).toContain("SUMMARY:面试 · 星辰科技 - 资深前端工程师\r\n");
+    expect(ics).toContain("一面\\, 腾讯会议\\; 房间号 123");
+    expect(ics).toContain("30-45K");
+    expect(ics).toContain("https://www.zhipin.com/job_detail/1001.html");
+    expect(ics).toContain("BEGIN:VALARM\r\n");
+    expect(ics).toContain("TRIGGER:-PT30M\r\n");
+    expect(ics).toContain("END:VALARM\r\n");
+    expect(ics).toContain("END:VEVENT\r\n");
+    expect(ics).toContain("END:VCALENDAR\r\n");
+  });
+
+  it("triggers browser anchor download with sanitized .ics filename", async () => {
+    const job = makeJob({ company_name: "星辰/科技", title: "前端 架构师" });
+    const createObjectURL = vi.fn(() => "blob:mock-ics-url");
+    const revokeObjectURL = vi.fn();
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = createObjectURL;
+    URL.revokeObjectURL = revokeObjectURL;
+
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    const appendSpy = vi.spyOn(document.body, "appendChild");
+
+    try {
+      const ok = await exportInterviewIcsFile(job, new Date(2026, 11, 3, 14, 30), "一面");
+      expect(ok).toBe(true);
+      expect(createObjectURL).toHaveBeenCalledTimes(1);
+      expect(clickSpy).toHaveBeenCalledTimes(1);
+      const appendedAnchor = appendSpy.mock.calls.find(
+        ([node]) => node instanceof HTMLAnchorElement,
+      )?.[0] as HTMLAnchorElement | undefined;
+      expect(appendedAnchor?.download).toBe("面试-星辰-科技-前端-架构师.ics");
+    } finally {
+      clickSpy.mockRestore();
+      appendSpy.mockRestore();
+      URL.createObjectURL = originalCreate;
+      URL.revokeObjectURL = originalRevoke;
+    }
+  });
+});

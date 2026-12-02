@@ -186,18 +186,90 @@
 .ws-platform-btn {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  gap: 8px;
-  height: 42px;
-  padding: 0 12px;
+  justify-content: flex-start;
+  gap: 9px;
+  min-height: 54px;
+  padding: 8px 11px;
   border-radius: 11px;
   border: 1.5px solid var(--of-border);
   background: var(--of-surface-subtle);
   color: var(--of-text-secondary);
   font-size: 13px;
   font-weight: 600;
+  text-align: left;
   cursor: pointer;
   transition: border-color 0.16s ease, background 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.ws-platform-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.ws-platform-name {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ws-platform-sub {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+  color: var(--of-text-subtle);
+  min-width: 0;
+}
+
+.ws-platform-sub-label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ws-platform-sub.is-running {
+  color: #059669;
+}
+
+[data-theme="dark"] .ws-platform-sub.is-running {
+  color: #34d399;
+}
+
+.ws-platform-sub.is-warn {
+  color: #b45309;
+}
+
+[data-theme="dark"] .ws-platform-sub.is-warn {
+  color: #fbbf24;
+}
+
+.ws-platform-sub.is-unread {
+  color: var(--of-accent);
+}
+
+.ws-platform-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.ws-platform-dot.is-running {
+  background: #10b981;
+  animation: of-pulse 1.8s ease-in-out infinite;
+}
+
+.ws-platform-dot.is-warn {
+  background: #f59e0b;
 }
 
 .ws-platform-btn:hover {
@@ -367,6 +439,12 @@
 }
 
 /* Hero CTA & secondary buttons */
+.ws-hero-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 44px;
+  gap: 2px;
+}
+
 .ws-hero-cta {
   height: 46px !important;
   font-size: 14.5px !important;
@@ -378,6 +456,21 @@
   justify-content: center;
   gap: 8px;
   box-shadow: 0 4px 14px -4px color-mix(in srgb, var(--platform-accent, var(--of-accent)) 55%, transparent), inset 0 1px 0 rgba(255, 255, 255, 0.24) !important;
+}
+
+.ws-hero-cta-main {
+  border-top-right-radius: 4px !important;
+  border-bottom-right-radius: 4px !important;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ws-hero-cta-more {
+  border-top-left-radius: 4px !important;
+  border-bottom-left-radius: 4px !important;
+  padding-inline: 0 !important;
+  font-size: 15px !important;
 }
 
 .ws-hero-cta:hover:not(:disabled) {
@@ -441,6 +534,94 @@
 .ws-queue-item.is-paused-auth {
   border-color: rgba(245, 158, 11, 0.45);
   background: rgba(245, 158, 11, 0.06);
+}
+
+/* Live run telemetry block inside task card */
+.ws-telemetry {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  margin-top: 2px;
+  border-top: 1px solid var(--of-border);
+}
+
+.ws-telemetry-bar {
+  width: 100%;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--of-border);
+  overflow: hidden;
+}
+
+.ws-telemetry-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.25s ease;
+}
+
+.ws-telemetry-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
+}
+
+.ws-telemetry-phase {
+  color: var(--of-text-secondary);
+  font-weight: 500;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ws-telemetry-counts {
+  color: var(--of-text-muted);
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.ws-telemetry-skips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.ws-telemetry-skip-label {
+  font-size: 11px;
+  color: var(--of-text-subtle);
+  margin-right: 2px;
+}
+
+.ws-skip-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--of-border);
+  background: var(--of-surface);
+  color: var(--of-text-secondary);
+  font-size: 11px;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+}
+
+.ws-skip-chip.is-actionable {
+  cursor: pointer;
+  transition: border-color 0.14s ease, color 0.14s ease, background 0.14s ease;
+}
+
+.ws-skip-chip.is-actionable:hover {
+  border-color: var(--of-accent);
+  background: var(--of-accent-soft);
+  color: var(--of-accent);
 }
 
 .ws-auth-pause-bar {

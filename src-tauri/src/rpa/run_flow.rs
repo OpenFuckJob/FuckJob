@@ -834,6 +834,7 @@ async fn polling_reply(
         }
 
         if polling::is_active_now(&config.reply_polling_config) {
+            crate::task::set_current_task_phase("轮询未读回复中");
             if let Err(error) = run_reply_round(target, config).await {
                 let error_text = format!("{error:#}");
                 if is_auth_expired_error(&error_text) {
@@ -884,6 +885,13 @@ async fn polling_reply(
             })?;
             was_active = active;
         }
+
+        let wake_at = Local::now() + chrono::Duration::seconds(wake.seconds().min(i64::MAX as u64) as i64);
+        crate::task::set_current_task_phase(if active {
+            format!("等待下轮 · {}", wake_at.format("%H:%M"))
+        } else {
+            format!("等待回复时段 · {}", wake_at.format("%H:%M"))
+        });
 
         if !sleep_interruptible(wake.seconds()).await {
             logger::info("轮询回复任务已结束")?;
@@ -1008,7 +1016,8 @@ async fn periodic_job_hunting(
                     ))?;
                     pause_announced = true;
                 }
-                if !idle_until(target, config, open_at).await? {
+                let idle_phase = format!("等待投递时段 · {}", open_at.format("%H:%M"));
+                if !idle_until(target, config, open_at, &idle_phase).await? {
                     logger::info("周期性投递任务已结束")?;
                     return Ok(());
                 }
@@ -1034,7 +1043,14 @@ async fn periodic_job_hunting(
                         platform_str,
                         next_day_at.format("%m-%d %H:%M")
                     ))?;
-                    if !idle_until(target, &round_config, next_day_at).await? {
+                    if !idle_until(
+                        target,
+                        &round_config,
+                        next_day_at,
+                        "已达今日上限 · 仅盯回复",
+                    )
+                    .await?
+                    {
                         logger::info("周期性投递任务已结束")?;
                         return Ok(());
                     }
@@ -1056,7 +1072,8 @@ async fn periodic_job_hunting(
                         platform_str,
                         cooldown_until.format("%m-%d %H:%M")
                     ))?;
-                    if !idle_until(target, &round_config, cooldown_until).await? {
+                    let cooldown_phase = format!("风控冷却中 · {}", cooldown_until.format("%H:%M"));
+                    if !idle_until(target, &round_config, cooldown_until, &cooldown_phase).await? {
                         logger::info("周期性投递任务已结束")?;
                         return Ok(());
                     }
@@ -1090,7 +1107,14 @@ async fn periodic_job_hunting(
                         None => plan.interval_minutes,
                     };
                     let next_at = schedule::next_delivery_at_after(plan, Local::now(), interval);
-                    if !idle_until(target, &round_config, next_at).await? {
+                    if !idle_until(
+                        target,
+                        &round_config,
+                        next_at,
+                        "已达今日上限 · 仅盯回复",
+                    )
+                    .await?
+                    {
                         logger::info("周期性投递任务已结束")?;
                         return Ok(());
                     }
@@ -1165,7 +1189,14 @@ async fn periodic_job_hunting(
                                     error_text,
                                 );
                             }
-                            if !idle_until(target, &round_config, next_day_at).await? {
+                            if !idle_until(
+                                target,
+                                &round_config,
+                                next_day_at,
+                                "已达今日上限 · 仅盯回复",
+                            )
+                            .await?
+                            {
                                 logger::info("周期性投递任务已结束")?;
                                 return Ok(());
                             }
@@ -1229,7 +1260,11 @@ async fn periodic_job_hunting(
                                     error_text,
                                 );
                             }
-                            if !idle_until(target, &round_config, cooldown_until).await? {
+                            let cooldown_phase =
+                                format!("风控冷却中 · {}", cooldown_until.format("%H:%M"));
+                            if !idle_until(target, &round_config, cooldown_until, &cooldown_phase)
+                                .await?
+                            {
                                 logger::info("周期性投递任务已结束")?;
                                 return Ok(());
                             }
@@ -1293,7 +1328,8 @@ async fn periodic_job_hunting(
                     started.elapsed().as_secs() / 60,
                     next_at.format("%m-%d %H:%M"),
                 ))?;
-                if !idle_until(target, &round_config, next_at).await? {
+                let next_phase = format!("等待下轮 · {}", next_at.format("%H:%M"));
+                if !idle_until(target, &round_config, next_at, &next_phase).await? {
                     logger::info("周期性投递任务已结束")?;
                     return Ok(());
                 }
@@ -1315,7 +1351,9 @@ async fn idle_until(
     target: &PeriodicTarget,
     config: &AppRuntimeConfig,
     deadline: DateTime<Local>,
+    idle_phase: &str,
 ) -> Result<bool, anyhow::Error> {
+    crate::task::set_current_task_phase(idle_phase);
     if !target.supports_chat() {
         return Ok(sleep_until_interruptible(deadline).await);
     }
@@ -1370,6 +1408,7 @@ async fn idle_until(
         // 轮询间隔时（投递间隔 10 分钟撞上默认 5 分钟轮询加 120 秒抖动就会发生），
         // 先睡的写法会让这一整段空闲期一次都不回复
         if polling::is_active_now(&config.reply_polling_config) {
+            crate::task::set_current_task_phase("轮询未读回复中");
             if let Err(error) = run_reply_round(&target.reply_target(), config).await {
                 let error_text = format!("{error:#}");
                 if is_auth_expired_error(&error_text) && current_job_task_id().is_some() {
@@ -1423,6 +1462,7 @@ async fn idle_until(
 
         let wake_secs = wake.seconds().min(remaining).min(i64::MAX as u64) as i64;
         let wake_deadline = (Local::now() + chrono::Duration::seconds(wake_secs)).min(deadline);
+        crate::task::set_current_task_phase(idle_phase);
         if !sleep_until_interruptible(wake_deadline).await {
             return Ok(false);
         }

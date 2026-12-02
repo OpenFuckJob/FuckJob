@@ -670,6 +670,7 @@ pub async fn deliver_on_page(
         ..budget
     };
     let started = Instant::now();
+    crate::task::reset_current_task_round_progress(budget.max_greets, "扫描岗位中");
     let mut delivered = 0;
     let mut failures = 0;
     let mut seen = HashSet::new();
@@ -737,13 +738,23 @@ pub async fn deliver_on_page(
                 if !acceptance_allows(ACCEPTANCE_JOB_IDS.get(), &job.platform_job_id) {
                     continue;
                 }
+                crate::task::update_current_task_progress(|progress| {
+                    progress.phase = "扫描岗位中".to_string();
+                    progress.scanned += 1;
+                });
                 if !seen.insert(job.platform_job_id.clone()) {
+                    crate::task::update_current_task_progress(|progress| {
+                        progress.skip_existing += 1;
+                    });
                     continue;
                 }
                 let id = format!("51job:{}", job.platform_job_id);
                 if job_detail_dao::get_by_id(&id)?.is_some_and(|j| j.is_send_resume || j.resume_delivery_pending)
                     || manual_review_dao::get("51job", &job.platform_job_id)?.is_some()
                 {
+                    crate::task::update_current_task_progress(|progress| {
+                        progress.skip_existing += 1;
+                    });
                     continue;
                 }
                 let pre_decision = verify::pre_filter_decision_with_global(
@@ -754,6 +765,9 @@ pub async fn deliver_on_page(
                     &config.global_company_blacklist,
                 );
                 if !pre_decision.matched {
+                    crate::task::update_current_task_progress(|progress| {
+                        progress.record_filter_skip(&pre_decision.reason);
+                    });
                     logger::info(format!(
                         "51job 列表前置过滤跳过 {} - {}（{}）",
                         job.title, job.company_name, pre_decision.reason
@@ -769,6 +783,9 @@ pub async fn deliver_on_page(
                         existing_company_greets,
                         config.job_filter_config.max_greets_per_company,
                     ) {
+                        crate::task::update_current_task_progress(|progress| {
+                            progress.skip_company += 1;
+                        });
                         logger::info(format!(
                             "51job 列表前置过滤跳过 {} - {}（{}）",
                             job.title, job.company_name, reason
@@ -792,6 +809,10 @@ pub async fn deliver_on_page(
                     Ok(true) => {
                         delivered += 1;
                         failures = 0;
+                        crate::task::update_current_task_progress(|progress| {
+                            progress.greeted += 1;
+                            progress.phase = "拟人停顿中".to_string();
+                        });
                     }
                     Ok(false) => {
                         failures = 0;
@@ -804,6 +825,7 @@ pub async fn deliver_on_page(
                 if !pacer.after_greet(result_is_success(&result)).await {
                     return Ok(());
                 }
+                crate::task::set_current_task_phase("扫描岗位中");
             }
             if is_job_task_stop_requested() {
                 break;
@@ -1071,12 +1093,18 @@ async fn process_detail(
     }
     let filter=verify::filter_decision(job, config);
     if !filter.matched {
+        crate::task::update_current_task_progress(|progress| {
+            progress.record_filter_skip(&filter.reason);
+        });
         logger::info(format!("51job岗位规则筛选未通过：{}，{}",job.title,filter.reason))?;
         return Ok(false);
     }
     if config.job_filter_config.enable_semantic_filter {
         let decision = crate::llm::evaluate_job_match(config, job).await?;
         if !decision.matched {
+            crate::task::update_current_task_progress(|progress| {
+                progress.skip_ai += 1;
+            });
             logger::info(format!(
                 "51job岗位复核未通过（{}分）：{}",
                 decision.score, decision.reason
@@ -1090,6 +1118,11 @@ async fn process_detail(
         job.title, if decision.apply {"允许投递"} else {"不投递"}, decision.confidence, decision.reason
     ))?;
     if !allows_apply(&decision) || is_job_task_stop_requested() {
+        if !allows_apply(&decision) {
+            crate::task::update_current_task_progress(|progress| {
+                progress.skip_ai += 1;
+            });
+        }
         return Ok(false);
     }
     let id = format!("51job:{}", job.platform_job_id);
@@ -1100,7 +1133,12 @@ async fn process_detail(
         &format!("applyState51(document,{})", json!(job.platform_job_id)),
     )?;
     match state["kind"].as_str().unwrap_or("") {
-        "already" => return Ok(false),
+        "already" => {
+            crate::task::update_current_task_progress(|progress| {
+                progress.skip_existing += 1;
+            });
+            return Ok(false);
+        }
         "ready" => {}
         "blocked" | "blocked_timeout" => {
             if !resolve_slider(page).await? {

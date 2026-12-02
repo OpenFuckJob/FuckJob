@@ -49,19 +49,24 @@ import type {
   EnvCheckResult,
   EnvCheckStep,
   EnvCheckStatus,
+  EnvironmentCheckPhase,
+  EnvironmentCheckState,
   FlowMode,
   JobTaskInfo,
   JobTaskOverview,
   PlatformKind,
   ReadinessReport,
+  TaskProgress,
   TodayGreetCounts,
 } from "../../types/rpa";
 import {
   buildPeriodicPlan,
   countJobTasks,
   countPausedAuthTasks,
+  createInitialEnvironmentStates,
   describePeriodicDelivery,
   describePeriodicPlan,
+  getActiveTaskForPlatform,
   isActiveJobTask,
 } from "../../types/rpa";
 import type { PeriodicPlan } from "../../types/rpa";
@@ -94,18 +99,14 @@ import PeriodicDeliverySection, {
 } from "../config/PeriodicDeliverySection";
 import "./style.css";
 
-type CheckPhase = "idle" | "checking" | "done";
+type CheckPhase = EnvironmentCheckPhase;
 
 interface StepInfo {
   title: string;
   status: EnvCheckStep;
 }
 
-interface PlatformEnvState {
-  phase: CheckPhase;
-  result: EnvCheckResult | null;
-  message: string;
-}
+type PlatformEnvState = EnvironmentCheckState;
 
 type QueueFilter = "all" | PlatformKind;
 
@@ -441,30 +442,266 @@ export function requestResumeAuthPausedTask(taskId: string): Promise<CommandResu
   return invoke<CommandResult<JobTaskInfo>>("resume_auth_paused_task", { taskId });
 }
 
+const VALID_MODES_BY_PLATFORM: Record<PlatformKind, readonly FlowMode[]> = {
+  boss: [
+    "job_hunting",
+    "periodic_job_hunting",
+    "reply_unread",
+    "polling_reply",
+    "sync_chat_history",
+  ],
+  liepin: [
+    "job_hunting",
+    "periodic_job_hunting",
+    "reply_unread",
+    "polling_reply",
+    "sync_chat_history",
+  ],
+  "51job": ["job_hunting", "periodic_job_hunting"],
+};
+
+export function getRememberedModeKey(platform: PlatformKind): string {
+  return `offerflow_default_mode_${platform}`;
+}
+
+export function loadRememberedMode(platform: PlatformKind): FlowMode {
+  try {
+    const raw = window.localStorage.getItem(getRememberedModeKey(platform)) as FlowMode | null;
+    if (raw && VALID_MODES_BY_PLATFORM[platform].includes(raw)) {
+      return raw;
+    }
+  } catch {
+    // ignore storage access issues
+  }
+  return "job_hunting";
+}
+
+export function saveRememberedMode(platform: PlatformKind, mode: FlowMode): void {
+  if (!VALID_MODES_BY_PLATFORM[platform].includes(mode)) return;
+  try {
+    window.localStorage.setItem(getRememberedModeKey(platform), mode);
+  } catch {
+    // ignore storage access issues
+  }
+}
+
+export interface PlatformTabStatus {
+  tone: "running" | "warn" | "unread" | "idle";
+  label: string;
+}
+
+function resolveJobPlatformKind(job: Pick<JobListItem, "id" | "platform">): PlatformKind {
+  if (job.platform === "51job" || job.id.startsWith("51job:")) return "51job";
+  if (job.platform === "liepin" || job.id.startsWith("liepin:")) return "liepin";
+  return "boss";
+}
+
+export function describePlatformTabStatus(
+  platform: PlatformKind,
+  tasks: JobTaskInfo[],
+  todayCounts: TodayGreetCounts,
+  dailyLimit: number,
+  jobs: JobListItem[],
+): PlatformTabStatus {
+  const todayUsed =
+    platform === "boss"
+      ? todayCounts.boss
+      : platform === "liepin"
+        ? todayCounts.liepin
+        : todayCounts.job51;
+  const activeTask = getActiveTaskForPlatform(tasks, platform);
+  if (activeTask) {
+    if (activeTask.status === "paused_for_auth") {
+      return { tone: "warn", label: "登录已失效" };
+    }
+    const counter =
+      activeTask.progress && activeTask.progress.round_budget > 0
+        ? `${activeTask.progress.greeted}/${activeTask.progress.round_budget}`
+        : dailyLimit > 0
+          ? `${todayUsed}/${dailyLimit}`
+          : `${todayUsed}`;
+    if (activeTask.status === "queued") {
+      return { tone: "idle", label: `排队中 · ${counter}` };
+    }
+    return { tone: "running", label: `运行中 · ${counter}` };
+  }
+
+  const unread = jobs.reduce((sum, job) => {
+    if (resolveJobPlatformKind(job) !== platform) return sum;
+    return sum + (job.unread_count ?? 0);
+  }, 0);
+  const quotaText = dailyLimit > 0 ? `今日 ${todayUsed}/${dailyLimit}` : `今日 ${todayUsed}`;
+  if (unread > 0) {
+    return { tone: "unread", label: `${quotaText} · ${unread} 未读` };
+  }
+  return { tone: "idle", label: quotaText };
+}
+
+export interface ProgressSkipChip {
+  key: string;
+  label: string;
+  count: number;
+  actionable: boolean;
+}
+
+export function buildProgressSkipChips(progress: TaskProgress): ProgressSkipChip[] {
+  const entries: ProgressSkipChip[] = [
+    { key: "salary", label: "薪资", count: progress.skip_salary, actionable: true },
+    { key: "keyword", label: "排除词", count: progress.skip_keyword, actionable: true },
+    { key: "company", label: "公司限制", count: progress.skip_company, actionable: true },
+    { key: "inactive", label: "不活跃", count: progress.skip_inactive, actionable: false },
+    { key: "headhunter", label: "猎头", count: progress.skip_headhunter, actionable: false },
+    { key: "ai", label: "AI", count: progress.skip_ai, actionable: false },
+    { key: "existing", label: "已沟通", count: progress.skip_existing, actionable: false },
+  ];
+  return entries.filter((entry) => entry.count > 0);
+}
+
+function parseInterviewDateTime(
+  raw: string,
+  now: Date,
+): { date: Date; hasTime: boolean } | null {
+  const text = raw.trim();
+  if (!text) return null;
+
+  const fullMatch = text.match(
+    /^(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?(?:[T\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?/,
+  );
+  if (fullMatch) {
+    const year = Number(fullMatch[1]);
+    const month = Number(fullMatch[2]);
+    const day = Number(fullMatch[3]);
+    const hasTime = fullMatch[4] !== undefined && fullMatch[5] !== undefined;
+    const hour = hasTime ? Number(fullMatch[4]) : 23;
+    const minute = hasTime ? Number(fullMatch[5]) : 59;
+    const date = new Date(year, month - 1, day, hour, minute, 0, 0);
+    return Number.isNaN(date.getTime()) ? null : { date, hasTime };
+  }
+
+  const shortMatch = text.match(
+    /^(\d{1,2})[-/.月](\d{1,2})日?(?:\s+(\d{1,2}):(\d{2}))?/,
+  );
+  if (shortMatch) {
+    const month = Number(shortMatch[1]);
+    const day = Number(shortMatch[2]);
+    const hasTime = shortMatch[3] !== undefined && shortMatch[4] !== undefined;
+    const hour = hasTime ? Number(shortMatch[3]) : 23;
+    const minute = hasTime ? Number(shortMatch[4]) : 59;
+    const date = new Date(now.getFullYear(), month - 1, day, hour, minute, 0, 0);
+    return Number.isNaN(date.getTime()) ? null : { date, hasTime };
+  }
+
+  const fallback = new Date(text);
+  if (!Number.isNaN(fallback.getTime())) {
+    const hasTime = /\d{1,2}:\d{2}/.test(text);
+    return { date: fallback, hasTime };
+  }
+  return null;
+}
+
+export function formatNextInterviewHint(
+  jobs: JobListItem[],
+  now: Date = new Date(),
+): string | null {
+  let nearest: { date: Date; hasTime: boolean } | null = null;
+  const nowMs = now.getTime();
+  for (const job of jobs) {
+    if (!job.interview_at?.trim()) continue;
+    const stage = resolveWorkspaceEffectiveStage(job);
+    if (stage === "rejected" || stage === "archived") continue;
+    const parsed = parseInterviewDateTime(job.interview_at, now);
+    if (!parsed) continue;
+    if (parsed.date.getTime() < nowMs) continue;
+    if (!nearest || parsed.date.getTime() < nearest.date.getTime()) {
+      nearest = parsed;
+    }
+  }
+  if (!nearest) return null;
+
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startOfTarget = new Date(
+    nearest.date.getFullYear(),
+    nearest.date.getMonth(),
+    nearest.date.getDate(),
+  ).getTime();
+  const dayDiff = Math.round((startOfTarget - startOfToday) / 86_400_000);
+  const mm = String(nearest.date.getMonth() + 1).padStart(2, "0");
+  const dd = String(nearest.date.getDate()).padStart(2, "0");
+  const dayLabel =
+    dayDiff === 0
+      ? "今天"
+      : dayDiff === 1
+        ? "明天"
+        : dayDiff === 2
+          ? "后天"
+          : `${mm}-${dd}`;
+  if (!nearest.hasTime) {
+    return `下一场 · ${dayLabel}`;
+  }
+  const hh = String(nearest.date.getHours()).padStart(2, "0");
+  const min = String(nearest.date.getMinutes()).padStart(2, "0");
+  return `下一场 · ${dayLabel} ${hh}:${min}`;
+}
+
 /* ────────── Component ────────── */
 
-const WorkspacePage = ({
-  config,
-  onNavigate,
-  onOpenConfig,
-  onOpenConversation,
-  pendingReviewCount: externalPendingReviewCount,
-  onOpenManualReview,
-}: {
+export interface WorkspacePageProps {
   config: AppRuntimeConfig;
+  platform?: PlatformKind;
+  onPlatformChange?: (platform: PlatformKind) => void;
+  activeProfileId?: string;
+  onSelectProfile?: (profileId: string) => void;
+  environmentStates?: Record<PlatformKind, EnvironmentCheckState>;
+  onEnvironmentStateChange?: (
+    platform: PlatformKind,
+    updater:
+      | EnvironmentCheckState
+      | ((prev: EnvironmentCheckState) => EnvironmentCheckState),
+  ) => void;
   onNavigate?: (tab: "job-data") => void;
+  onOpenInsights?: () => void;
   onOpenConfig?: (group: ConfigGroup, mode?: ConfigViewMode) => void;
   onOpenConversation?: (jobId: string) => void;
   pendingReviewCount?: number;
   onOpenManualReview?: () => void;
-}) => {
-  const [environmentStates, setEnvironmentStates] = useState<
+}
+
+const WorkspacePage = ({
+  config,
+  platform: externalPlatform,
+  onPlatformChange,
+  activeProfileId: externalActiveProfileId,
+  onSelectProfile,
+  environmentStates: externalEnvironmentStates,
+  onEnvironmentStateChange,
+  onNavigate,
+  onOpenInsights,
+  onOpenConfig,
+  onOpenConversation,
+  pendingReviewCount: externalPendingReviewCount,
+  onOpenManualReview,
+}: WorkspacePageProps) => {
+  const [localEnvironmentStates, setLocalEnvironmentStates] = useState<
     Record<PlatformKind, PlatformEnvState>
-  >({
-    boss: { phase: "idle", result: null, message: "" },
-    liepin: { phase: "idle", result: null, message: "" },
-    "51job": { phase: "idle", result: null, message: "" },
-  });
+  >(createInitialEnvironmentStates);
+  const environmentStates = externalEnvironmentStates ?? localEnvironmentStates;
+  const updateEnvironmentState = useCallback(
+    (
+      targetPlatform: PlatformKind,
+      updater: PlatformEnvState | ((prev: PlatformEnvState) => PlatformEnvState),
+    ) => {
+      if (onEnvironmentStateChange) {
+        onEnvironmentStateChange(targetPlatform, updater);
+        return;
+      }
+      setLocalEnvironmentStates((current) => ({
+        ...current,
+        [targetPlatform]:
+          typeof updater === "function" ? updater(current[targetPlatform]) : updater,
+      }));
+    },
+    [onEnvironmentStateChange],
+  );
   const [taskOverview, setTaskOverview] = useState<JobTaskOverview>({
     tasks: [],
     running_count: 0,
@@ -474,17 +711,27 @@ const WorkspacePage = ({
   const [logContent, setLogContent] = useState("");
   const [startModalOpen, setStartModalOpen] = useState(false);
   const [selectedMode, setSelectedMode] = useState<FlowMode>("job_hunting");
+  const [rememberedModes, setRememberedModes] = useState<Record<PlatformKind, FlowMode>>(() => ({
+    boss: loadRememberedMode("boss"),
+    liepin: loadRememberedMode("liepin"),
+    "51job": loadRememberedMode("51job"),
+  }));
   const [periodicDraft, setPeriodicDraft] = useState<PeriodicDeliveryConfig>(() =>
     getPeriodicDeliveryConfig(config),
   );
   const [paramsDrawerOpen, setParamsDrawerOpen] = useState(false);
-  const [selectedProfileId, setSelectedProfileId] = useState<string>(
+  const [localSelectedProfileId, setLocalSelectedProfileId] = useState<string>(
     () => getDefaultJobProfile(config).id,
   );
+  const selectedProfileId = externalActiveProfileId ?? localSelectedProfileId;
+  const setSelectedProfileId = onSelectProfile ?? setLocalSelectedProfileId;
   const [periodicProfileIds, setPeriodicProfileIds] = useState<string[]>(() => [
     getDefaultJobProfile(config).id,
   ]);
-  const [platform, setPlatform] = useState<PlatformKind>("boss");
+  const [localPlatform, setLocalPlatform] = useState<PlatformKind>("boss");
+  const platform = externalPlatform ?? localPlatform;
+  const setPlatform = onPlatformChange ?? setLocalPlatform;
+  const [proactiveReadiness, setProactiveReadiness] = useState<ReadinessReport | null>(null);
   const [reviewDrawerOpen, setReviewDrawerOpen] = useState(false);
   const usesExternalReview = onOpenManualReview !== undefined;
   const manualReview = useManualReview(!usesExternalReview);
@@ -617,6 +864,31 @@ const WorkspacePage = ({
     if (!logCollapsed) void refreshLog();
   }, [logCollapsed, refreshLog]);
 
+  const currentRememberedMode = rememberedModes[platform];
+
+  useEffect(() => {
+    let stale = false;
+    const needsProfile =
+      currentRememberedMode === "job_hunting" ||
+      currentRememberedMode === "periodic_job_hunting";
+    void invoke<CommandResult<ReadinessReport>>("get_readiness_report", {
+      platform,
+      mode: currentRememberedMode,
+      profileId: needsProfile ? activeProfile.id : undefined,
+    })
+      .then((result) => {
+        if (!stale && result.success && result.data) {
+          setProactiveReadiness(result.data);
+        }
+      })
+      .catch(() => {
+        if (!stale) setProactiveReadiness(null);
+      });
+    return () => {
+      stale = true;
+    };
+  }, [activeProfile.id, config, currentRememberedMode, platform]);
+
   useEffect(() => {
     if (!startModalOpen) {
       setReadinessReport(null);
@@ -659,40 +931,36 @@ const WorkspacePage = ({
 
   const handleCheckEnv = useCallback(
     async (targetPlatform: PlatformKind) => {
-      setEnvironmentStates((current) => ({
-        ...current,
-        [targetPlatform]: { phase: "checking", result: null, message: "" },
-      }));
+      updateEnvironmentState(targetPlatform, { phase: "checking", result: null, message: "" });
       try {
         const result = await invoke<CommandResult<EnvCheckResult>>("check_env", {
           platform: targetPlatform,
         });
         if (!result.success || result.data === null) {
           const errorMessage = commandErrorMessage(result.error, "环境检查失败");
-          setEnvironmentStates((current) => ({
-            ...current,
-            [targetPlatform]: { phase: "done", result: null, message: errorMessage },
-          }));
+          updateEnvironmentState(targetPlatform, {
+            phase: "done",
+            result: null,
+            message: errorMessage,
+          });
           messageApi.error(errorMessage);
           return;
         }
-        setEnvironmentStates((current) => ({
-          ...current,
-          [targetPlatform]: { phase: "done", result: result.data, message: "" },
-        }));
+        updateEnvironmentState(targetPlatform, {
+          phase: "done",
+          result: result.data,
+          message: "",
+        });
         if (result.data.status === "completed") {
           messageApi.success(`${PLATFORM_META[targetPlatform].label} 登录与浏览器已就绪`);
         }
       } catch (error: unknown) {
         const msg = error instanceof Error ? error.message : "环境检查异常";
-        setEnvironmentStates((current) => ({
-          ...current,
-          [targetPlatform]: { phase: "done", result: null, message: msg },
-        }));
+        updateEnvironmentState(targetPlatform, { phase: "done", result: null, message: msg });
         messageApi.error(msg);
       }
     },
-    [messageApi],
+    [messageApi, updateEnvironmentState],
   );
 
   const handleRpaFlow = useCallback(
@@ -718,6 +986,8 @@ const WorkspacePage = ({
           messageApi.error(commandErrorMessage(result.error, "启动失败"));
           return;
         }
+        saveRememberedMode(startedPlatform, mode);
+        setRememberedModes((current) => ({ ...current, [startedPlatform]: mode }));
         await refreshTaskStatus();
         messageApi.success(
           `${PLATFORM_META[startedPlatform].label} ${getFlowModeLabel(mode)}已开始运行`,
@@ -745,6 +1015,39 @@ const WorkspacePage = ({
     },
     [activeProfile.id, config],
   );
+
+  const isQuickLaunchReady =
+    proactiveReadiness?.ready === true &&
+    proactiveReadiness.platform === platform &&
+    proactiveReadiness.mode === currentRememberedMode &&
+    (currentRememberedMode !== "periodic_job_hunting" ||
+      describePeriodicBlocker(getPeriodicDeliveryConfig(config)) === null);
+
+  const handleQuickLaunch = useCallback(async () => {
+    if (!isQuickLaunchReady) {
+      openStartModal(platform, currentRememberedMode);
+      return;
+    }
+    const mode = currentRememberedMode;
+    const periodicCfg = getPeriodicDeliveryConfig(config);
+    const plan =
+      mode === "periodic_job_hunting"
+        ? buildPeriodicPlan(periodicCfg, new Date(), [activeProfile.id])
+        : undefined;
+    const targetProfileId =
+      mode === "job_hunting" || mode === "periodic_job_hunting"
+        ? activeProfile.id
+        : undefined;
+    await handleRpaFlow(platform, mode, plan, targetProfileId);
+  }, [
+    activeProfile.id,
+    config,
+    currentRememberedMode,
+    handleRpaFlow,
+    isQuickLaunchReady,
+    openStartModal,
+    platform,
+  ]);
 
   const closeParamsDrawer = useCallback(() => setParamsDrawerOpen(false), []);
   const closeStartModal = useCallback(() => {
@@ -878,6 +1181,7 @@ const WorkspacePage = ({
     return stage === "interview_scheduled" || stage === "interviewing" || stage === "offer";
   }).length;
   const offerCount = jobs.filter((j) => resolveWorkspaceEffectiveStage(j) === "offer").length;
+  const nextInterviewHint = formatNextInterviewHint(jobs);
   const pendingReviewCount = externalPendingReviewCount ?? manualReview.records.length;
   const pendingReviewUi = describePendingReview(pendingReviewCount);
 
@@ -1080,8 +1384,9 @@ const WorkspacePage = ({
 
         <button
           type="button"
-          className={`ws-strip-card${onNavigate ? " is-clickable" : ""}`}
-          onClick={() => onNavigate?.("job-data")}
+          className={`ws-strip-card${onOpenInsights || onNavigate ? " is-clickable" : ""}`}
+          title="查看转化复盘"
+          onClick={() => (onOpenInsights ? onOpenInsights() : onNavigate?.("job-data"))}
         >
           <span
             className="ws-strip-icon"
@@ -1094,7 +1399,7 @@ const WorkspacePage = ({
             <span className="ws-strip-value">
               {repliedCount} / {totalJobs}
             </span>
-            <span className="ws-strip-sub">回复率 {replyRate} · 点击查看沟通</span>
+            <span className="ws-strip-sub">回复率 {replyRate} · 转化复盘</span>
           </span>
         </button>
 
@@ -1113,7 +1418,13 @@ const WorkspacePage = ({
             <span className="ws-strip-label">约面与 Offer</span>
             <span className="ws-strip-value">{interviewCount}</span>
             <span className="ws-strip-sub">
-              {offerCount > 0 ? `其中 Offer ${offerCount} 个` : "推进阶段在「沟通与进度」管理"}
+              {nextInterviewHint
+                ? offerCount > 0
+                  ? `${nextInterviewHint} · Offer ${offerCount}`
+                  : nextInterviewHint
+                : offerCount > 0
+                  ? `Offer ${offerCount}`
+                  : "沟通与进度"}
             </span>
           </span>
         </button>
@@ -1161,6 +1472,13 @@ const WorkspacePage = ({
               {PLATFORM_ORDER.map((value) => {
                 const meta = PLATFORM_META[value];
                 const active = platform === value;
+                const tabStatus = describePlatformTabStatus(
+                  value,
+                  taskOverview.tasks,
+                  todayCounts,
+                  dailyLimit,
+                  jobs,
+                );
                 return (
                   <button
                     key={value}
@@ -1171,8 +1489,19 @@ const WorkspacePage = ({
                     style={{ "--platform-accent": meta.accent } as React.CSSProperties}
                     onClick={() => setPlatform(value)}
                   >
-                    <PlatformBadgeIcon platform={value} size={19} />
-                    <span>{meta.label}</span>
+                    <PlatformBadgeIcon platform={value} size={20} />
+                    <span className="ws-platform-text">
+                      <span className="ws-platform-name">{meta.label}</span>
+                      <span className={`ws-platform-sub is-${tabStatus.tone}`}>
+                        {tabStatus.tone === "running" && (
+                          <span className="ws-platform-dot is-running" aria-hidden="true" />
+                        )}
+                        {tabStatus.tone === "warn" && (
+                          <span className="ws-platform-dot is-warn" aria-hidden="true" />
+                        )}
+                        <span className="ws-platform-sub-label">{tabStatus.label}</span>
+                      </span>
+                    </span>
                   </button>
                 );
               })}
@@ -1381,24 +1710,40 @@ const WorkspacePage = ({
 
             {/* Primary + secondary CTA buttons */}
             <div style={{ marginTop: "auto", display: "flex", flexDirection: "column", gap: 10 }}>
-              <Button
-                block
-                type="primary"
-                size="large"
-                className="ws-hero-cta"
-                icon={<IconPlaySolid size={15} />}
-                loading={currentStartPending}
-                disabled={currentStartPending}
-                style={{
-                  backgroundColor: currentPlatformMeta.accent,
-                  borderColor: currentPlatformMeta.accent,
-                }}
-                onClick={() => openStartModal(platform, "job_hunting")}
-              >
-                {currentStartPending
-                  ? "正在启动..."
-                  : `开始 ${currentPlatformMeta.shortLabel} 自动投递`}
-              </Button>
+              <div className="ws-hero-split">
+                <Button
+                  type="primary"
+                  size="large"
+                  className="ws-hero-cta ws-hero-cta-main"
+                  icon={<IconPlaySolid size={15} />}
+                  loading={currentStartPending}
+                  disabled={currentStartPending}
+                  style={{
+                    backgroundColor: currentPlatformMeta.accent,
+                    borderColor: currentPlatformMeta.accent,
+                  }}
+                  onClick={() => void handleQuickLaunch()}
+                >
+                  {currentStartPending
+                    ? "正在启动..."
+                    : `开始 ${currentPlatformMeta.shortLabel} · ${getFlowModeLabel(currentRememberedMode)}`}
+                </Button>
+                <Button
+                  type="primary"
+                  size="large"
+                  className="ws-hero-cta ws-hero-cta-more"
+                  aria-label="更多模式"
+                  title="切换启动模式或调整参数"
+                  disabled={currentStartPending}
+                  style={{
+                    backgroundColor: currentPlatformMeta.accent,
+                    borderColor: currentPlatformMeta.accent,
+                  }}
+                  onClick={() => openStartModal(platform, currentRememberedMode)}
+                >
+                  ▾
+                </Button>
+              </div>
 
               <div
                 className="ws-secondary-actions"
@@ -1579,6 +1924,65 @@ const WorkspacePage = ({
                     ) : (
                       <span />
                     )}
+                    {task.progress && (() => {
+                      const progress = task.progress;
+                      const pct =
+                        progress.round_budget > 0
+                          ? Math.min(100, Math.round((progress.greeted / progress.round_budget) * 100))
+                          : null;
+                      const skipChips = buildProgressSkipChips(progress);
+                      return (
+                        <div className="ws-telemetry">
+                          {pct !== null && (
+                            <div className="ws-telemetry-bar" aria-hidden="true">
+                              <span
+                                className="ws-telemetry-fill"
+                                style={{
+                                  width: `${pct}%`,
+                                  backgroundColor: PLATFORM_META[task.platform].accent,
+                                }}
+                              />
+                            </div>
+                          )}
+                          <div className="ws-telemetry-row">
+                            <span className="ws-telemetry-phase">{progress.phase}</span>
+                            <span className="ws-telemetry-counts">
+                              {progress.round_budget > 0
+                                ? `已投 ${progress.greeted} / ${progress.round_budget} · 扫描 ${progress.scanned}`
+                                : `已投 ${progress.greeted} · 扫描 ${progress.scanned}`}
+                            </span>
+                          </div>
+                          {skipChips.length > 0 && (
+                            <div
+                              className="ws-telemetry-skips"
+                              onClick={(event) => event.stopPropagation()}
+                            >
+                              <span className="ws-telemetry-skip-label">跳过</span>
+                              {skipChips.map((chip) =>
+                                chip.actionable && onOpenConfig ? (
+                                  <button
+                                    key={chip.key}
+                                    type="button"
+                                    className="ws-skip-chip is-actionable"
+                                    title="调整筛选条件"
+                                    onClick={(event) => {
+                                      event.stopPropagation();
+                                      onOpenConfig("job");
+                                    }}
+                                  >
+                                    {chip.label} {chip.count}
+                                  </button>
+                                ) : (
+                                  <span key={chip.key} className="ws-skip-chip">
+                                    {chip.label} {chip.count}
+                                  </span>
+                                ),
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
                     {isPausedAuth && (
                       <div
                         className="ws-auth-pause-bar"

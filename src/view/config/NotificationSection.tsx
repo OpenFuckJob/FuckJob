@@ -1,10 +1,26 @@
-import { useState } from "react";
+import { createContext, useContext, useState } from "react";
 import { Alert, Button, Checkbox, Input, Select, Space, Typography } from "antd";
-import { BellOutlined, SendOutlined } from "@ant-design/icons";
+import { BellOutlined, DesktopOutlined, NotificationOutlined, SendOutlined } from "@ant-design/icons";
 import { invoke } from "@tauri-apps/api/core";
 import { commandErrorMessage, type CommandResult } from "@/types/command";
 import type { NotificationConfig, NotificationProvider } from "@/types/app-config";
 import { SettingGroup, SettingToggle } from "@/components/SettingField";
+
+export interface DesktopRuntimePrefsValue {
+  desktopNotificationsEnabled: boolean;
+  closeToTray: boolean;
+  updateDesktopPrefs: (next: {
+    desktop_notifications_enabled?: boolean;
+    close_to_tray?: boolean;
+  }) => void;
+}
+
+export const DesktopRuntimePrefsContext =
+  createContext<DesktopRuntimePrefsValue | null>(null);
+
+export function useDesktopRuntimePrefs(): DesktopRuntimePrefsValue | null {
+  return useContext(DesktopRuntimePrefsContext);
+}
 
 const { Text } = Typography;
 
@@ -39,9 +55,27 @@ const PROVIDER_OPTIONS: Array<{ value: NotificationProvider; label: string; plac
 interface Props {
   config: NotificationConfig;
   onChange: (next: Partial<NotificationConfig>) => void;
+  desktopNotificationsEnabled?: boolean;
+  closeToTray?: boolean;
+  onUpdateDesktopPrefs?: (next: {
+    desktop_notifications_enabled?: boolean;
+    close_to_tray?: boolean;
+  }) => void;
 }
 
-export default function NotificationSection({ config, onChange }: Props) {
+export default function NotificationSection({
+  config,
+  onChange,
+  desktopNotificationsEnabled: propDesktopNotificationsEnabled,
+  closeToTray: propCloseToTray,
+  onUpdateDesktopPrefs,
+}: Props) {
+  const desktopPrefsCtx = useDesktopRuntimePrefs();
+  const desktopNotificationsEnabled =
+    propDesktopNotificationsEnabled ?? desktopPrefsCtx?.desktopNotificationsEnabled ?? true;
+  const closeToTray = propCloseToTray ?? desktopPrefsCtx?.closeToTray ?? true;
+  const updateDesktopPrefs = onUpdateDesktopPrefs ?? desktopPrefsCtx?.updateDesktopPrefs;
+
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ type: "success" | "error"; text: string } | null>(null);
   const currentProvider = PROVIDER_OPTIONS.find((item) => item.value === config.provider) ?? PROVIDER_OPTIONS[0];
@@ -78,17 +112,28 @@ export default function NotificationSection({ config, onChange }: Props) {
   return (
     <div className="space-y-4 rounded-2xl border border-[var(--of-border)] bg-[var(--of-surface)] p-6">
       <div>
-        <Text className="block font-bold text-[var(--of-text)]">实时消息提醒（可选 Webhook）</Text>
-        <Text className="text-xs text-[var(--of-text-secondary)]">
-          挂机投递时不必守在电脑前：遇到待人工接手、风控滑块中断或 HR 回复，直接推送到飞书 / 企业微信 / 钉钉 / Bark。默认完全关闭。
-        </Text>
+        <Text className="block font-bold text-[var(--of-text)]">消息与桌面提醒</Text>
       </div>
 
       <SettingGroup>
         <SettingToggle
+          icon={<NotificationOutlined />}
+          title="桌面系统通知"
+          checked={desktopNotificationsEnabled}
+          onChange={(checked) => updateDesktopPrefs?.({ desktop_notifications_enabled: checked })}
+        />
+        <SettingToggle
+          icon={<DesktopOutlined />}
+          title="关闭窗口保留到菜单栏"
+          checked={closeToTray}
+          onChange={(checked) => updateDesktopPrefs?.({ close_to_tray: checked })}
+        />
+      </SettingGroup>
+
+      <SettingGroup>
+        <SettingToggle
           icon={<BellOutlined />}
-          title="启用实时 Webhook 推送"
-          description="仅在你开启并填写地址后，才向你指定的 Webhook 发送轻量事件摘要，绝不上传简历或完整聊天记录"
+          title="Webhook 推送"
           checked={config.enabled}
           onChange={(enabled) => onChange({ enabled })}
         >

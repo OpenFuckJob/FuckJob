@@ -704,20 +704,226 @@ mod communication_status_tests {
         let job_refs: Vec<&JobDetail> = jobs.iter().collect();
         let msg_refs: Vec<&ChatMessageRecord> = msgs.iter().collect();
 
-        let by_profile = super::build_attribution(&job_refs, &msg_refs, |j| {
-            j.profile_name.clone().unwrap_or_else(|| "未归属".into())
-        });
+        let by_profile = super::build_attribution(
+            &job_refs,
+            &msg_refs,
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            |j| j.profile_name.clone().unwrap_or_else(|| "未归属".into()),
+        );
         assert_eq!(by_profile.len(), 2);
         let rust = by_profile.iter().find(|r| r.label == "Rust 后端").unwrap();
         assert_eq!(rust.replied_jobs, 1);
         assert_eq!(rust.communicated_jobs, 1);
         assert_eq!(rust.reply_rate, 100.0);
+        assert_eq!(rust.interview_jobs, 0);
+        assert_eq!(rust.interview_rate, 0.0);
         assert_eq!(rust.resume_sent_jobs, 1);
 
         let go = by_profile.iter().find(|r| r.label == "Go 后端").unwrap();
         assert_eq!(go.replied_jobs, 0);
         assert_eq!(go.communicated_jobs, 1);
         assert_eq!(go.reply_rate, 0.0);
+    }
+
+    #[test]
+    fn overview_merges_synced_signals_attributions_salary_bands_and_insight_summary() {
+        let now = Local::now();
+        let now_str = now.format("%Y-%m-%d %H:%M:%S").to_string();
+        let now_ms = now.timestamp_millis();
+
+        let make_job = |id: &str,
+                        profile: &str,
+                        query: &str,
+                        greet_mode: &str,
+                        salary: &str,
+                        stage: Option<super::JobPipelineStage>| {
+            let mut j = job(id);
+            j.profile_name = Some(profile.into());
+            j.search_query = Some(query.into());
+            j.greet_mode = Some(greet_mode.into());
+            j.salary = salary.into();
+            j.pipeline_stage = stage;
+            j.created_at = now_str.clone();
+            j.updated_at = now_str.clone();
+            j
+        };
+
+        // 4 个 AI 定制招呼岗位（Rust 后端 / 搜索词 "Rust"）：3 个回复（含 2 个约面）-> 75% 回复率
+        // 3 个固定模板岗位（Go 后端 / 搜索词 "Go"）：0 个回复 -> 0% 回复率
+        let jobs = vec![
+            make_job("j1", "Rust 后端", "Rust", "llm", "25-35K", None),
+            make_job("j2", "Rust 后端", "Rust", "llm", "40-60K", Some(super::JobPipelineStage::Interviewing)),
+            make_job("j3", "Rust 后端", "Rust", "llm", "15-25K", None),
+            make_job("j4", "Rust 后端", "Rust", "llm", "10-14K", None),
+            make_job("j5", "Go 后端", "Go", "static", "面议", None),
+            make_job("j6", "Go 后端", "Go", "static", "20-30K", None),
+            make_job("j7", "Go 后端", "Go", "static", "30-45K", None),
+        ];
+
+        let mut signals = std::collections::HashMap::new();
+        // j1: 零点击同步检测到约面邀请（无 ChatMessageRecord，仅靠 SyncedJobSignal）
+        signals.insert(
+            "j1".to_string(),
+            super::SyncedJobSignal {
+                job_id: "j1".into(),
+                platform: "boss".into(),
+                unread_count: 1,
+                last_message_preview: Some("邀请您参加明天下午面试".into()),
+                last_message_at: Some(now_ms),
+                last_message_received: Some(true),
+                interview_invited: true,
+                ..Default::default()
+            },
+        );
+        // j2: 手工阶段 Interviewing，无 signal 也有 message 归入沟通
+        // j3: 零点击同步仅收到回复（未读 0 但 last_message_received == Some(true)）
+        signals.insert(
+            "j3".to_string(),
+            super::SyncedJobSignal {
+                job_id: "j3".into(),
+                platform: "boss".into(),
+                unread_count: 0,
+                last_message_preview: Some("你好，发份简历看看".into()),
+                last_message_at: Some(now_ms - 1_000),
+                last_message_received: Some(true),
+                ..Default::default()
+            },
+        );
+        // j4, j5, j6, j7: 仅我方打招呼（last_message_received == Some(false)）
+        for id in ["j4", "j5", "j6", "j7"] {
+            signals.insert(
+                id.to_string(),
+                super::SyncedJobSignal {
+                    job_id: id.into(),
+                    platform: "boss".into(),
+                    unread_count: 0,
+                    last_message_preview: Some("您好，对岗位很感兴趣".into()),
+                    last_message_at: Some(now_ms - 2_000),
+                    last_message_received: Some(false),
+                    ..Default::default()
+                },
+            );
+        }
+
+        let overview = super::build_job_search_overview_from(
+            &jobs,
+            &[],
+            &[],
+            &signals,
+            30,
+            80,
+            now,
+        );
+
+        assert_eq!(overview.metrics.total_jobs, 7);
+        assert_eq!(overview.metrics.communicated_jobs, 7);
+        assert_eq!(overview.metrics.replied_jobs, 3);
+        assert_eq!(overview.metrics.interview_jobs, 2);
+        assert!((overview.metrics.reply_rate - (300.0 / 7.0)).abs() < 0.01);
+        assert!((overview.metrics.interview_rate - (200.0 / 7.0)).abs() < 0.01);
+
+        // query_attribution
+        let rust_q = overview
+            .query_attribution
+            .iter()
+            .find(|row| row.label == "Rust")
+            .unwrap();
+        assert_eq!(rust_q.total_jobs, 4);
+        assert_eq!(rust_q.replied_jobs, 3);
+        assert_eq!(rust_q.interview_jobs, 2);
+        assert!((rust_q.reply_rate - 75.0).abs() < 0.01);
+        assert!((rust_q.interview_rate - 50.0).abs() < 0.01);
+
+        // greet_mode_attribution
+        let llm_mode = overview
+            .greet_mode_attribution
+            .iter()
+            .find(|row| row.label == "AI 定制招呼")
+            .unwrap();
+        let static_mode = overview
+            .greet_mode_attribution
+            .iter()
+            .find(|row| row.label == "固定模板")
+            .unwrap();
+        assert!((llm_mode.reply_rate - 75.0).abs() < 0.01);
+        assert_eq!(static_mode.replied_jobs, 0);
+
+        // salary_band_attribution 按区间顺序覆盖全部 5 个档位
+        let band_labels: Vec<&str> = overview
+            .salary_band_attribution
+            .iter()
+            .map(|row| row.label.as_str())
+            .collect();
+        assert_eq!(
+            band_labels,
+            vec!["15K以下", "15-25K", "25-40K", "40K以上", "其他/面议"]
+        );
+
+        // insight_summary 样本数均 >= 3，应输出可行动洞察
+        let insight = overview.insight_summary.expect("应生成洞察摘要");
+        assert!(insight.contains("75%"));
+
+        // 零点击同步对话也应进入 active_conversations
+        assert!(overview
+            .active_conversations
+            .iter()
+            .any(|c| c.job_id == "j1" && c.has_reply));
+    }
+
+    #[test]
+    fn insight_summary_is_none_when_samples_below_three() {
+        let now = Local::now();
+        let now_str = now.format("%Y-%m-%d %H:%M:%S").to_string();
+        let mut a = job("s1");
+        a.profile_name = Some("方案A".into());
+        a.is_reply = true;
+        a.created_at = now_str.clone();
+        a.updated_at = now_str.clone();
+        let mut b = job("s2");
+        b.profile_name = Some("方案B".into());
+        b.created_at = now_str.clone();
+        b.updated_at = now_str;
+        let overview = super::build_job_search_overview_from(
+            &[a, b],
+            &[],
+            &[],
+            &std::collections::HashMap::new(),
+            30,
+            80,
+            now,
+        );
+        assert!(overview.insight_summary.is_none());
+    }
+
+    #[test]
+    fn draft_followup_fallback_templates_cover_all_styles_and_interpolate_job() {
+        let mut record = job("draft-1");
+        record.company_name = "星辰科技".into();
+        record.title = "Rust 后端工程师".into();
+
+        let highlight = super::render_followup_fallback(&record, "highlight");
+        assert!(highlight.contains("星辰科技"));
+        assert!(highlight.contains("Rust 后端工程师"));
+        assert!(highlight.contains("实战经验"));
+
+        let ping = super::render_followup_fallback(&record, "gentle_ping");
+        assert!(ping.contains("星辰科技"));
+        assert!(ping.contains("招聘进度"));
+
+        let confirm_no_time = super::render_followup_fallback(&record, "confirm_interview");
+        assert!(confirm_no_time.contains("时间段"));
+
+        record.interview_at = Some("明天下午 15:00".into());
+        let confirm_with_time = super::render_followup_fallback(&record, "confirm_interview");
+        assert!(confirm_with_time.contains("明天下午 15:00"));
+
+        let decline = super::render_followup_fallback(&record, "polite_decline");
+        assert!(decline.contains("星辰科技"));
+        assert!(decline.contains("暂不继续推进"));
+
+        let unknown = super::render_followup_fallback(&record, "unknown_style");
+        assert_eq!(unknown, ping);
     }
 
     #[test]
@@ -759,6 +965,8 @@ pub struct OverviewMetrics {
     pub communicated_jobs: usize,
     pub replied_jobs: usize,
     pub reply_rate: f64,
+    pub interview_jobs: usize,
+    pub interview_rate: f64,
     pub resume_sent_jobs: usize,
     pub high_match_jobs: usize,
     /// 窗口内已经跑过 AI 分析的岗位数，用于区分「没数据」和「匹配度低」
@@ -782,7 +990,7 @@ pub struct OverviewSourceSlice {
     pub count: usize,
 }
 
-/// 按求职方案或平台聚合的投递转化对比
+/// 按求职方案、平台、关键词、打招呼模式或薪资区间聚合的投递转化对比
 #[derive(Debug, Serialize, PartialEq)]
 pub struct OverviewAttribution {
     pub label: String,
@@ -790,6 +998,8 @@ pub struct OverviewAttribution {
     pub communicated_jobs: usize,
     pub replied_jobs: usize,
     pub reply_rate: f64,
+    pub interview_jobs: usize,
+    pub interview_rate: f64,
     pub resume_sent_jobs: usize,
 }
 
@@ -820,6 +1030,14 @@ pub struct JobSearchOverview {
     pub profile_attribution: Vec<OverviewAttribution>,
     /// 按招聘平台聚合的转化对比
     pub platform_attribution: Vec<OverviewAttribution>,
+    /// 按搜索关键词聚合的转化对比
+    pub query_attribution: Vec<OverviewAttribution>,
+    /// 按打招呼模式聚合的转化对比
+    pub greet_mode_attribution: Vec<OverviewAttribution>,
+    /// 按薪资区间聚合的转化对比
+    pub salary_band_attribution: Vec<OverviewAttribution>,
+    /// 对比不同策略高/低转化的一句话可行动洞察
+    pub insight_summary: Option<String>,
     /// 高匹配的判定分数线，取自默认求职方案的岗位分析配置
     pub high_match_score: u8,
 }
@@ -854,10 +1072,169 @@ struct PeriodSnapshot<'a> {
     messages: Vec<&'a ChatMessageRecord>,
 }
 
+fn is_interview_stage(stage: JobPipelineStage) -> bool {
+    matches!(
+        stage,
+        JobPipelineStage::InterviewScheduled
+            | JobPipelineStage::Interviewing
+            | JobPipelineStage::Offer
+    )
+}
+
+fn signal_indicates_reply(signal: Option<&SyncedJobSignal>) -> bool {
+    signal.is_some_and(|s| s.unread_count > 0 || s.last_message_received == Some(true))
+}
+
+fn signal_indicates_communication(signal: Option<&SyncedJobSignal>) -> bool {
+    signal_indicates_reply(signal)
+        || signal.is_some_and(|s| {
+            s.last_message_preview
+                .as_deref()
+                .is_some_and(|text| !text.trim().is_empty())
+                || s.last_message_at.is_some_and(|ts| ts > 0)
+                || s.interview_invited
+                || s.rejected_by_platform
+        })
+}
+
+fn job_indicates_interview(
+    job_id: &str,
+    signals: &HashMap<String, SyncedJobSignal>,
+    effective_stages: &HashMap<String, JobPipelineStage>,
+) -> bool {
+    signals
+        .get(job_id)
+        .is_some_and(|s| s.interview_invited)
+        || effective_stages
+            .get(job_id)
+            .copied()
+            .is_some_and(is_interview_stage)
+}
+
+fn compute_effective_stages(
+    jobs: &[JobDetail],
+    messages: &[ChatMessageRecord],
+    signals: &HashMap<String, SyncedJobSignal>,
+) -> HashMap<String, JobPipelineStage> {
+    let mut replied_job_ids: HashSet<&str> = HashSet::new();
+    let mut latest_rejected_at: HashMap<&str, (i64, i64)> = HashMap::new();
+    let mut latest_interview_at: HashMap<&str, (i64, i64)> = HashMap::new();
+    let mut latest_received_ts_by_job_id: HashMap<&str, i64> = HashMap::new();
+
+    for message in messages
+        .iter()
+        .filter(|message| !message.job_id.is_empty() && !message.text.trim().is_empty())
+    {
+        if message.received {
+            replied_job_ids.insert(message.job_id.as_str());
+            let key = (message.time, message.mid);
+            latest_received_ts_by_job_id
+                .entry(message.job_id.as_str())
+                .and_modify(|ts| {
+                    if message.time > *ts {
+                        *ts = message.time;
+                    }
+                })
+                .or_insert(message.time);
+            if is_explicit_rejection(&message.text) {
+                latest_rejected_at
+                    .entry(message.job_id.as_str())
+                    .and_modify(|cur| {
+                        if key > *cur {
+                            *cur = key;
+                        }
+                    })
+                    .or_insert(key);
+            } else if is_interview_invite(&message.text) {
+                latest_interview_at
+                    .entry(message.job_id.as_str())
+                    .and_modify(|cur| {
+                        if key > *cur {
+                            *cur = key;
+                        }
+                    })
+                    .or_insert(key);
+            }
+        }
+    }
+
+    jobs.iter()
+        .map(|job| {
+            let signal = signals.get(&job.id);
+            let unread_count = signal.map(|s| s.unread_count).unwrap_or(0);
+            let signal_preview = signal
+                .and_then(|s| s.last_message_preview.as_deref())
+                .map(str::trim)
+                .filter(|text| !text.is_empty());
+            let signal_replied = signal_indicates_reply(signal);
+            let signal_rejected = signal.is_some_and(|s| s.rejected_by_platform)
+                || (signal_replied && signal_preview.is_some_and(is_explicit_rejection));
+            let signal_interview = signal.is_some_and(|s| s.interview_invited)
+                || (signal_replied && signal_preview.is_some_and(is_interview_invite));
+            let sig_ts = signal.and_then(|s| s.last_message_at).unwrap_or(0);
+            let latest_received_msg_ts = latest_received_ts_by_job_id
+                .get(job.id.as_str())
+                .copied()
+                .unwrap_or(0);
+            let latest_signal_ts_ms = sig_ts.max(latest_received_msg_ts);
+
+            let reject_key = match (latest_rejected_at.get(job.id.as_str()).copied(), signal_rejected)
+            {
+                (Some(m), true) => Some(m.max((sig_ts, 0))),
+                (Some(m), false) => Some(m),
+                (None, true) => Some((sig_ts, 0)),
+                (None, false) => None,
+            };
+            let interview_key =
+                match (latest_interview_at.get(job.id.as_str()).copied(), signal_interview) {
+                    (Some(m), true) => Some(m.max((sig_ts, 0))),
+                    (Some(m), false) => Some(m),
+                    (None, true) => Some((sig_ts, 0)),
+                    (None, false) => None,
+                };
+
+            let communication_status = match (reject_key, interview_key) {
+                (Some(r), Some(i)) => {
+                    if i > r {
+                        CommunicationStatus::InterviewInvited
+                    } else if r > i {
+                        CommunicationStatus::Rejected
+                    } else if signal_replied && signal_preview.is_some_and(is_interview_invite) {
+                        CommunicationStatus::InterviewInvited
+                    } else {
+                        CommunicationStatus::Rejected
+                    }
+                }
+                (Some(_), None) => CommunicationStatus::Rejected,
+                (None, Some(_)) => CommunicationStatus::InterviewInvited,
+                (None, None) => {
+                    if replied_job_ids.contains(job.id.as_str()) || signal_replied {
+                        CommunicationStatus::Replied
+                    } else {
+                        CommunicationStatus::NoReply
+                    }
+                }
+            };
+
+            let stage = resolve_effective_stage(
+                job,
+                communication_status,
+                unread_count,
+                signal,
+                latest_signal_ts_ms,
+            );
+            (job.id.clone(), stage)
+        })
+        .collect()
+}
+
 /// 统计窗口取半开区间 [start, end)
+#[allow(clippy::too_many_arguments)]
 fn collect_period<'a>(
     jobs: &'a [JobDetail],
     messages: &'a [ChatMessageRecord],
+    signals: &HashMap<String, SyncedJobSignal>,
+    effective_stages: &HashMap<String, JobPipelineStage>,
     high_match_ids: &HashSet<&str>,
     analyzed_ids: &HashSet<&str>,
     start: chrono::DateTime<Local>,
@@ -870,11 +1247,21 @@ fn collect_period<'a>(
         .filter(|message| message.time >= start_millis && message.time < end_millis)
         .map(|message| message.job_id.as_str())
         .collect();
+    let recent_signal_job_ids: HashSet<&str> = signals
+        .iter()
+        .filter(|(_, signal)| {
+            signal
+                .last_message_at
+                .is_some_and(|ts| ts >= start_millis && ts < end_millis)
+        })
+        .map(|(job_id, _)| job_id.as_str())
+        .collect();
 
     let selected_jobs: Vec<&JobDetail> = jobs
         .iter()
         .filter(|job| {
             recent_message_job_ids.contains(job.id.as_str())
+                || recent_signal_job_ids.contains(job.id.as_str())
                 || job
                     .resume_sent_at
                     .as_deref()
@@ -894,37 +1281,55 @@ fn collect_period<'a>(
         })
         .collect();
 
-    let communicated_ids: HashSet<&str> = selected_messages
+    let msg_job_ids: HashSet<&str> = selected_messages
         .iter()
         .map(|message| message.job_id.as_str())
-        .chain(
-            selected_jobs
-                .iter()
-                .filter(|job| job.is_reply)
-                .map(|job| job.id.as_str()),
-        )
         .collect();
-    let replied_ids: HashSet<&str> = selected_messages
+    let received_msg_job_ids: HashSet<&str> = selected_messages
         .iter()
         .filter(|message| message.received)
         .map(|message| message.job_id.as_str())
-        .chain(
-            selected_jobs
-                .iter()
-                .filter(|job| job.is_reply)
-                .map(|job| job.id.as_str()),
-        )
         .collect();
-    let communicated_jobs = communicated_ids.len();
+
+    let mut communicated_jobs = 0usize;
+    let mut replied_jobs = 0usize;
+    let mut interview_jobs = 0usize;
+    for job in &selected_jobs {
+        let signal = signals.get(job.id.as_str());
+        let is_interview = job_indicates_interview(job.id.as_str(), signals, effective_stages);
+        let is_replied = job.is_reply
+            || received_msg_job_ids.contains(job.id.as_str())
+            || signal_indicates_reply(signal)
+            || is_interview;
+        let is_communicated = is_replied
+            || msg_job_ids.contains(job.id.as_str())
+            || signal_indicates_communication(signal);
+
+        if is_communicated {
+            communicated_jobs += 1;
+        }
+        if is_replied {
+            replied_jobs += 1;
+        }
+        if is_interview {
+            interview_jobs += 1;
+        }
+    }
 
     let metrics = OverviewMetrics {
         total_jobs: selected_jobs.len(),
         communicated_jobs,
-        replied_jobs: replied_ids.len(),
+        replied_jobs,
         reply_rate: if communicated_jobs == 0 {
             0.0
         } else {
-            replied_ids.len() as f64 * 100.0 / communicated_jobs as f64
+            replied_jobs as f64 * 100.0 / communicated_jobs as f64
+        },
+        interview_jobs,
+        interview_rate: if communicated_jobs == 0 {
+            0.0
+        } else {
+            interview_jobs as f64 * 100.0 / communicated_jobs as f64
         },
         resume_sent_jobs: selected_jobs
             .iter()
@@ -989,9 +1394,117 @@ fn build_source_distribution(jobs: &[&JobDetail]) -> Vec<OverviewSourceSlice> {
     slices
 }
 
+const SALARY_BAND_ORDER: &[&str] = &["15K以下", "15-25K", "25-40K", "40K以上", "其他/面议"];
+
+fn salary_band_label(raw_salary: &str) -> &'static str {
+    match crate::utils::salary::parse_salary(raw_salary) {
+        Some(parsed) if parsed.unit == crate::utils::salary::SalaryUnit::MonthlyK => {
+            let midpoint = (parsed.min + parsed.max) / 2.0;
+            if midpoint < 15.0 {
+                "15K以下"
+            } else if midpoint < 25.0 {
+                "15-25K"
+            } else if midpoint < 40.0 {
+                "25-40K"
+            } else {
+                "40K以上"
+            }
+        }
+        _ => "其他/面议",
+    }
+}
+
+fn greet_mode_display_label(mode: Option<&str>) -> String {
+    match mode.map(str::trim).filter(|value| !value.is_empty()) {
+        Some("llm") => "AI 定制招呼".to_string(),
+        Some("static") | Some("template") => "固定模板".to_string(),
+        Some("direct") => "直接投递".to_string(),
+        Some(other) => other.to_string(),
+        None => "历史 / 未记录".to_string(),
+    }
+}
+
+fn is_unattributed_label(label: &str) -> bool {
+    matches!(label, "历史 / 未归属" | "历史 / 未记录")
+}
+
+fn best_vs_worst_pair(
+    rows: &[OverviewAttribution],
+) -> Option<(&OverviewAttribution, &OverviewAttribution, f64)> {
+    let eligible: Vec<&OverviewAttribution> = rows
+        .iter()
+        .filter(|row| !is_unattributed_label(&row.label) && row.communicated_jobs >= 3)
+        .collect();
+    if eligible.len() < 2 {
+        return None;
+    }
+    let best = eligible.iter().copied().max_by(|a, b| {
+        a.reply_rate
+            .total_cmp(&b.reply_rate)
+            .then_with(|| a.interview_rate.total_cmp(&b.interview_rate))
+            .then_with(|| a.communicated_jobs.cmp(&b.communicated_jobs))
+            .then_with(|| b.label.cmp(&a.label))
+    })?;
+    let worst = eligible.iter().copied().min_by(|a, b| {
+        a.reply_rate
+            .total_cmp(&b.reply_rate)
+            .then_with(|| a.interview_rate.total_cmp(&b.interview_rate))
+            .then_with(|| a.communicated_jobs.cmp(&b.communicated_jobs))
+            .then_with(|| a.label.cmp(&b.label))
+    })?;
+    if best.label == worst.label {
+        return None;
+    }
+    let gap = best.reply_rate - worst.reply_rate;
+    (gap >= 1.0).then_some((best, worst, gap))
+}
+
+fn build_insight_summary(
+    profile_attribution: &[OverviewAttribution],
+    query_attribution: &[OverviewAttribution],
+    greet_mode_attribution: &[OverviewAttribution],
+) -> Option<String> {
+    let mut candidates: Vec<(f64, String)> = Vec::new();
+
+    if let Some((best, worst, gap)) = best_vs_worst_pair(greet_mode_attribution) {
+        candidates.push((
+            gap,
+            format!(
+                "「{}」回复率 {:.0}%（{} 条），较「{}」高 {:.0} 个百分点，建议优先保持该打招呼策略。",
+                best.label, best.reply_rate, best.communicated_jobs, worst.label, gap
+            ),
+        ));
+    }
+    if let Some((best, worst, gap)) = best_vs_worst_pair(profile_attribution) {
+        candidates.push((
+            gap,
+            format!(
+                "求职方案「{}」回复率 {:.0}%（{} 条），高于「{}」的 {:.0}%，建议适当向高转化方案倾斜配额。",
+                best.label, best.reply_rate, best.communicated_jobs, worst.label, worst.reply_rate
+            ),
+        ));
+    }
+    if let Some((best, worst, gap)) = best_vs_worst_pair(query_attribution) {
+        candidates.push((
+            gap,
+            format!(
+                "搜索关键词「{}」回复率 {:.0}%（{} 条），高于「{}」的 {:.0}%，建议优先聚焦高回复关键词。",
+                best.label, best.reply_rate, best.communicated_jobs, worst.label, worst.reply_rate
+            ),
+        ));
+    }
+
+    candidates
+        .into_iter()
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, text)| text)
+}
+
 fn build_attribution<F>(
     jobs: &[&JobDetail],
     messages: &[&ChatMessageRecord],
+    signals: &HashMap<String, SyncedJobSignal>,
+    effective_stages: &HashMap<String, JobPipelineStage>,
     label_of: F,
 ) -> Vec<OverviewAttribution>
 where
@@ -1011,6 +1524,7 @@ where
         total_jobs: usize,
         communicated_jobs: usize,
         replied_jobs: usize,
+        interview_jobs: usize,
         resume_sent_jobs: usize,
     }
 
@@ -1021,16 +1535,27 @@ where
             total_jobs: 0,
             communicated_jobs: 0,
             replied_jobs: 0,
+            interview_jobs: 0,
             resume_sent_jobs: 0,
         });
         entry.total_jobs += 1;
-        let communicated = job.is_reply || message_job_ids.contains(job.id.as_str());
-        let replied = job.is_reply || received_job_ids.contains(job.id.as_str());
+        let signal = signals.get(job.id.as_str());
+        let is_interview = job_indicates_interview(job.id.as_str(), signals, effective_stages);
+        let replied = job.is_reply
+            || received_job_ids.contains(job.id.as_str())
+            || signal_indicates_reply(signal)
+            || is_interview;
+        let communicated = replied
+            || message_job_ids.contains(job.id.as_str())
+            || signal_indicates_communication(signal);
         if communicated {
             entry.communicated_jobs += 1;
         }
         if replied {
             entry.replied_jobs += 1;
+        }
+        if is_interview {
+            entry.interview_jobs += 1;
         }
         if job.is_send_resume {
             entry.resume_sent_jobs += 1;
@@ -1048,6 +1573,12 @@ where
                 0.0
             } else {
                 bucket.replied_jobs as f64 * 100.0 / bucket.communicated_jobs as f64
+            },
+            interview_jobs: bucket.interview_jobs,
+            interview_rate: if bucket.communicated_jobs == 0 {
+                0.0
+            } else {
+                bucket.interview_jobs as f64 * 100.0 / bucket.communicated_jobs as f64
             },
             resume_sent_jobs: bucket.resume_sent_jobs,
         })
@@ -1069,7 +1600,27 @@ fn build_job_search_overview(
     let jobs = job_detail_dao::list()?;
     let messages = chat_message_dao::list()?;
     let analyses = analysis_dao::list()?;
-    let now = Local::now();
+    let signals = sync_state_dao::list_signals();
+    Ok(build_job_search_overview_from(
+        &jobs,
+        &messages,
+        &analyses,
+        &signals,
+        days,
+        high_match_score,
+        Local::now(),
+    ))
+}
+
+fn build_job_search_overview_from(
+    jobs: &[JobDetail],
+    messages: &[ChatMessageRecord],
+    analyses: &[InterviewJobAnalysis],
+    signals: &HashMap<String, SyncedJobSignal>,
+    days: u32,
+    high_match_score: u8,
+    now: chrono::DateTime<Local>,
+) -> JobSearchOverview {
     let today_start = start_of_day(now);
     // 统计窗口右端固定到今天结束，days = 0 时只覆盖今天
     let end = today_start + Duration::days(1);
@@ -1079,6 +1630,7 @@ fn build_job_search_overview(
         now - Duration::days(i64::from(days))
     };
     let span = end - start;
+    let effective_stages = compute_effective_stages(jobs, messages, signals);
 
     let high_match_ids: HashSet<&str> = analyses
         .iter()
@@ -1090,34 +1642,94 @@ fn build_job_search_overview(
         .map(|analysis| analysis.job_id.as_str())
         .collect();
 
-    let current = collect_period(&jobs, &messages, &high_match_ids, &analyzed_ids, start, end);
+    let current = collect_period(
+        jobs,
+        messages,
+        signals,
+        &effective_stages,
+        &high_match_ids,
+        &analyzed_ids,
+        start,
+        end,
+    );
     let previous = collect_period(
-        &jobs,
-        &messages,
+        jobs,
+        messages,
+        signals,
+        &effective_stages,
         &high_match_ids,
         &analyzed_ids,
         start - span,
         start,
     );
     let source_distribution = build_source_distribution(&current.jobs);
-    let profile_attribution = build_attribution(&current.jobs, &current.messages, |job| {
-        job.profile_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .unwrap_or("历史 / 未归属")
-            .to_string()
+    let profile_attribution = build_attribution(
+        &current.jobs,
+        &current.messages,
+        signals,
+        &effective_stages,
+        |job| {
+            job.profile_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .unwrap_or("历史 / 未归属")
+                .to_string()
+        },
+    );
+    let platform_attribution = build_attribution(
+        &current.jobs,
+        &current.messages,
+        signals,
+        &effective_stages,
+        |job| platform_label(job).to_string(),
+    );
+    let query_attribution = build_attribution(
+        &current.jobs,
+        &current.messages,
+        signals,
+        &effective_stages,
+        |job| {
+            job.search_query
+                .as_deref()
+                .map(str::trim)
+                .filter(|q| !q.is_empty())
+                .unwrap_or("历史 / 未记录")
+                .to_string()
+        },
+    );
+    let greet_mode_attribution = build_attribution(
+        &current.jobs,
+        &current.messages,
+        signals,
+        &effective_stages,
+        |job| greet_mode_display_label(job.greet_mode.as_deref()),
+    );
+    let mut salary_band_attribution = build_attribution(
+        &current.jobs,
+        &current.messages,
+        signals,
+        &effective_stages,
+        |job| salary_band_label(&job.salary).to_string(),
+    );
+    salary_band_attribution.sort_by_key(|row| {
+        SALARY_BAND_ORDER
+            .iter()
+            .position(|band| *band == row.label)
+            .unwrap_or(SALARY_BAND_ORDER.len())
     });
-    let platform_attribution = build_attribution(&current.jobs, &current.messages, |job| {
-        platform_label(job).to_string()
-    });
+    let insight_summary = build_insight_summary(
+        &profile_attribution,
+        &query_attribution,
+        &greet_mode_attribution,
+    );
 
     // 趋势图独立于统计窗口取全量数据，保证「今日」视图仍能看到走势
     let trend_days = days.clamp(7, 30);
     let mut jobs_by_date: HashMap<NaiveDate, usize> = HashMap::new();
     let mut resume_sent_by_date: HashMap<NaiveDate, usize> = HashMap::new();
     let mut high_match_by_date: HashMap<NaiveDate, usize> = HashMap::new();
-    for job in &jobs {
+    for job in jobs {
         let created = job
             .resume_sent_at
             .as_deref()
@@ -1137,18 +1749,45 @@ fn build_job_search_overview(
     }
     let mut replies_by_date: HashMap<NaiveDate, usize> = HashMap::new();
     let mut communicated_by_date: HashMap<NaiveDate, HashSet<&str>> = HashMap::new();
-    for message in &messages {
+    let mut message_job_ids_by_date: HashMap<NaiveDate, HashSet<&str>> = HashMap::new();
+    for message in messages {
         let Some(time) = Local.timestamp_millis_opt(message.time).single() else {
             continue;
         };
         let date = time.date_naive();
         if message.received {
             *replies_by_date.entry(date).or_default() += 1;
+            message_job_ids_by_date
+                .entry(date)
+                .or_default()
+                .insert(message.job_id.as_str());
         }
         communicated_by_date
             .entry(date)
             .or_default()
             .insert(message.job_id.as_str());
+    }
+    for (job_id, signal) in signals {
+        let Some(ts) = signal.last_message_at.filter(|ts| *ts > 0) else {
+            continue;
+        };
+        let Some(time) = Local.timestamp_millis_opt(ts).single() else {
+            continue;
+        };
+        let date = time.date_naive();
+        if signal_indicates_communication(Some(signal)) {
+            communicated_by_date
+                .entry(date)
+                .or_default()
+                .insert(job_id.as_str());
+        }
+        if signal_indicates_reply(Some(signal))
+            && !message_job_ids_by_date
+                .get(&date)
+                .is_some_and(|ids| ids.contains(job_id.as_str()))
+        {
+            *replies_by_date.entry(date).or_default() += 1;
+        }
     }
     let daily_activity = (0..trend_days)
         .rev()
@@ -1174,29 +1813,87 @@ fn build_job_search_overview(
             .or_default()
             .push(message);
     }
-    let mut active_conversations: Vec<OverviewConversation> = grouped
+    let mut conv_by_job_id: HashMap<&str, OverviewConversation> = grouped
         .into_iter()
         .filter_map(|(job_id, mut items)| {
             let job = job_map.get(job_id)?;
-            items.sort_by_key(|message| message.time);
+            items.sort_by_key(|message| (message.time, message.mid));
             let last = items.last()?;
-            Some(OverviewConversation {
-                job_id: job_id.to_string(),
-                company_name: job.company_name.clone(),
-                title: job.title.clone(),
-                last_message: last.text.clone(),
-                last_message_at: last.time,
-                received: last.received,
-                has_reply: items.iter().any(|message| message.received),
-                message_count: items.len(),
-            })
+            Some((
+                job_id,
+                OverviewConversation {
+                    job_id: job_id.to_string(),
+                    company_name: job.company_name.clone(),
+                    title: job.title.clone(),
+                    last_message: last.text.clone(),
+                    last_message_at: last.time,
+                    received: last.received,
+                    has_reply: items.iter().any(|message| message.received),
+                    message_count: items.len(),
+                },
+            ))
         })
         .collect();
+
+    let start_millis = start.timestamp_millis();
+    let end_millis = end.timestamp_millis();
+    for (job_id, signal) in signals {
+        let Some(job) = job_map.get(job_id.as_str()) else {
+            continue;
+        };
+        let Some(preview) = signal
+            .last_message_preview
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        else {
+            continue;
+        };
+        let Some(sig_ts) = signal
+            .last_message_at
+            .filter(|ts| *ts >= start_millis && *ts < end_millis)
+        else {
+            continue;
+        };
+        let sig_received = signal
+            .last_message_received
+            .unwrap_or(signal.unread_count > 0);
+        let sig_has_reply = signal_indicates_reply(Some(signal));
+        match conv_by_job_id.get_mut(job_id.as_str()) {
+            Some(existing) if sig_ts >= existing.last_message_at => {
+                existing.last_message = preview.to_string();
+                existing.last_message_at = sig_ts;
+                existing.received = sig_received;
+                existing.has_reply |= sig_has_reply;
+            }
+            Some(existing) => {
+                existing.has_reply |= sig_has_reply;
+            }
+            None => {
+                conv_by_job_id.insert(
+                    job_id.as_str(),
+                    OverviewConversation {
+                        job_id: job_id.clone(),
+                        company_name: job.company_name.clone(),
+                        title: job.title.clone(),
+                        last_message: preview.to_string(),
+                        last_message_at: sig_ts,
+                        received: sig_received,
+                        has_reply: sig_has_reply,
+                        message_count: 1,
+                    },
+                );
+            }
+        }
+    }
+
+    let mut active_conversations: Vec<OverviewConversation> =
+        conv_by_job_id.into_values().collect();
     active_conversations
         .sort_by_key(|conversation| std::cmp::Reverse(conversation.last_message_at));
     active_conversations.truncate(8);
 
-    Ok(JobSearchOverview {
+    JobSearchOverview {
         days,
         metrics: current.metrics,
         previous_metrics: previous.metrics,
@@ -1205,8 +1902,12 @@ fn build_job_search_overview(
         active_conversations,
         profile_attribution,
         platform_attribution,
+        query_attribution,
+        greet_mode_attribution,
+        salary_band_attribution,
+        insight_summary,
         high_match_score,
-    })
+    }
 }
 
 fn parse_local_datetime(value: &str) -> Option<chrono::DateTime<Local>> {
@@ -1777,4 +2478,168 @@ pub async fn analyze_job(
     }
 
     Ok(analysis)
+}
+
+fn followup_style_instruction(style: &str) -> (&'static str, &'static str) {
+    match style.trim() {
+        "highlight" => (
+            "补充核心亮点",
+            "结合岗位 JD 与候选人简历，补充 1-2 个最匹配该岗位的技术或项目亮点，表达进一步推进意愿。",
+        ),
+        "confirm_interview" => (
+            "确认面试时间",
+            "礼貌感谢对方提供面试机会，确认或协商具体面试时间、形式及需要提前准备的事项。",
+        ),
+        "polite_decline" => (
+            "礼貌婉拒",
+            "礼貌感谢对方的时间与认可，委婉说明因个人职业规划或时间安排暂不继续推进该岗位，态度诚恳得体。",
+        ),
+        _ => (
+            "礼貌轻跟进",
+            "礼貌确认当前招聘与简历筛选进度，简短重申对该岗位的兴趣，语气自然不催促。",
+        ),
+    }
+}
+
+pub(crate) fn render_followup_fallback(job: &JobDetail, style: &str) -> String {
+    let company = if job.company_name.trim().is_empty() {
+        "贵司"
+    } else {
+        job.company_name.trim()
+    };
+    let title = if job.title.trim().is_empty() {
+        "该岗位"
+    } else {
+        job.title.trim()
+    };
+
+    match style.trim() {
+        "highlight" => format!(
+            "您好，再次沟通 {company} 的 {title} 岗位。结合 JD 的核心要求，我过往在相关业务落地与核心系统交付上积累了较多实战经验，能够较快上手推进工作。如您方便，随时可以补充一份贴合该岗位的项目重点供您参考。"
+        ),
+        "confirm_interview" => {
+            if let Some(interview_at) = job
+                .interview_at
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                format!(
+                    "您好，感谢 {company} 提供 {title} 岗位的面试机会。确认我这边按 {interview_at} 准时参加，如有会议链接或需要提前准备的资料，麻烦随时同步我，谢谢！"
+                )
+            } else {
+                format!(
+                    "您好，感谢 {company} 安排 {title} 岗位的面试机会。请问您这边方便约在哪个时间段？我工作日白天均可配合，时间确定后我会提前做好准备。"
+                )
+            }
+        }
+        "polite_decline" => format!(
+            "您好，非常感谢您对我的认可以及就 {company} {title} 岗位进行的沟通。综合目前的职业规划与时间安排，本次暂不继续推进该岗位，抱歉占用您的时间，祝您早日找到合适人选。"
+        ),
+        _ => format!(
+            "您好，此前投递并沟通了 {company} 的 {title} 岗位，想礼貌确认一下目前的招聘进度。我对该方向很感兴趣，如果近期方便的话期待与您进一步交流。"
+        ),
+    }
+}
+
+/// 严格只读：结合岗位 JD、简历与近期对话起草一条可直接复制使用的跟进消息，绝不自动发送。
+#[tauri::command]
+pub async fn draft_followup_message(
+    app_handle: tauri::AppHandle,
+    job_id: String,
+    style: String,
+) -> CommandResult<String> {
+    let job = match job_detail_dao::get_by_id(&job_id) {
+        Ok(Some(job)) => job,
+        Ok(None) => return CommandResult::err(format!("岗位不存在: {}", job_id)),
+        Err(error) => return CommandResult::err(error.to_string()),
+    };
+
+    let fallback = render_followup_fallback(&job, &style);
+
+    let Ok(app_config) = config::load_app_config_inner(app_handle) else {
+        return CommandResult::ok(fallback);
+    };
+    if !app_config.llm_active() {
+        return CommandResult::ok(fallback);
+    }
+
+    let mut chat_messages = chat_message_dao::find_by_job_id(&job_id).unwrap_or_default();
+    chat_messages.sort_by_key(|m| (m.time, m.mid));
+    let recent_start = chat_messages.len().saturating_sub(8);
+    let mut chat_context = format_chat_context(&chat_messages[recent_start..]);
+    if chat_context.trim().is_empty() {
+        if let Some(preview) = sync_state_dao::list_signals()
+            .get(&job_id)
+            .and_then(|s| s.last_message_preview.as_deref())
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
+            chat_context = format!("最近同步消息预览：{preview}");
+        }
+    }
+
+    let cleaned_jd: String = crate::job_description::clean_text(&job.detail, &job.platform)
+        .chars()
+        .take(1_500)
+        .collect();
+    let resume_summary: String = app_config
+        .resume_config
+        .resume_content
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default()
+        .chars()
+        .take(1_500)
+        .collect();
+    let (style_label, style_instruction) = followup_style_instruction(&style);
+
+    let prompt_template = r#"你是一名正在与招聘方沟通的求职者。请基于以下上下文，起草一条可直接发送的中文跟进消息。
+
+【写作要求】
+1. 目标风格：{{style_label}} —— {{style_instruction}}
+2. 篇幅严格控制在 2~3 句话（约 50~120 字），自然克制，避免客套堆砌或刷屏式问候。
+3. 只输出纯文本正文，不要加引号、不要 Markdown、不要标题或解释，不要出现“XX”“X年”等占位符。
+4. 绝不编造简历中没有的事实；如信息不足请采用自然稳妥的表述。
+
+【岗位信息】
+公司：{{company_name}}
+职位：{{job_title}}
+薪资：{{salary}}
+面试时间：{{interview_at}}
+JD 摘要：{{job_detail}}
+
+【候选人简历摘要】
+{{resume_summary}}
+
+【近期沟通记录】
+{{chat_context}}"#;
+
+    let params = serde_json::json!({
+        "style_label": style_label,
+        "style_instruction": style_instruction,
+        "company_name": job.company_name,
+        "job_title": job.title,
+        "salary": job.salary,
+        "interview_at": job.interview_at.as_deref().unwrap_or(""),
+        "job_detail": cleaned_jd,
+        "resume_summary": resume_summary,
+        "chat_context": chat_context,
+    });
+
+    let task = crate::agent::tasks::TemplateTask::new("生成跟进草稿", prompt_template, params);
+    match crate::agent::run(&task, &app_config).await {
+        Ok(outcome) => {
+            let draft = outcome.output.trim().to_string();
+            if draft.is_empty()
+                || crate::agent::output::looks_like_refusal(&draft)
+                || crate::agent::output::has_placeholder(&draft)
+            {
+                CommandResult::ok(fallback)
+            } else {
+                CommandResult::ok(draft)
+            }
+        }
+        Err(_) => CommandResult::ok(fallback),
+    }
 }

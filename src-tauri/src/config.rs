@@ -137,6 +137,8 @@ pub fn default_app_config() -> AppRuntimeConfig {
         periodic_delivery_config: PeriodicDeliveryConfig::default(),
         humanize_config: HumanizeConfig::default(),
         notification_config: NotificationConfig::default(),
+        desktop_notifications_enabled: true,
+        close_to_tray: true,
         global_company_blacklist: Vec::new(),
         browser_config: default_browser_config(),
         resume_config,
@@ -725,6 +727,14 @@ pub struct AppRuntimeConfig {
     /// 实时通知（Webhook），全局运行配置，默认关闭
     #[serde(default)]
     pub notification_config: NotificationConfig,
+
+    /// 系统原生桌面通知（无需 Webhook，默认开启）
+    #[serde(default = "default_true")]
+    pub desktop_notifications_enabled: bool,
+
+    /// 关闭主窗口时最小化到系统托盘而非直接退出进程（默认开启）
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
 
     /// 跨求职方案与跨平台生效的全局公司屏蔽名单（子串匹配，不区分大小写）
     #[serde(default)]
@@ -2163,6 +2173,8 @@ mod tests {
         config.notification_config.enabled = true;
         config.notification_config.provider = NotificationProvider::Wecom;
         config.notification_config.webhook_url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test".to_string();
+        config.desktop_notifications_enabled = false;
+        config.close_to_tray = false;
         config.global_company_blacklist = vec!["某外包公司".to_string()];
         config.job_profiles[0].job_filter_config.query = Some("Rust 后端".to_string());
         config.job_profiles[0].job_filter_config.cities = vec![101010100, 101020100];
@@ -3525,6 +3537,8 @@ job_profiles:
 "#;
         let parsed = parse_config_content(yaml).expect("缺少新字段的旧配置必须可反序列化");
         assert!(parsed.global_company_blacklist.is_empty());
+        assert!(parsed.desktop_notifications_enabled);
+        assert!(parsed.close_to_tray);
         assert!(parsed.job_filter_config.cities.is_empty());
         assert_eq!(
             parsed.job_filter_config.effective_cities(),

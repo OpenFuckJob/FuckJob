@@ -107,6 +107,7 @@ pub async fn position_say_hello_on_page(
 ) -> Result<(), anyhow::Error> {
     let config = config.clone();
     let round_started = Instant::now();
+    crate::task::reset_current_task_round_progress(budget.max_greets, "扫描岗位中");
     // 页级 RoundStats 每页都会重置，而预算按整轮算，所以另攒两个整轮计数
     let mut round_greeted = 0u32;
     let mut consecutive_greet_failures = 0u32;
@@ -243,16 +244,26 @@ pub async fn position_say_hello_on_page(
                 }
 
                 stats.scanned += 1;
+                crate::task::update_current_task_progress(|progress| {
+                    progress.phase = "扫描岗位中".to_string();
+                    progress.scanned += 1;
+                });
                 let db_id = format!("liepin:{}", job.platform_job_id);
                 if processed_job_ids.contains(&db_id)
                     || processed_job_ids.contains(&job.platform_job_id)
                 {
                     // 逐条打会把日志刷满，这里只计数，本页结束时汇总
                     stats.skipped_processed += 1;
+                    crate::task::update_current_task_progress(|progress| {
+                        progress.skip_existing += 1;
+                    });
                     continue;
                 }
                 if seen_job_ids.contains(&job.platform_job_id) {
                     stats.skipped_seen_this_round += 1;
+                    crate::task::update_current_task_progress(|progress| {
+                        progress.skip_existing += 1;
+                    });
                     continue;
                 }
                 seen_job_ids.insert(job.platform_job_id.clone());
@@ -267,6 +278,9 @@ pub async fn position_say_hello_on_page(
                 );
                 if !pre_decision.matched {
                     stats.skipped_rule += 1;
+                    crate::task::update_current_task_progress(|progress| {
+                        progress.record_filter_skip(&pre_decision.reason);
+                    });
                     processed_job_ids.insert(db_id.clone());
                     let _ = crate::dao::processed_job_dao::record(&db_id);
                     continue;
@@ -280,6 +294,9 @@ pub async fn position_say_hello_on_page(
                         config.job_filter_config.max_greets_per_company,
                     ) {
                         stats.skipped_rule += 1;
+                        crate::task::update_current_task_progress(|progress| {
+                            progress.skip_company += 1;
+                        });
                         logger::info(format!("猎聘跳过 {}：{}", job.title, reason))?;
                         processed_job_ids.insert(db_id.clone());
                         let _ = crate::dao::processed_job_dao::record(&db_id);
@@ -321,8 +338,11 @@ pub async fn position_say_hello_on_page(
                         }
                         false
                     }
-                    Ok(GreetOutcome::RuleRejected) => {
+                    Ok(GreetOutcome::RuleRejected(reason)) => {
                         stats.skipped_rule += 1;
+                        crate::task::update_current_task_progress(|progress| {
+                            progress.record_filter_skip(&reason);
+                        });
                         consecutive_greet_failures = 0;
                         consecutive_detail_failures = 0;
                         processed_job_ids.insert(db_id.clone());
@@ -331,6 +351,9 @@ pub async fn position_say_hello_on_page(
                     }
                     Ok(GreetOutcome::SemanticRejected) => {
                         stats.skipped_ai += 1;
+                        crate::task::update_current_task_progress(|progress| {
+                            progress.skip_ai += 1;
+                        });
                         consecutive_greet_failures = 0;
                         processed_job_ids.insert(db_id.clone());
                         let _ = crate::dao::processed_job_dao::record(&db_id);
@@ -339,6 +362,10 @@ pub async fn position_say_hello_on_page(
                     Ok(GreetOutcome::Greeted) => {
                         stats.greeted += 1;
                         round_greeted += 1;
+                        crate::task::update_current_task_progress(|progress| {
+                            progress.greeted += 1;
+                            progress.phase = "拟人停顿中".to_string();
+                        });
                         consecutive_greet_failures = 0;
                         consecutive_detail_failures = 0;
                         processed_job_ids.insert(format!("liepin:{}", job.platform_job_id));
@@ -378,6 +405,7 @@ pub async fn position_say_hello_on_page(
                     logger::info("猎聘求职任务已结束")?;
                     return Ok(());
                 }
+                crate::task::set_current_task_phase("扫描岗位中");
             }
 
             logger::info(stats.summary())?;
@@ -952,7 +980,7 @@ fn parse_company_from_card_text(card_text: &str, link_text: &str) -> Option<Stri
 enum GreetOutcome {
     Held,
     DetailMissing,
-    RuleRejected,
+    RuleRejected(String),
     SemanticRejected,
     Greeted,
 }
@@ -1002,7 +1030,7 @@ async fn greet_job(
                     "猎聘岗位规则筛选未通过，跳过：{}（{}）",
                     job.title, filter_decision.reason
                 ))?;
-                return Ok(GreetOutcome::RuleRejected);
+                return Ok(GreetOutcome::RuleRejected(filter_decision.reason));
             }
 
             if config.job_filter_config.enable_semantic_filter {

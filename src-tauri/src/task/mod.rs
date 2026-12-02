@@ -49,6 +49,52 @@ impl JobTaskState {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskProgress {
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub scanned: u32,
+    #[serde(default)]
+    pub greeted: u32,
+    #[serde(default)]
+    pub round_budget: u32,
+    #[serde(default)]
+    pub skip_salary: u32,
+    #[serde(default)]
+    pub skip_keyword: u32,
+    #[serde(default)]
+    pub skip_company: u32,
+    #[serde(default)]
+    pub skip_inactive: u32,
+    #[serde(default)]
+    pub skip_headhunter: u32,
+    #[serde(default)]
+    pub skip_ai: u32,
+    #[serde(default)]
+    pub skip_existing: u32,
+}
+
+impl TaskProgress {
+    /// 按确定性过滤拒绝原因累加到对应跳过桶。
+    pub fn record_filter_skip(&mut self, reason: &str) {
+        if reason.contains("薪资")
+            || reason.contains("面议")
+            || reason.contains("月薪")
+            || reason.contains("日薪")
+            || reason.contains("时薪")
+        {
+            self.skip_salary += 1;
+        } else if reason.contains("公司") {
+            self.skip_company += 1;
+        } else if reason.contains("关键词") || reason.contains("规则") {
+            self.skip_keyword += 1;
+        } else {
+            self.skip_keyword += 1;
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct JobTaskInfo {
     pub task_id: String,
@@ -71,6 +117,9 @@ pub struct JobTaskInfo {
     /// 交给前端格式化而不是在这里拼字符串——启动弹窗本来就要预览同一份摘要
     #[serde(default)]
     pub plan: Option<PeriodicPlan>,
+    /// 任务实时运行遥测（扫描数、已打招呼数、跳过归因与阶段提示）。
+    #[serde(default)]
+    pub progress: Option<TaskProgress>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -225,6 +274,7 @@ impl SchedulerState {
                 .and_then(|value| value.profile_name.clone()),
             profile_snapshot_id: profile.and_then(|value| value.profile_snapshot_id),
             plan: plan.clone(),
+            progress: None,
         };
         self.tasks.insert(
             task_id.clone(),
@@ -344,6 +394,23 @@ impl SchedulerState {
                 entry.info.status = JobTaskState::Running;
             }
             entry.info.auth_pause_reason = None;
+        }
+    }
+
+    fn update_progress(&mut self, task_id: &str, patch: impl FnOnce(&mut TaskProgress)) {
+        if let Some(entry) = self.tasks.get_mut(task_id) {
+            let progress = entry.info.progress.get_or_insert_with(TaskProgress::default);
+            patch(progress);
+        }
+    }
+
+    fn reset_round_progress(&mut self, task_id: &str, round_budget: u32, phase: String) {
+        if let Some(entry) = self.tasks.get_mut(task_id) {
+            entry.info.progress = Some(TaskProgress {
+                phase,
+                round_budget,
+                ..TaskProgress::default()
+            });
         }
     }
 
@@ -477,6 +544,8 @@ impl TaskManager {
             profile,
         )?;
         self.inner.wake_scheduler.notify_one();
+        drop(state);
+        notify_tray_if_ready();
         Ok(info)
     }
 
@@ -496,35 +565,60 @@ impl TaskManager {
             .unwrap_or_else(|e| e.into_inner())
             .request_stop(task_id);
         self.inner.wake_scheduler.notify_one();
+        notify_tray_if_ready();
         result
     }
 
     pub fn stop_all(&self) -> Result<usize, String> {
-        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        let active_ids: Vec<String> = state
-            .tasks
-            .values()
-            .filter(|entry| !entry.info.status.is_terminal())
-            .map(|entry| entry.info.task_id.clone())
-            .collect();
-        let mut stopped = 0usize;
-        for task_id in active_ids {
-            if state.request_stop(&task_id).is_ok() {
-                stopped += 1;
+        let stopped = {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let active_ids: Vec<String> = state
+                .tasks
+                .values()
+                .filter(|entry| !entry.info.status.is_terminal())
+                .map(|entry| entry.info.task_id.clone())
+                .collect();
+            let mut stopped = 0usize;
+            for task_id in active_ids {
+                if state.request_stop(&task_id).is_ok() {
+                    stopped += 1;
+                }
             }
-        }
-        self.inner.wake_scheduler.notify_one();
+            self.inner.wake_scheduler.notify_one();
+            stopped
+        };
+        notify_tray_if_ready();
         Ok(stopped)
     }
 
     pub fn resume_auth_paused(&self, task_id: &str) -> Result<JobTaskInfo, String> {
-        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.resume_auth_paused(task_id)
+        let result = {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.resume_auth_paused(task_id)
+        };
+        notify_tray_if_ready();
+        result
     }
 
     pub(crate) fn pause_for_auth(&self, task_id: &str, reason: String) -> bool {
+        let paused = {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.pause_for_auth(task_id, reason)
+        };
+        if paused {
+            notify_tray_if_ready();
+        }
+        paused
+    }
+
+    pub(crate) fn update_progress(&self, task_id: &str, patch: impl FnOnce(&mut TaskProgress)) {
         let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.pause_for_auth(task_id, reason)
+        state.update_progress(task_id, patch);
+    }
+
+    pub(crate) fn reset_round_progress(&self, task_id: &str, round_budget: u32, phase: String) {
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.reset_round_progress(task_id, round_budget, phase);
     }
 
     pub(crate) fn wait_while_auth_paused(&self, task_id: &str) -> bool {
@@ -555,6 +649,34 @@ pub fn wait_while_current_auth_paused() -> bool {
         return !run_flow::is_job_task_stop_requested();
     };
     JOB_TASK_MANAGER.wait_while_auth_paused(&task_id)
+}
+
+/// 更新当前 worker 对应任务的实时执行遥测；非任务线程（如单测）下静默忽略。
+pub fn update_current_task_progress(patch: impl FnOnce(&mut TaskProgress)) {
+    if let Some(task_id) = run_flow::current_job_task_id() {
+        JOB_TASK_MANAGER.update_progress(&task_id, patch);
+    }
+}
+
+/// 更新当前 worker 对应任务的阶段提示；非任务线程下静默忽略。
+pub fn set_current_task_phase(phase: impl Into<String>) {
+    let phase = phase.into();
+    update_current_task_progress(|progress| {
+        progress.phase = phase;
+    });
+}
+
+/// 新一轮投递开始时重置本轮进度计数，并设置本轮预算与初始阶段。
+pub fn reset_current_task_round_progress(round_budget: u32, phase: impl Into<String>) {
+    if let Some(task_id) = run_flow::current_job_task_id() {
+        JOB_TASK_MANAGER.reset_round_progress(&task_id, round_budget, phase.into());
+    }
+}
+
+fn notify_tray_if_ready() {
+    if let Some(handle) = crate::browser::app_handle() {
+        crate::tray::refresh_tray_status(&handle);
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -608,9 +730,12 @@ impl WorkerFinishGuard {
             return;
         }
         self.finished = true;
-        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.finish(&self.task_id, result);
-        self.inner.wake_scheduler.notify_one();
+        {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.finish(&self.task_id, result);
+            self.inner.wake_scheduler.notify_one();
+        }
+        notify_tray_if_ready();
     }
 }
 
@@ -636,6 +761,7 @@ fn spawn_worker(inner: Arc<TaskManagerInner>, worker: WorkerInput) {
                 let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
                 state.mark_running(&worker.task_id);
             }
+            notify_tray_if_ready();
 
             let _task_context = run_flow::enter_job_task_context(
                 worker.task_id.clone(),
@@ -670,8 +796,7 @@ fn spawn_worker(inner: Arc<TaskManagerInner>, worker: WorkerInput) {
                     if !crate::notification::risk_alert_sent_recently(
                         std::time::Duration::from_secs(5),
                     ) {
-                        crate::notification::notify_async(
-                            &worker.config.notification_config,
+                        crate::notification::notify_current(
                             crate::notification::NotificationEvent::RiskAlert,
                             format!(
                                 "{} {} 任务异常中断",
@@ -1098,5 +1223,46 @@ mod tests {
         state.finish(&task_id, Ok(()));
         assert_eq!(state.tasks[&task_id].info.status, JobTaskState::Cancelled);
         assert_eq!(state.tasks[&task_id].info.auth_pause_reason, None);
+    }
+
+    #[test]
+    fn task_progress_updates_round_reset_and_skip_buckets() {
+        let mut state = SchedulerState::new(2);
+        let task = enqueue(&mut state, PlatformKind::Boss);
+        assert!(state.tasks[&task.task_id].info.progress.is_none());
+
+        state.reset_round_progress(&task.task_id, 20, "扫描岗位中".to_string());
+        state.update_progress(&task.task_id, |p| {
+            p.scanned += 5;
+            p.greeted += 2;
+            p.skip_existing += 1;
+            p.skip_inactive += 1;
+            p.skip_headhunter += 1;
+            p.skip_ai += 1;
+            p.record_filter_skip("岗位薪资（10-15K）最高未达期望月薪 20K");
+            p.record_filter_skip("薪资为「面议」，已按配置跳过");
+            p.record_filter_skip("公司名称命中全局屏蔽名单“外包”");
+            p.record_filter_skip("同一公司「某司」已建联 1 个岗位");
+            p.record_filter_skip("岗位标题命中排除关键词“测试”");
+            p.record_filter_skip("命中拒绝规则“排除外包”");
+        });
+
+        let progress = state.tasks[&task.task_id].info.progress.clone().unwrap();
+        assert_eq!(progress.phase, "扫描岗位中");
+        assert_eq!(progress.round_budget, 20);
+        assert_eq!(progress.scanned, 5);
+        assert_eq!(progress.greeted, 2);
+        assert_eq!(progress.skip_salary, 2);
+        assert_eq!(progress.skip_company, 2);
+        assert_eq!(progress.skip_keyword, 2);
+        assert_eq!(progress.skip_inactive, 1);
+        assert_eq!(progress.skip_headhunter, 1);
+        assert_eq!(progress.skip_ai, 1);
+        assert_eq!(progress.skip_existing, 1);
+
+        // 非 worker 线程下调用线程绑定辅助函数应静默 no-op，绝不 panic
+        reset_current_task_round_progress(10, "扫描岗位中");
+        update_current_task_progress(|p| p.scanned += 1);
+        set_current_task_phase("等待下轮 · 14:30");
     }
 }

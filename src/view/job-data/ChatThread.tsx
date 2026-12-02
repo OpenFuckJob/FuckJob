@@ -1,8 +1,15 @@
-import { useEffect, useMemo, useState } from "react";
-import { Empty, Modal, Spin, Tag } from "antd";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Button, Empty, Input, Modal, Spin, Tag, message } from "antd";
+import { CopyOutlined, LinkOutlined, LoadingOutlined } from "@ant-design/icons";
 import { invoke } from "@tauri-apps/api/core";
 import type { CommandResult } from "../../types/command";
+import { commandErrorMessage } from "../../types/command";
 import type { ChatMessageRecord, JobDetail } from "../../types/job-detail";
+import {
+  FOLLOW_UP_STYLES,
+  buildLocalFollowUpDraft,
+  type FollowUpStyle,
+} from "../../lib/follow-up";
 
 /** 平台回执，不是双方说的话，居中弱化显示而不是塞进某一侧的气泡 */
 const SYSTEM_MESSAGE_PREFIXES = [
@@ -56,16 +63,16 @@ function buildThread(messages: ChatMessageRecord[]): ThreadItem[] {
   const items: ThreadItem[] = [];
   let lastDay = "";
 
-  for (const message of messages) {
-    const day = new Date(message.time).toDateString();
+  for (const msg of messages) {
+    const day = new Date(msg.time).toDateString();
     if (day !== lastDay) {
       lastDay = day;
-      items.push({ kind: "day", key: `day-${day}`, label: formatDay(message.time) });
+      items.push({ kind: "day", key: `day-${day}`, label: formatDay(msg.time) });
     }
     items.push(
-      isSystemMessage(message.text)
-        ? { kind: "system", key: message.id, text: message.text.trim() }
-        : { kind: "message", key: message.id, message },
+      isSystemMessage(msg.text)
+        ? { kind: "system", key: msg.id, text: msg.text.trim() }
+        : { kind: "message", key: msg.id, message: msg },
     );
   }
   return items;
@@ -74,20 +81,277 @@ function buildThread(messages: ChatMessageRecord[]): ThreadItem[] {
 /** 对方头像取姓名首字；姓名缺失时退回一个中性占位 */
 const avatarText = (name: string): string => name.trim().charAt(0) || "对";
 
-const ChatBubble = ({ message }: { message: ChatMessageRecord }) => {
-  const mine = !message.received;
+const ChatBubble = ({ message: msg }: { message: ChatMessageRecord }) => {
+  const mine = !msg.received;
   return (
     <div className={`chat-row ${mine ? "is-mine" : "is-peer"}`}>
-      <div className="chat-avatar" title={mine ? "我" : message.from_name}>
-        {mine ? "我" : avatarText(message.from_name)}
+      <div className="chat-avatar" title={mine ? "我" : msg.from_name}>
+        {mine ? "我" : avatarText(msg.from_name)}
       </div>
       <div className="chat-bubble-wrap">
         <div className="chat-sender">
-          {mine ? "我" : message.from_name || "对方"}
-          <span className="chat-time">{formatClock(message.time)}</span>
+          {mine ? "我" : msg.from_name || "对方"}
+          <span className="chat-time">{formatClock(msg.time)}</span>
         </div>
-        <div className="chat-bubble">{message.text}</div>
+        <div className="chat-bubble">{msg.text}</div>
       </div>
+    </div>
+  );
+};
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fallback below
+    }
+  }
+  if (typeof document !== "undefined") {
+    try {
+      const textarea = document.createElement("textarea");
+      textarea.value = text;
+      textarea.style.position = "fixed";
+      textarea.style.opacity = "0";
+      document.body.appendChild(textarea);
+      textarea.select();
+      const copied = document.execCommand("copy");
+      document.body.removeChild(textarea);
+      return copied;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export interface ChatThreadPanelProps {
+  job: JobDetail;
+  active?: boolean;
+  inline?: boolean;
+  showFollowUpBar?: boolean;
+}
+
+/**
+ * 可内嵌于右侧 Inspector 抽屉或独立弹窗的沟通记录视图：
+ * 加载后自动滚到底部，并在底部提供只读的快捷跟进话术栏（仅复制 + 打开原平台）。
+ */
+export const ChatThreadPanel = ({
+  job,
+  active = true,
+  inline = false,
+  showFollowUpBar = true,
+}: ChatThreadPanelProps) => {
+  const [messages, setMessages] = useState<ChatMessageRecord[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [activeStyle, setActiveStyle] = useState<FollowUpStyle | null>(null);
+  const [draftText, setDraftText] = useState("");
+  const [draftLoading, setDraftLoading] = useState(false);
+  const [openingSource, setOpeningSource] = useState(false);
+  const [messageApi, contextHolder] = message.useMessage();
+
+  const threadRef = useRef<HTMLDivElement | null>(null);
+  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const draftRequestRef = useRef(0);
+
+  useEffect(() => {
+    setActiveStyle(null);
+    setDraftText("");
+    setDraftLoading(false);
+    draftRequestRef.current += 1;
+  }, [job.id]);
+
+  useEffect(() => {
+    if (!active) return;
+    let stale = false;
+    setLoading(true);
+    invoke<CommandResult<ChatMessageRecord[]>>("chat_messages_by_job", {
+      jobId: job.id,
+    })
+      .then((result) => {
+        if (stale) return;
+        if (result.success && result.data) {
+          setMessages([...result.data].sort((a, b) => a.time - b.time));
+        } else {
+          setMessages([]);
+        }
+      })
+      .catch(() => {
+        if (!stale) setMessages([]);
+      })
+      .finally(() => {
+        if (!stale) setLoading(false);
+      });
+    return () => {
+      stale = true;
+    };
+  }, [active, job.id]);
+
+  // Auto-scroll to bottom when messages load or tab becomes active
+  useEffect(() => {
+    if (!active || loading || messages.length === 0) return;
+    if (threadRef.current) {
+      threadRef.current.scrollTop = threadRef.current.scrollHeight;
+    }
+    bottomRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
+  }, [active, job.id, loading, messages.length]);
+
+  const handleGenerateDraft = useCallback(
+    async (style: FollowUpStyle) => {
+      const requestId = ++draftRequestRef.current;
+      setActiveStyle(style);
+      setDraftLoading(true);
+      try {
+        const result = await invoke<CommandResult<string>>("draft_followup_message", {
+          jobId: job.id,
+          style,
+        });
+        if (requestId !== draftRequestRef.current) return;
+        if (result?.success && result.data?.trim()) {
+          setDraftText(result.data.trim());
+        } else {
+          setDraftText(buildLocalFollowUpDraft(style, job));
+        }
+      } catch {
+        if (requestId !== draftRequestRef.current) return;
+        setDraftText(buildLocalFollowUpDraft(style, job));
+      } finally {
+        if (requestId === draftRequestRef.current) {
+          setDraftLoading(false);
+        }
+      }
+    },
+    [job],
+  );
+
+  const handleCopyDraft = useCallback(async () => {
+    const text = draftText.trim();
+    if (!text) return;
+    const ok = await copyTextToClipboard(text);
+    if (ok) {
+      messageApi.success("已复制话术");
+    } else {
+      messageApi.warning("复制失败，请手动选中复制");
+    }
+  }, [draftText, messageApi]);
+
+  const handleOpenSource = useCallback(async () => {
+    if (!job.source_url) return;
+    setOpeningSource(true);
+    try {
+      const result = await invoke<CommandResult<void>>("job_open_source", { id: job.id });
+      if (!result.success) {
+        messageApi.error(commandErrorMessage(result.error, "打开原平台失败"));
+      }
+    } catch (error: unknown) {
+      messageApi.error(error instanceof Error ? error.message : "打开原平台失败");
+    } finally {
+      setOpeningSource(false);
+    }
+  }, [job.id, job.source_url, messageApi]);
+
+  const thread = useMemo(() => buildThread(messages), [messages]);
+  const peerCount = messages.filter((msg) => msg.received).length;
+  const peerName =
+    messages.find((msg) => msg.received)?.from_name.trim() || "对方";
+
+  return (
+    <div className={`chat-panel${inline ? " is-inline" : ""}`}>
+      {contextHolder}
+      <div className="chat-panel-messages">
+        {loading ? (
+          <div className="chat-placeholder">
+            <Spin />
+          </div>
+        ) : messages.length === 0 ? (
+          <div className="chat-placeholder">
+            <Empty description="暂无沟通记录" image={Empty.PRESENTED_IMAGE_SIMPLE} />
+          </div>
+        ) : (
+          <>
+            <div className="chat-legend">
+              <Tag color="default">
+                {peerName} · {peerCount}
+              </Tag>
+              <Tag color="blue">
+                我 · {messages.length - peerCount}
+              </Tag>
+              <span className="chat-legend-company">{job.company_name}</span>
+            </div>
+            <div className="chat-thread" ref={threadRef}>
+              {thread.map((item) =>
+                item.kind === "day" ? (
+                  <div className="chat-day" key={item.key}>
+                    <span>{item.label}</span>
+                  </div>
+                ) : item.kind === "system" ? (
+                  <div className="chat-system" key={item.key}>
+                    {item.text}
+                  </div>
+                ) : (
+                  <ChatBubble key={item.key} message={item.message} />
+                ),
+              )}
+              <div ref={bottomRef} />
+            </div>
+          </>
+        )}
+      </div>
+
+      {showFollowUpBar && (
+        <div className="chat-followup-bar">
+          <div className="chat-followup-head">
+            <span className="chat-followup-title">跟进话术</span>
+            <div className="chat-followup-pills">
+              {FOLLOW_UP_STYLES.map((styleOpt) => (
+                <button
+                  key={styleOpt.key}
+                  type="button"
+                  className={`chat-followup-pill${activeStyle === styleOpt.key ? " is-active" : ""}`}
+                  disabled={draftLoading}
+                  onClick={() => void handleGenerateDraft(styleOpt.key)}
+                >
+                  {draftLoading && activeStyle === styleOpt.key && (
+                    <LoadingOutlined style={{ fontSize: 11 }} />
+                  )}
+                  <span>{styleOpt.label}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <Input.TextArea
+            size="small"
+            autoSize={{ minRows: 2, maxRows: 5 }}
+            placeholder="选择上方场景生成话术，或直接输入"
+            value={draftText}
+            onChange={(event) => setDraftText(event.target.value)}
+          />
+
+          <div className="chat-followup-actions">
+            <Button
+              size="small"
+              type="primary"
+              icon={<CopyOutlined />}
+              disabled={!draftText.trim() || draftLoading}
+              onClick={() => void handleCopyDraft()}
+            >
+              复制话术
+            </Button>
+            <Button
+              size="small"
+              icon={<LinkOutlined />}
+              loading={openingSource}
+              disabled={!job.source_url}
+              title={job.source_url ? undefined : "该岗位暂无原平台链接"}
+              onClick={() => void handleOpenSource()}
+            >
+              打开原平台回复
+            </Button>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
@@ -101,73 +365,16 @@ const ChatThreadModal = ({
   open: boolean;
   onClose: () => void;
 }) => {
-  const [messages, setMessages] = useState<ChatMessageRecord[]>([]);
-  const [loading, setLoading] = useState(false);
-
-  useEffect(() => {
-    if (!open) return;
-    setLoading(true);
-    invoke<CommandResult<ChatMessageRecord[]>>("chat_messages_by_job", {
-      jobId: job.id,
-    })
-      .then((result) => {
-        if (result.success && result.data) {
-          setMessages([...result.data].sort((a, b) => a.time - b.time));
-        } else {
-          setMessages([]);
-        }
-      })
-      .catch(() => setMessages([]))
-      .finally(() => setLoading(false));
-  }, [job.id, open]);
-
-  const thread = useMemo(() => buildThread(messages), [messages]);
-  const peerCount = messages.filter((message) => message.received).length;
-  const peerName =
-    messages.find((message) => message.received)?.from_name.trim() || "对方";
-
   return (
     <Modal
-      title={`${job.title} - 沟通记录`}
+      title={`${job.title} · 沟通记录`}
       open={open}
       onCancel={onClose}
       footer={null}
       width={680}
       styles={{ body: { padding: "12px 20px 20px" } }}
     >
-      {loading ? (
-        <div className="chat-placeholder">
-          <Spin />
-        </div>
-      ) : messages.length === 0 ? (
-        <div className="chat-placeholder">
-          <Empty description="暂无沟通记录" image={Empty.PRESENTED_IMAGE_SIMPLE} />
-        </div>
-      ) : (
-        <>
-          {/* 左右分栏靠气泡位置区分，图例把这个约定说明白 */}
-          <div className="chat-legend">
-            <Tag color="default">左：{peerName}（{peerCount}）</Tag>
-            <Tag color="blue">右：我（{messages.length - peerCount}）</Tag>
-            <span className="chat-legend-company">{job.company_name}</span>
-          </div>
-          <div className="chat-thread">
-            {thread.map((item) =>
-              item.kind === "day" ? (
-                <div className="chat-day" key={item.key}>
-                  <span>{item.label}</span>
-                </div>
-              ) : item.kind === "system" ? (
-                <div className="chat-system" key={item.key}>
-                  {item.text}
-                </div>
-              ) : (
-                <ChatBubble key={item.key} message={item.message} />
-              ),
-            )}
-          </div>
-        </>
-      )}
+      <ChatThreadPanel job={job} active={open} />
     </Modal>
   );
 };
