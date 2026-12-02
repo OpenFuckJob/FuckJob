@@ -110,6 +110,7 @@ pub async fn position_say_hello_on_page(
 ) -> Result<(), anyhow::Error> {
     let app_runtime_config = app_runtime_config.clone();
     let round_started = Instant::now();
+    crate::task::reset_current_task_round_progress(budget.max_greets, "扫描岗位中");
     let mut search_pairs = build_search_pairs(&app_runtime_config.job_filter_config);
     let rotation_start = take_boss_rotation_start(&app_runtime_config, search_pairs.len());
     search_pairs.rotate_left(rotation_start);
@@ -231,6 +232,10 @@ pub async fn position_say_hello_on_page(
                     break 'outer reason;
                 }
                 stats.scanned += 1;
+                crate::task::update_current_task_progress(|progress| {
+                    progress.phase = "扫描岗位中".to_string();
+                    progress.scanned += 1;
+                });
                 let greet_job = match read_job_card(
                     page,
                     &job_card_area_ele,
@@ -243,6 +248,27 @@ pub async fn position_say_hello_on_page(
                     Ok(CardOutcome::Ready(greet_job)) => *greet_job,
                     Ok(CardOutcome::Skipped(reason)) => {
                         stats.record_skip(reason);
+                        crate::task::update_current_task_progress(|progress| match reason {
+                            SkipReason::AlreadyViewed | SkipReason::AlreadyProcessed => {
+                                progress.skip_existing += 1;
+                            }
+                            SkipReason::Headhunter => {
+                                progress.skip_headhunter += 1;
+                            }
+                            SkipReason::PreFilteredSalary => {
+                                progress.skip_salary += 1;
+                            }
+                            SkipReason::PreFilteredCompany => {
+                                progress.skip_company += 1;
+                            }
+                            SkipReason::PreFilteredKeyword => {
+                                progress.skip_keyword += 1;
+                            }
+                            SkipReason::PreFilteredInactive => {
+                                progress.skip_inactive += 1;
+                            }
+                            SkipReason::Humanized => {}
+                        });
                         // 全静默会让用户以为程序卡死，这里按批次给出进度提示
                         let skipped = stats.skipped_known() - round_base.skipped_known();
                         if reason == SkipReason::Headhunter {
@@ -276,6 +302,9 @@ pub async fn position_say_hello_on_page(
                     &app_runtime_config.platform_filter_config.boss,
                 ) {
                     stats.skipped_inactive += 1;
+                    crate::task::update_current_task_progress(|progress| {
+                        progress.skip_inactive += 1;
+                    });
                     logger::info(format!("岗位招聘者活跃度不满足要求，跳过：{reason}"))?;
                     processed_job_ids.insert(greet_job.platform_job_id.clone());
                     reject_job(&greet_job.platform_job_id);
@@ -288,6 +317,9 @@ pub async fn position_say_hello_on_page(
                 let filter_decision = verify::filter_decision(&greet_job, &app_runtime_config);
                 if !filter_decision.matched {
                     stats.skipped_rule += 1;
+                    crate::task::update_current_task_progress(|progress| {
+                        progress.record_filter_skip(&filter_decision.reason);
+                    });
                     logger::info(format!("岗位不匹配，跳过：{}", filter_decision.reason))?;
                     processed_job_ids.insert(greet_job.platform_job_id.clone());
                     reject_job(&greet_job.platform_job_id);
@@ -304,6 +336,9 @@ pub async fn position_say_hello_on_page(
                         ))?,
                         Ok(decision) => {
                             stats.skipped_ai += 1;
+                            crate::task::update_current_task_progress(|progress| {
+                                progress.skip_ai += 1;
+                            });
                             logger::info(format!(
                                 "AI 岗位复核未通过，跳过（{}分）：{}",
                                 decision.score, decision.reason
@@ -317,6 +352,9 @@ pub async fn position_say_hello_on_page(
                         }
                         Err(error) => {
                             stats.skipped_ai += 1;
+                            crate::task::update_current_task_progress(|progress| {
+                                progress.skip_ai += 1;
+                            });
                             logger::warning(format!("AI 岗位复核失败，为避免误投已跳过：{}", error))?;
                             if !pacer.after_detail_view().await {
                                 break 'outer StopReason::UserStopped;
@@ -383,6 +421,10 @@ pub async fn position_say_hello_on_page(
                 }
 
                 stats.greet_success += 1;
+                crate::task::update_current_task_progress(|progress| {
+                    progress.greeted += 1;
+                    progress.phase = "拟人停顿中".to_string();
+                });
                 logger::info(format!("{} 初次沟通成功", greet_job.title))?;
                 processed_job_ids.insert(greet_job.platform_job_id.clone());
                 // 停顿、以及连投若干条之后的休息都在这里面。收到停止请求时立即收尾，
@@ -390,6 +432,7 @@ pub async fn position_say_hello_on_page(
                 if !pacer.after_greet(true).await {
                     break 'outer StopReason::UserStopped;
                 }
+                crate::task::set_current_task_phase("扫描岗位中");
             }
 
             // 本页处理结果汇总：一条都没进入打招呼流程时给出聚合提示，避免界面长时间无输出
@@ -539,12 +582,31 @@ enum SkipReason {
     AlreadyProcessed,
     /// 卡片带猎头标识，按配置跳过
     Headhunter,
-    /// 点击详情前已在列表卡片完成零点击前置过滤（关键词/薪资/同公司上限）
-    PreFiltered,
+    /// 点击详情前已在列表卡片完成零点击前置过滤（薪资/面议）
+    PreFilteredSalary,
+    /// 点击详情前已在列表卡片完成零点击前置过滤（公司/同公司上限）
+    PreFilteredCompany,
+    /// 点击详情前已在列表卡片完成零点击前置过滤（关键词/正则规则）
+    PreFilteredKeyword,
     /// 点击详情前已在列表卡片检测到招聘者活跃度不足
     PreFilteredInactive,
     /// 拟人化随机跳过：扫一眼标题就划过去了，没点开
     Humanized,
+}
+
+fn classify_pre_filter_skip(reason: &str) -> SkipReason {
+    if reason.contains("薪资")
+        || reason.contains("面议")
+        || reason.contains("月薪")
+        || reason.contains("日薪")
+        || reason.contains("时薪")
+    {
+        SkipReason::PreFilteredSalary
+    } else if reason.contains("公司") {
+        SkipReason::PreFilteredCompany
+    } else {
+        SkipReason::PreFilteredKeyword
+    }
 }
 
 /// 读取一张岗位卡片的结果
@@ -587,7 +649,9 @@ impl RoundStats {
             SkipReason::AlreadyViewed => self.skipped_viewed += 1,
             SkipReason::AlreadyProcessed => self.skipped_processed += 1,
             SkipReason::Headhunter => self.skipped_headhunter += 1,
-            SkipReason::PreFiltered => self.skipped_rule += 1,
+            SkipReason::PreFilteredSalary
+            | SkipReason::PreFilteredCompany
+            | SkipReason::PreFilteredKeyword => self.skipped_rule += 1,
             SkipReason::PreFilteredInactive => self.skipped_inactive += 1,
             SkipReason::Humanized => self.skipped_humanize += 1,
         }
@@ -856,7 +920,9 @@ fn read_job_card(
             processed_job_ids.insert(id.clone());
             reject_job(id);
         }
-        return Ok(CardOutcome::Skipped(SkipReason::PreFiltered));
+        return Ok(CardOutcome::Skipped(classify_pre_filter_skip(
+            &pre_decision.reason,
+        )));
     }
 
     if job_filter_config.max_greets_per_company > 0 {
@@ -877,7 +943,7 @@ fn read_job_card(
                 processed_job_ids.insert(id.clone());
                 reject_job(id);
             }
-            return Ok(CardOutcome::Skipped(SkipReason::PreFiltered));
+            return Ok(CardOutcome::Skipped(SkipReason::PreFilteredCompany));
         }
     }
 

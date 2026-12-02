@@ -3,11 +3,21 @@
 //! 隐私边界：默认完全关闭；仅在用户主动启用并填写目标 Webhook URL 后，
 //! 才向用户显式配置的地址发送轻量通知（待人工处理 / 风控中断 / 收到 HR 回复）。
 
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
+use tauri::Emitter;
+use tauri_plugin_notification::NotificationExt;
 
 use crate::config::{NotificationConfig, NotificationProvider};
+
+static APP_HANDLE: OnceLock<tauri::AppHandle> = OnceLock::new();
+
+/// 安装桌面端应用句柄，供原生系统通知与前端事件广播使用。
+pub fn init_app_handle(handle: tauri::AppHandle) {
+    let _ = APP_HANDLE.set(handle);
+}
 
 /// 通知事件类型
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,18 +25,65 @@ pub enum NotificationEvent {
     ManualReview,
     RiskAlert,
     HrReply,
+    InterviewInvite,
     Test,
 }
 
 impl NotificationEvent {
-    fn tag(self) -> &'static str {
+    pub fn tag(self) -> &'static str {
         match self {
             Self::ManualReview => "待人工处理",
             Self::RiskAlert => "风控/异常提醒",
             Self::HrReply => "收到 HR 回复",
+            Self::InterviewInvite => "收到约面邀请",
             Self::Test => "连接测试",
         }
     }
+}
+
+/// 发送零配置系统原生桌面通知，并向前端广播通知事件。失败时静默忽略，绝不阻断 RPA。
+pub fn send_desktop_notification(event: NotificationEvent, title: &str, body: &str) {
+    if event == NotificationEvent::Test {
+        return;
+    }
+    let Some(handle) = APP_HANDLE.get() else {
+        return;
+    };
+    let enabled = crate::config::load_app_config_inner(handle.clone())
+        .map(|cfg| cfg.desktop_notifications_enabled)
+        .unwrap_or(true);
+    if !enabled {
+        return;
+    }
+
+    let trimmed_title = title.trim();
+    let trimmed_body = body.trim();
+    let display_title = if trimmed_title.is_empty() {
+        format!("OfferFlow · {}", event.tag())
+    } else {
+        format!("{} · {}", event.tag(), trimmed_title)
+    };
+    let display_body = if trimmed_body.is_empty() {
+        display_title.as_str()
+    } else {
+        trimmed_body
+    };
+
+    let _ = handle
+        .notification()
+        .builder()
+        .title(&display_title)
+        .body(display_body)
+        .show();
+
+    let _ = handle.emit(
+        "desktop-notification-triggered",
+        json!({
+            "event": event.tag(),
+            "title": trimmed_title,
+            "body": trimmed_body,
+        }),
+    );
 }
 
 /// 按提供商拼装 Webhook 请求体。纯函数，便于单测验证各平台格式。
@@ -78,7 +135,7 @@ pub fn should_send(config: &NotificationConfig, event: NotificationEvent) -> boo
     match event {
         NotificationEvent::ManualReview => config.notify_manual_review,
         NotificationEvent::RiskAlert => config.notify_risk_alert,
-        NotificationEvent::HrReply => config.notify_hr_reply,
+        NotificationEvent::HrReply | NotificationEvent::InterviewInvite => config.notify_hr_reply,
         NotificationEvent::Test => true,
     }
 }
@@ -290,14 +347,19 @@ pub(crate) fn risk_alert_sent_recently(window: Duration) -> bool {
     })
 }
 
-/// 使用当前线程绑定的通知配置发送通知；未绑定时（如单测环境）静默跳过。
+/// 使用当前线程绑定的通知配置发送通知；同时优先推送零配置系统原生桌面通知。
 pub fn notify_current(
     event: NotificationEvent,
     title: impl Into<String>,
     body: impl Into<String>,
 ) {
+    let title = title.into();
+    let body = body.into();
     if event == NotificationEvent::RiskAlert {
         LAST_RISK_ALERT_AT.with(|slot| slot.set(Some(Instant::now())));
+    }
+    if event != NotificationEvent::Test {
+        send_desktop_notification(event, &title, &body);
     }
     let maybe_config = CURRENT_NOTIFICATION.with(|slot| slot.borrow().clone());
     if let Some(config) = maybe_config {
@@ -358,6 +420,27 @@ mod tests {
         );
         assert_eq!(bark["group"], "OfferFlow");
         assert_eq!(bark["body"], "约个时间面试");
+
+        let invite = build_webhook_payload(
+            NotificationProvider::Feishu,
+            NotificationEvent::InterviewInvite,
+            "BOSS 收到约面邀请",
+            "识别到 1 条约面信号",
+        );
+        assert!(invite["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("收到约面邀请"));
+    }
+
+    #[test]
+    fn interview_invite_respects_hr_reply_webhook_toggle() {
+        let mut config = NotificationConfig::default();
+        config.enabled = true;
+        config.webhook_url = "https://open.feishu.cn/open-apis/bot/v2/hook/test".to_string();
+        assert!(should_send(&config, NotificationEvent::InterviewInvite));
+        config.notify_hr_reply = false;
+        assert!(!should_send(&config, NotificationEvent::InterviewInvite));
     }
 
     #[test]

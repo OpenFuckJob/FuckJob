@@ -513,6 +513,22 @@ export interface AppRuntimeConfig {
   default_job_profile_id?: string;
   /** 全局公司黑名单，跨所有求职方案与平台生效 */
   global_company_blacklist?: string[];
+  /** 是否发送桌面系统通知，默认启用 */
+  desktop_notifications_enabled?: boolean;
+  /** 关闭主窗口时是否隐藏到系统菜单栏/托盘，默认启用 */
+  close_to_tray?: boolean;
+}
+
+export function isDesktopNotificationsEnabled(
+  config: Pick<AppRuntimeConfig, "desktop_notifications_enabled">,
+): boolean {
+  return config.desktop_notifications_enabled !== false;
+}
+
+export function isCloseToTrayEnabled(
+  config: Pick<AppRuntimeConfig, "close_to_tray">,
+): boolean {
+  return config.close_to_tray !== false;
 }
 
 export function getGlobalCompanyBlacklist(

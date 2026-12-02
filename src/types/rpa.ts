@@ -13,6 +13,7 @@ export interface TodayGreetCounts {
 }
 
 export type PlatformKind = "boss" | "liepin" | "51job";
+export type RpaPlatform = PlatformKind;
 
 export type EnvCheckStep = "browser" | "platform_login" | "completed";
 export type EnvCheckStatus = "login_required" | "completed";
@@ -23,6 +24,25 @@ export interface EnvCheckResult {
   status: EnvCheckStatus;
   qr_code_base64: string | null;
   message: string;
+}
+
+export type EnvironmentCheckPhase = "idle" | "checking" | "done";
+
+export interface EnvironmentCheckState {
+  phase: EnvironmentCheckPhase;
+  result: EnvCheckResult | null;
+  message: string;
+}
+
+export function createInitialEnvironmentStates(): Record<
+  RpaPlatform,
+  EnvironmentCheckState
+> {
+  return {
+    boss: { phase: "idle", result: null, message: "" },
+    liepin: { phase: "idle", result: null, message: "" },
+    "51job": { phase: "idle", result: null, message: "" },
+  };
 }
 
 export type FlowMode =
@@ -69,6 +89,20 @@ export interface PeriodicPlan {
   profile_ids?: string[];
 }
 
+export interface TaskProgress {
+  phase: string;
+  scanned: number;
+  greeted: number;
+  round_budget: number;
+  skip_salary: number;
+  skip_keyword: number;
+  skip_company: number;
+  skip_inactive: number;
+  skip_headhunter: number;
+  skip_ai: number;
+  skip_existing: number;
+}
+
 export interface JobTaskInfo {
   task_id: string;
   platform: PlatformKind;
@@ -86,6 +120,8 @@ export interface JobTaskInfo {
   profile_snapshot_id?: string | null;
   /** 周期投递任务的计划快照；其他模式为空。 */
   plan?: PeriodicPlan | null;
+  /** 任务实时运行遥测进度与跳过归因统计 */
+  progress?: TaskProgress | null;
 }
 
 /**

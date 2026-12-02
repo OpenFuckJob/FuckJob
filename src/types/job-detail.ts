@@ -114,3 +114,67 @@ export interface ChatMessageRecord {
   time: number;
   from_name: string;
 }
+
+export interface OverviewMetrics {
+  total_jobs: number;
+  communicated_jobs: number;
+  replied_jobs: number;
+  reply_rate: number;
+  resume_sent_jobs: number;
+  high_match_jobs: number;
+  analyzed_jobs?: number;
+  interview_jobs: number;
+  interview_rate: number;
+}
+
+export interface OverviewDailyActivity {
+  date: string;
+  jobs: number;
+  replies: number;
+  communicated: number;
+  resume_sent: number;
+  high_match: number;
+}
+
+export interface OverviewSourceSlice {
+  source: string;
+  count: number;
+}
+
+export interface OverviewAttribution {
+  label: string;
+  total_jobs: number;
+  communicated_jobs: number;
+  replied_jobs: number;
+  reply_rate: number;
+  resume_sent_jobs: number;
+  interview_jobs: number;
+  interview_rate: number;
+}
+
+export interface OverviewConversation {
+  job_id: string;
+  company_name: string;
+  title: string;
+  last_message: string;
+  last_message_at: number;
+  received: boolean;
+  has_reply: boolean;
+  message_count: number;
+}
+
+export interface JobSearchOverview {
+  days: number;
+  metrics: OverviewMetrics;
+  previous_metrics: OverviewMetrics;
+  daily_activity: OverviewDailyActivity[];
+  source_distribution: OverviewSourceSlice[];
+  active_conversations: OverviewConversation[];
+  profile_attribution: OverviewAttribution[];
+  platform_attribution: OverviewAttribution[];
+  query_attribution: OverviewAttribution[];
+  greet_mode_attribution: OverviewAttribution[];
+  salary_band_attribution: OverviewAttribution[];
+  insight_summary: string | null;
+  high_match_score: number;
+}

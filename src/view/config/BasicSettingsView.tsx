@@ -55,6 +55,7 @@ import {
 import { NumberField } from "@/components/NumberField";
 import { LlmConfigPanel } from "./LlmConfigPanel";
 import { GlobalBlacklistSection } from "./GlobalBlacklistSection";
+import { useDesktopRuntimePrefs } from "./NotificationSection";
 
 const { Title, Text } = Typography;
 
@@ -88,6 +89,12 @@ export interface BasicSettingsViewProps {
   persistLlm: (next: AppRuntimeConfig["llm_config"]) => Promise<boolean>;
   persistConfig: () => Promise<boolean>;
   updateLlmEnabled: (next: AppRuntimeConfig["llm_enabled"]) => void;
+  desktopNotificationsEnabled?: boolean;
+  closeToTray?: boolean;
+  onUpdateDesktopPrefs?: (next: {
+    desktop_notifications_enabled?: boolean;
+    close_to_tray?: boolean;
+  }) => void;
   onSwitchToAdvanced: (group?: ConfigGroup) => void;
 }
 
@@ -109,10 +116,21 @@ export function BasicSettingsView({
   persistLlm,
   persistConfig,
   updateLlmEnabled,
+  desktopNotificationsEnabled: propDesktopNotificationsEnabled,
+  closeToTray: propCloseToTray,
+  onUpdateDesktopPrefs,
   onSwitchToAdvanced,
 }: BasicSettingsViewProps) {
   const [messageApi, contextHolder] = message.useMessage();
   const [resumePreviewOpen, setResumePreviewOpen] = useState(false);
+  const desktopPrefsCtx = useDesktopRuntimePrefs();
+  const desktopNotificationsEnabled =
+    propDesktopNotificationsEnabled ??
+    desktopPrefsCtx?.desktopNotificationsEnabled ??
+    config.desktop_notifications_enabled !== false;
+  const closeToTray =
+    propCloseToTray ?? desktopPrefsCtx?.closeToTray ?? config.close_to_tray !== false;
+  const updateDesktopPrefs = onUpdateDesktopPrefs ?? desktopPrefsCtx?.updateDesktopPrefs;
 
   const filter = config.job_filter_config;
   const selectedCities = getEffectiveCities(filter);
@@ -534,6 +552,29 @@ export function BasicSettingsView({
               </button>
             );
           })}
+        </div>
+
+        <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div className="flex items-center justify-between gap-3 rounded-xl border border-[var(--of-border)] bg-[var(--of-surface-subtle)] px-3.5 py-2.5">
+            <Text className="text-xs font-medium text-[var(--of-text)]">桌面系统通知</Text>
+            <Switch
+              size="small"
+              aria-label="桌面系统通知"
+              checked={desktopNotificationsEnabled}
+              onChange={(checked) =>
+                updateDesktopPrefs?.({ desktop_notifications_enabled: checked })
+              }
+            />
+          </div>
+          <div className="flex items-center justify-between gap-3 rounded-xl border border-[var(--of-border)] bg-[var(--of-surface-subtle)] px-3.5 py-2.5">
+            <Text className="text-xs font-medium text-[var(--of-text)]">关闭窗口保留到菜单栏</Text>
+            <Switch
+              size="small"
+              aria-label="关闭窗口保留到菜单栏"
+              checked={closeToTray}
+              onChange={(checked) => updateDesktopPrefs?.({ close_to_tray: checked })}
+            />
+          </div>
         </div>
       </Card>
 

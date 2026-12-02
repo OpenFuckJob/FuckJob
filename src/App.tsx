@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
-import { Alert, Badge, Button, ConfigProvider, Spin, Tooltip, Typography, theme as antdTheme } from "antd";
+import { Alert, Badge, Button, ConfigProvider, Spin, Tooltip, Typography, message as antdMessage, theme as antdTheme } from "antd";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import "./App.css";
 import {
   IconBellAlert,
@@ -12,12 +13,21 @@ import {
   IconSystemTheme,
   OfferFlowLogo,
 } from "@/components/icons";
+import CommandPalette from "@/components/CommandPalette";
 import { useAppConfig } from "@/hooks/useAppConfig";
 import { mergeUniqueKeywords } from "@/lib/blacklist-presets";
 import { mergeRulePackIntoConfig, parseSanitizedRulePack } from "@/lib/rule-pack";
 import { THEME_MODE_LABELS, useThemeMode, type ThemeMode } from "@/lib/theme";
-import type { CommandResult } from "@/types/command";
-import { countJobTasks, countPausedAuthTasks, type JobTaskOverview } from "@/types/rpa";
+import { commandErrorMessage, type CommandResult } from "@/types/command";
+import type { JobListItem, SyncStatusSummary } from "@/types/job-detail";
+import {
+  countJobTasks,
+  countPausedAuthTasks,
+  createInitialEnvironmentStates,
+  type EnvironmentCheckState,
+  type JobTaskOverview,
+  type RpaPlatform,
+} from "@/types/rpa";
 import {
   copyJobProfile,
   DEFAULT_REGEX_RULE_LIMIT,
@@ -29,6 +39,8 @@ import {
   getPeriodicDeliveryConfig,
   getPlatformFilterConfig,
   getReplyPollingConfig,
+  isCloseToTrayEnabled,
+  isDesktopNotificationsEnabled,
   isLlmActive,
   isLlmConfigured,
   selectProfileAfterRemoval,
@@ -53,6 +65,7 @@ import {
 } from "@/types/app-config";
 import { Onboarding } from "@/view/onboarding";
 import { ConfigPage, type ConfigViewMode } from "@/view/config";
+import { DesktopRuntimePrefsContext } from "@/view/config/NotificationSection";
 import JobDataPage from "@/view/job-data";
 import WorkspacePage from "@/view/workspace";
 import ManualReviewDrawer, { useManualReview } from "@/view/workspace/manual-review-drawer";
@@ -103,7 +116,16 @@ function MainShell({
   onCycleTheme: () => void;
 }) {
   const [activeTab, setActiveTab] = useState<AppTabKey>("workspace");
-  const [focusJobId, setFocusJobId] = useState<string>();
+  const [workspacePlatform, setWorkspacePlatform] = useState<RpaPlatform>("boss");
+  const [environmentStates, setEnvironmentStates] = useState<
+    Record<RpaPlatform, EnvironmentCheckState>
+  >(createInitialEnvironmentStates);
+  const [focusJobId, setFocusJobId] = useState<string | null>(null);
+  const [inspectJobId, setInspectJobId] = useState<string | null>(null);
+  const [openInsightsToken, setOpenInsightsToken] = useState(0);
+  const [unreadTotal, setUnreadTotal] = useState(0);
+  const [cachedJobs, setCachedJobs] = useState<JobListItem[]>([]);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [configTarget, setConfigTarget] = useState<{
     group: ConfigGroup;
     mode?: ConfigViewMode;
@@ -117,24 +139,77 @@ function MainShell({
     queued: 0,
     pausedAuth: 0,
   });
+  const [messageApi, messageContextHolder] = antdMessage.useMessage();
   const manualReview = useManualReview();
+
+  const updateEnvironmentState = useCallback(
+    (
+      targetPlatform: RpaPlatform,
+      updater:
+        | EnvironmentCheckState
+        | ((prev: EnvironmentCheckState) => EnvironmentCheckState),
+    ) => {
+      setEnvironmentStates((current) => ({
+        ...current,
+        [targetPlatform]:
+          typeof updater === "function" ? updater(current[targetPlatform]) : updater,
+      }));
+    },
+    [],
+  );
+
+  const handleJobsSummaryChange = useCallback(
+    (summary: { unreadTotal: number; jobs: JobListItem[] }) => {
+      setUnreadTotal(summary.unreadTotal);
+      setCachedJobs(summary.jobs);
+    },
+    [],
+  );
+
+  const refreshJobsSummary = useCallback(async () => {
+    try {
+      const res = await invoke<CommandResult<JobListItem[]>>("job_list_with_status");
+      if (res.success && res.data) {
+        const list = res.data;
+        const unread = list.reduce((sum, item) => sum + (item.unread_count ?? 0), 0);
+        setCachedJobs(list);
+        setUnreadTotal(unread);
+      }
+    } catch {
+      // ignore transient errors
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshJobsSummary();
+    const unsubscribe = listen("job-data-changed", () => {
+      void refreshJobsSummary();
+    }).catch(() => null);
+    return () => {
+      void unsubscribe.then((unlisten) => unlisten?.());
+    };
+  }, [refreshJobsSummary]);
+
+  const refreshHeaderTaskCounts = useCallback(async () => {
+    try {
+      const res = await invoke<CommandResult<JobTaskOverview>>("get_job_task_status");
+      if (res.success && res.data) {
+        setHeaderTaskCounts({
+          ...countJobTasks(res.data.tasks),
+          pausedAuth: countPausedAuthTasks(res.data.tasks),
+        });
+      }
+    } catch {
+      // ignore transient poll errors
+    }
+  }, []);
 
   // 全局任务运行态感知：离开首页时顶栏仍能看到后台任务是否运行中
   useEffect(() => {
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const poll = async () => {
-      try {
-        const res = await invoke<CommandResult<JobTaskOverview>>("get_job_task_status");
-        if (!disposed && res.success && res.data) {
-          setHeaderTaskCounts({
-            ...countJobTasks(res.data.tasks),
-            pausedAuth: countPausedAuthTasks(res.data.tasks),
-          });
-        }
-      } catch {
-        // ignore transient poll errors
-      }
+      await refreshHeaderTaskCounts();
       if (!disposed) timer = setTimeout(() => void poll(), 4000);
     };
     void poll();
@@ -142,12 +217,100 @@ function MainShell({
       disposed = true;
       if (timer) clearTimeout(timer);
     };
+  }, [refreshHeaderTaskCounts]);
+
+  const openInsights = useCallback(() => {
+    setActiveTab("job-data");
+    setOpenInsightsToken((token) => token + 1);
   }, []);
 
-  // 桌面快捷键：Cmd/Ctrl + 1~3 快速切换顶层页签
+  const inspectJob = useCallback((jobId: string) => {
+    setInspectJobId(jobId);
+    setActiveTab("job-data");
+  }, []);
+
+  const clearInspectJob = useCallback(() => setInspectJobId(null), []);
+
+  const triggerPlatformSync = useCallback(
+    async (targetPlatform: "boss" | "liepin") => {
+      const label = targetPlatform === "boss" ? "BOSS" : "猎聘";
+      setActiveTab("job-data");
+      const hide = messageApi.loading(`正在同步 ${label} 状态…`, 0);
+      try {
+        const result = await invoke<CommandResult<SyncStatusSummary>>("sync_platform_status", {
+          platform: targetPlatform,
+        });
+        hide();
+        if (!result.success || !result.data) {
+          messageApi.error(commandErrorMessage(result.error, `${label} 同步失败`));
+          return;
+        }
+        const summary = result.data;
+        const parts = [
+          `扫描 ${summary.scanned}`,
+          summary.updated > 0 ? `更新 ${summary.updated}` : "均已最新",
+          summary.unread_total > 0 ? `未读 ${summary.unread_total}` : null,
+        ].filter(Boolean);
+        messageApi.success(`${label} 同步完成 · ${parts.join(" · ")}`);
+        await refreshJobsSummary();
+      } catch (error: unknown) {
+        hide();
+        messageApi.error(error instanceof Error ? error.message : `${label} 同步失败`);
+      }
+    },
+    [messageApi, refreshJobsSummary],
+  );
+
+  const stopAllTasks = useCallback(async () => {
+    try {
+      const result = await invoke<CommandResult<void>>("stop_job_task", {});
+      if (!result.success) {
+        messageApi.error(commandErrorMessage(result.error, "停止任务失败"));
+        return;
+      }
+      await refreshHeaderTaskCounts();
+      messageApi.success("已发送停止全部任务请求");
+    } catch (error: unknown) {
+      messageApi.error(error instanceof Error ? error.message : "停止任务失败");
+    }
+  }, [messageApi, refreshHeaderTaskCounts]);
+
+  // 监听系统托盘菜单事件
+  useEffect(() => {
+    const unsubscribe = listen<string | { action?: string }>("tray-action", (event) => {
+      const action =
+        typeof event.payload === "string" ? event.payload : event.payload?.action;
+      if (action === "sync_boss") {
+        void triggerPlatformSync("boss");
+      } else if (action === "sync_liepin") {
+        void triggerPlatformSync("liepin");
+      } else if (action === "open_workspace") {
+        setActiveTab("workspace");
+      } else if (action === "open_jobs") {
+        setActiveTab("job-data");
+      } else if (action === "open_insights") {
+        openInsights();
+      } else if (action === "open_manual_review") {
+        setReviewDrawerOpen(true);
+      } else if (action === "stop_all") {
+        void stopAllTasks();
+      }
+    }).catch(() => null);
+    return () => {
+      void unsubscribe.then((unlisten) => unlisten?.());
+    };
+  }, [openInsights, stopAllTasks, triggerPlatformSync]);
+
+  // 桌面快捷键：Cmd/Ctrl + K 打开命令面板，Cmd/Ctrl + 1~3 快速切换顶层页签
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return;
+      if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
+      if (event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setCommandPaletteOpen((open) => !open);
+        return;
+      }
+      if (event.shiftKey) return;
       const idx = Number(event.key) - 1;
       if (idx >= 0 && idx < tabs.length) {
         event.preventDefault();
@@ -193,7 +356,21 @@ function MainShell({
     setFocusJobId(jobId);
     setActiveTab("job-data");
   };
-  const clearFocusJob = useCallback(() => setFocusJobId(undefined), []);
+  const clearFocusJob = useCallback(() => setFocusJobId(null), []);
+  const updateDesktopPrefs = useCallback(
+    (next: { desktop_notifications_enabled?: boolean; close_to_tray?: boolean }) => {
+      update((c) => ({ ...c, ...next }));
+    },
+    [update],
+  );
+  const desktopRuntimePrefs = useMemo(
+    () => ({
+      desktopNotificationsEnabled: isDesktopNotificationsEnabled(config),
+      closeToTray: isCloseToTrayEnabled(config),
+      updateDesktopPrefs,
+    }),
+    [config, updateDesktopPrefs],
+  );
   const openConfig = (group: ConfigGroup, mode?: ConfigViewMode) => {
     setConfigTarget((prev) => ({ group, mode, seq: prev.seq + 1 }));
     setActiveTab("config");
@@ -535,7 +712,14 @@ function MainShell({
     activeTab === "workspace" ? (
       <WorkspacePage
         config={config}
+        platform={workspacePlatform}
+        onPlatformChange={setWorkspacePlatform}
+        activeProfileId={activeProfile.id}
+        onSelectProfile={setActiveProfileId}
+        environmentStates={environmentStates}
+        onEnvironmentStateChange={updateEnvironmentState}
         onNavigate={(tab) => void navigate(tab)}
+        onOpenInsights={openInsights}
         onOpenConfig={openConfig}
         onOpenConversation={openConversation}
         pendingReviewCount={manualReview.records.length}
@@ -550,9 +734,15 @@ function MainShell({
         onFocusHandled={clearFocusJob}
         highMatchScore={getAnalysisConfig(getDefaultJobProfile(config)).high_match_score}
         onBlacklistCompany={blacklistCompany}
+        openInsightsToken={openInsightsToken}
+        inspectJobId={inspectJobId}
+        onInspectHandled={clearInspectJob}
+        onJobsSummaryChange={handleJobsSummaryChange}
       />
     ) : (
-      configPage
+      <DesktopRuntimePrefsContext.Provider value={desktopRuntimePrefs}>
+        {configPage}
+      </DesktopRuntimePrefsContext.Provider>
     );
 
   const themeIcon =
@@ -566,6 +756,7 @@ function MainShell({
 
   return (
     <main className="app-shell">
+      {messageContextHolder}
       <header className="app-header">
         <div className="app-brand">
           <OfferFlowLogo size={32} className="app-brand-logo" />
@@ -584,12 +775,17 @@ function MainShell({
                 key={item.key}
                 type="button"
                 aria-current={active ? "page" : undefined}
-                title={`${item.label} (${item.shortcut})`}
+                title={`${item.label} ${item.shortcut}`}
                 className={`of-nav-btn${active ? " is-active" : ""}`}
                 onClick={() => void navigate(item.key)}
               >
                 {item.icon}
                 <span>{item.label}</span>
+                {item.key === "job-data" && unreadTotal > 0 && (
+                  <span className="of-nav-badge" aria-label={`未读 ${unreadTotal}`}>
+                    {unreadTotal > 99 ? "99+" : unreadTotal}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -624,8 +820,8 @@ function MainShell({
           <Tooltip
             title={
               manualReview.records.length > 0
-                ? `${manualReview.records.length} 条 HR 会话等待你接手`
-                : "待你接手会话（当前清空）"
+                ? `${manualReview.records.length} 条待接手会话`
+                : "待接手会话"
             }
           >
             <button
@@ -639,7 +835,17 @@ function MainShell({
               <span>待接手</span>
             </button>
           </Tooltip>
-          <Tooltip title={`外观：${THEME_MODE_LABELS[themeMode]}（点击切换）`}>
+          <Tooltip title="命令面板">
+            <button
+              type="button"
+              className="header-cmdk-btn"
+              aria-label="打开命令面板"
+              onClick={() => setCommandPaletteOpen(true)}
+            >
+              ⌘K
+            </button>
+          </Tooltip>
+          <Tooltip title={`外观 · ${THEME_MODE_LABELS[themeMode]}`}>
             <button
               type="button"
               className="header-icon-btn"
@@ -654,6 +860,27 @@ function MainShell({
       <section className={`app-content${activeTab === "config" ? " is-frameless" : ""}`}>
         {content}
       </section>
+      <CommandPalette
+        open={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        profiles={profiles}
+        activeProfileId={activeProfile.id}
+        jobs={cachedJobs}
+        onSyncPlatform={(p) => void triggerPlatformSync(p)}
+        onOpenInsights={openInsights}
+        onOpenManualReview={() => setReviewDrawerOpen(true)}
+        onStopAllTasks={() => void stopAllTasks()}
+        onCycleTheme={onCycleTheme}
+        onNavigateTab={navigate}
+        onSelectProfile={(profileId) => {
+          setActiveProfileId(profileId);
+          const matched = profiles.find((p) => p.id === profileId);
+          if (matched) {
+            messageApi.success(`已切换方案 · ${matched.name}`);
+          }
+        }}
+        onInspectJob={inspectJob}
+      />
       <ManualReviewDrawer
         open={reviewDrawerOpen}
         onClose={() => setReviewDrawerOpen(false)}

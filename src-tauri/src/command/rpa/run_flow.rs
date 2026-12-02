@@ -519,11 +519,17 @@ fn notify_sync_highlights(
     if interview_detected > 0 {
         parts.push(format!("识别到 {} 条约面信号", interview_detected));
     }
-    crate::notification::notify_current(
-        crate::notification::NotificationEvent::HrReply,
-        format!("{platform_label} 状态同步发现新动态"),
-        parts.join("，"),
-    );
+    let event = if interview_detected > 0 {
+        crate::notification::NotificationEvent::InterviewInvite
+    } else {
+        crate::notification::NotificationEvent::HrReply
+    };
+    let title = if interview_detected > 0 {
+        format!("{platform_label} 收到约面邀请")
+    } else {
+        format!("{platform_label} 状态同步发现新动态")
+    };
+    crate::notification::notify_current(event, title, parts.join("，"));
 }
 
 #[tauri::command]
