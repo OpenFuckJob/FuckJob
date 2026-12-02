@@ -160,7 +160,7 @@ export default function PeriodicDeliverySection({
                 }}
               />
               <div className="flex flex-wrap items-center gap-2 text-xs">
-                <span className="text-slate-400">快捷</span>
+                <span className="text-[var(--of-text-subtle)]">快捷</span>
                 {WINDOW_PRESETS.map((preset) => (
                   <Button
                     key={preset.label}
@@ -171,7 +171,13 @@ export default function PeriodicDeliverySection({
                   </Button>
                 ))}
               </div>
-              <div className={config.windows.length === 0 ? "text-xs text-amber-600" : "text-xs text-slate-500"}>
+              <div
+                className={
+                  config.windows.length === 0
+                    ? "text-xs text-amber-500"
+                    : "text-xs text-[var(--of-text-muted)]"
+                }
+              >
                 {config.windows.length === 0
                   ? "一格都没选，任务不会投递；点上方格子选出可投的小时"
                   : `当前：${describeWindows(config.windows)}`}

@@ -565,6 +565,64 @@ pub fn reconcile(
     ReplyAction::ReplyAndSendResume
 }
 
+/// 在发送回复正文之前执行主动投递简历与防误报护栏的结论。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProactiveResumeOutcome {
+    /// 可以继续发送回复正文；`resume_delivered_now` 表示本次主动投递刚刚成功完成。
+    Proceed { resume_delivered_now: bool },
+    /// 拦截本次回复，不得发送正文，需确保会话挂起人工处理。
+    HoldForReview {
+        reason: String,
+        /// 主动投递流程内部可能已落库待办；为 false 时调用方必须补写待办。
+        already_held: bool,
+    },
+}
+
+/// 在 `reconcile` 与 `vet_reply` 通过后、发送回复正文之前，统一协调主动投递简历与安全护栏。
+///
+/// - 当 `action == ReplyAction::ReplyAndSendResume` 且本轮尚未投递简历时，调用 `deliver_resume`：
+///   - 成功：返回 `Proceed { resume_delivered_now: true }`，允许随后发送正文（即便正文包含“简历已发送”）；
+///   - 失败/未确认（`Ok(false)`）：禁止发送正文，返回 `HoldForReview`，避免把未投递成功的简历误报给 HR。
+/// - 非主动投递路径下，若本轮未投递简历且正文声称已发送，同样返回 `HoldForReview`。
+pub async fn execute_proactive_resume_step<F, Fut>(
+    action: ReplyAction,
+    resume_already_delivered: bool,
+    claims_delivery: bool,
+    deliver_resume: F,
+) -> Result<ProactiveResumeOutcome, anyhow::Error>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<bool, anyhow::Error>>,
+{
+    if action == ReplyAction::ReplyAndSendResume && !resume_already_delivered {
+        if deliver_resume().await? {
+            return Ok(ProactiveResumeOutcome::Proceed {
+                resume_delivered_now: true,
+            });
+        }
+        let reason = if claims_delivery {
+            "主动投递附件简历未成功，已拦截包含「简历已发送」的回复正文，转人工处理".to_string()
+        } else {
+            "主动投递附件简历未确认成功，已暂停发送本次回复并转人工处理".to_string()
+        };
+        return Ok(ProactiveResumeOutcome::HoldForReview {
+            reason,
+            already_held: true,
+        });
+    }
+
+    if !resume_already_delivered && claims_delivery {
+        return Ok(ProactiveResumeOutcome::HoldForReview {
+            reason: "回复包含简历已发送，但本次投递尚未确认".to_string(),
+            already_held: false,
+        });
+    }
+
+    Ok(ProactiveResumeOutcome::Proceed {
+        resume_delivered_now: false,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1007,5 +1065,149 @@ mod tests {
         let transcript = context(vec![message(true, "在吗"), message(false, "在的")]).transcript();
 
         assert_eq!(transcript, "HR: 在吗\n我: 在的");
+    }
+
+    #[test]
+    fn proactive_reply_and_send_resume_delivers_then_allows_delivery_claim_reply() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let decision = ReplyDecision {
+            action: ReplyAction::ReplyAndSendResume,
+            reply: "您好，附件简历已发送给您，请查收。".to_string(),
+            reason: "岗位匹配度高，主动附上简历".to_string(),
+            confidence: 88,
+        };
+        let action = reconcile(&decision, ResumeState::Sendable, &limits());
+        assert_eq!(action, ReplyAction::ReplyAndSendResume);
+
+        let mut deliver_called = false;
+        let outcome = rt
+            .block_on(execute_proactive_resume_step(
+                action,
+                false,
+                crate::rpa::resume_delivery::claims_delivery(&decision.reply),
+                || {
+                    deliver_called = true;
+                    async { Ok(true) }
+                },
+            ))
+            .unwrap();
+
+        assert!(deliver_called);
+        assert_eq!(
+            outcome,
+            ProactiveResumeOutcome::Proceed {
+                resume_delivered_now: true
+            }
+        );
+    }
+
+    #[test]
+    fn proactive_reply_and_send_resume_holds_for_review_and_blocks_text_when_delivery_fails() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let decision = ReplyDecision {
+            action: ReplyAction::ReplyAndSendResume,
+            reply: "好的，附件简历已发送给您，请查收。".to_string(),
+            reason: "主动投递".to_string(),
+            confidence: 92,
+        };
+        let action = reconcile(&decision, ResumeState::Sendable, &limits());
+        assert_eq!(action, ReplyAction::ReplyAndSendResume);
+
+        let claims = crate::rpa::resume_delivery::claims_delivery(&decision.reply);
+        assert!(claims);
+
+        let outcome = rt
+            .block_on(execute_proactive_resume_step(action, false, claims, || async {
+                Ok(false)
+            }))
+            .unwrap();
+
+        match outcome {
+            ProactiveResumeOutcome::HoldForReview {
+                reason,
+                already_held,
+            } => {
+                assert!(already_held);
+                assert!(reason.contains("简历已发送"));
+            }
+            other => panic!("投递失败必须转人工并阻止发送回复，实际：{other:?}"),
+        }
+
+        // 即使正文未命中 claims_delivery，主动投递失败后也应暂停发送转人工，避免语境错配
+        let outcome_no_claim = rt
+            .block_on(execute_proactive_resume_step(action, false, false, || async {
+                Ok(false)
+            }))
+            .unwrap();
+        assert!(matches!(
+            outcome_no_claim,
+            ProactiveResumeOutcome::HoldForReview {
+                already_held: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn reply_without_delivery_blocks_false_delivery_claim_without_invoking_proactive_delivery() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut deliver_called = false;
+        let outcome = rt
+            .block_on(execute_proactive_resume_step(
+                ReplyAction::Reply,
+                false,
+                true,
+                || {
+                    deliver_called = true;
+                    async { Ok(true) }
+                },
+            ))
+            .unwrap();
+
+        assert!(!deliver_called);
+        assert!(matches!(
+            outcome,
+            ProactiveResumeOutcome::HoldForReview {
+                already_held: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn already_delivered_resume_skips_second_proactive_delivery() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut deliver_called = false;
+        let outcome = rt
+            .block_on(execute_proactive_resume_step(
+                ReplyAction::ReplyAndSendResume,
+                true,
+                true,
+                || {
+                    deliver_called = true;
+                    async { Ok(true) }
+                },
+            ))
+            .unwrap();
+
+        assert!(!deliver_called);
+        assert_eq!(
+            outcome,
+            ProactiveResumeOutcome::Proceed {
+                resume_delivered_now: false
+            }
+        );
     }
 }

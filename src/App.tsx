@@ -63,10 +63,10 @@ import {
   type ReplyTemplate,
   type ResumeConfig,
 } from "@/types/app-config";
-import type { ConfigViewMode } from "@/view/config";
+import type { ConfigViewMode, JobFilterTab } from "@/view/config";
 import { DesktopRuntimePrefsContext } from "@/view/config/NotificationSection";
 import WorkspacePage from "@/view/workspace";
-import { useManualReview } from "@/view/workspace/manual-review-drawer";
+import { useManualReview } from "@/hooks/useManualReview";
 import { AutoUpdaterModal, UpdaterProvider } from "@/lib/updater";
 
 const Onboarding = lazy(() =>
@@ -150,6 +150,7 @@ function MainShell({
   const [configTarget, setConfigTarget] = useState<{
     group: ConfigGroup;
     mode?: ConfigViewMode;
+    jobFilterTab?: JobFilterTab;
     seq: number;
   }>({ group: "job", mode: "basic", seq: 0 });
   const [activeProfileId, setActiveProfileId] = useState(() => getDefaultJobProfile(config).id);
@@ -420,8 +421,17 @@ function MainShell({
     }),
     [config, updateDesktopPrefs],
   );
-  const openConfig = (group: ConfigGroup, mode?: ConfigViewMode) => {
-    setConfigTarget((prev) => ({ group, mode, seq: prev.seq + 1 }));
+  const openConfig = (
+    group: ConfigGroup,
+    mode?: ConfigViewMode,
+    options?: { jobFilterTab?: JobFilterTab },
+  ) => {
+    setConfigTarget((prev) => ({
+      group,
+      mode,
+      jobFilterTab: options?.jobFilterTab,
+      seq: prev.seq + 1,
+    }));
     setActiveTab("config");
   };
   const openLlm = () => openConfig("llm", "basic");
@@ -564,6 +574,7 @@ function MainShell({
       dirty={dirty}
       initialGroup={configTarget.group}
       initialMode={configTarget.mode}
+      initialJobFilterTab={configTarget.jobFilterTab}
       navigationSeq={configTarget.seq}
       activeProfileId={activeProfile.id}
       onSelectProfile={setActiveProfileId}
@@ -784,7 +795,7 @@ function MainShell({
           onConfigureAi={openLlm}
           focusJobId={focusJobId}
           onFocusHandled={clearFocusJob}
-          highMatchScore={getAnalysisConfig(getDefaultJobProfile(config)).high_match_score}
+          highMatchScore={getAnalysisConfig(activeProfile).high_match_score}
           onBlacklistCompany={blacklistCompany}
           openInsightsToken={openInsightsToken}
           inspectJobId={inspectJobId}

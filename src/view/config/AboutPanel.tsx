@@ -1,4 +1,4 @@
-import { Button, Card, Divider, Space, Typography } from "antd";
+import { Button, Card, Divider, Space, Typography, message } from "antd";
 import { InfoCircleOutlined, SyncOutlined } from "@ant-design/icons";
 import { useEffect, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
@@ -14,6 +14,7 @@ const GITHUB_REPO_URL = "https://github.com/OpenFuckJob/FuckJob";
 export function AboutPanel() {
   const [version, setVersion] = useState("");
   const { checking, update, checkForUpdates } = useUpdater();
+  const [messageApi, contextHolder] = message.useMessage();
 
   useEffect(() => {
     if (isTauri()) {
@@ -31,6 +32,7 @@ export function AboutPanel() {
 
   return (
     <Space direction="vertical" size="large" className="w-full">
+      {contextHolder}
       <Title level={4} className="text-slate-900! m-0! flex items-center gap-2">
         <InfoCircleOutlined className="text-indigo-500" />
         软件与更新
@@ -80,7 +82,11 @@ export function AboutPanel() {
               rel="noopener noreferrer"
               onClick={(e) => {
                 e.preventDefault();
-                void openExternalUrl(GITHUB_REPO_URL);
+                void openExternalUrl(GITHUB_REPO_URL).then((ok) => {
+                  if (!ok) {
+                    messageApi.warning("无法打开外部链接");
+                  }
+                });
               }}
               className="text-indigo-600 hover:underline font-medium"
             >

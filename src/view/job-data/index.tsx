@@ -1203,15 +1203,17 @@ const JobDataPage = ({
 
   const handleExportNextInterviewIcs = useCallback(async () => {
     if (!nextUpcomingInterview) return;
-    const ok = await exportInterviewIcsFile(
-      nextUpcomingInterview.job,
-      nextUpcomingInterview.date,
-      nextUpcomingInterview.note,
-    );
-    if (ok) {
-      messageApi.success("已导出日程文件");
-    } else {
-      messageApi.error("导出日程文件失败");
+    try {
+      const status = await exportInterviewIcsFile(
+        nextUpcomingInterview.job,
+        nextUpcomingInterview.date,
+        nextUpcomingInterview.note,
+      );
+      if (status === "saved") {
+        messageApi.success("已导出日程文件");
+      }
+    } catch (error: unknown) {
+      messageApi.error(error instanceof Error ? error.message : "导出日程文件失败");
     }
   }, [messageApi, nextUpcomingInterview]);
 

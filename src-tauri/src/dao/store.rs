@@ -6,10 +6,11 @@ use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::collections::HashMap;
-use std::fs;
-use std::marker::PhantomData;
+use std::fs::{self, Metadata};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::SystemTime;
 
 /// 批量操作结果
 #[derive(Debug, Default, Clone, Copy)]
@@ -59,16 +60,62 @@ impl Identifiable for ManualReviewRecord {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl FileStamp {
+    fn from_metadata(meta: &Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                modified: meta.modified().ok(),
+                len: meta.len(),
+                dev: meta.dev(),
+                ino: meta.ino(),
+                ctime: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                modified: meta.modified().ok(),
+                len: meta.len(),
+            }
+        }
+    }
+}
+
+struct CachedSnapshot<T> {
+    stamp: FileStamp,
+    items: Arc<Vec<T>>,
+}
+
 /// 通用 JSON 文件存储引擎
 pub struct JsonStore<T> {
     file_path: PathBuf,
     /// Serializes a complete read-modify-write transaction for this store.
     /// Read-only operations intentionally do not take this lock.
     mutation_lock: Mutex<()>,
-    _phantom: PhantomData<T>,
+    /// Typed in-memory read cache validated against file metadata `(mtime, len, inode/ctime)`.
+    cache: RwLock<Option<CachedSnapshot<T>>>,
+    #[cfg(test)]
+    disk_reads: std::sync::atomic::AtomicUsize,
 }
 
-impl<T: Serialize + DeserializeOwned + Identifiable> JsonStore<T> {
+impl<T: Serialize + DeserializeOwned + Identifiable + Clone> JsonStore<T> {
     /// 创建存储实例
     /// `data_dir` 为 app_data_dir，文件将存放在 `{data_dir}/data/{file_name}` 下
     pub fn new(data_dir: &Path, file_name: &str) -> Result<Self> {
@@ -77,33 +124,120 @@ impl<T: Serialize + DeserializeOwned + Identifiable> JsonStore<T> {
         Ok(Self {
             file_path: dir.join(file_name),
             mutation_lock: Mutex::new(()),
-            _phantom: PhantomData,
+            cache: RwLock::new(None),
+            #[cfg(test)]
+            disk_reads: std::sync::atomic::AtomicUsize::new(0),
         })
+    }
+
+    /// 主动清空当前存储实例的内存读缓存
+    pub fn clear_cache(&self) {
+        let mut guard = self
+            .cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn file_path(&self) -> &Path {
+        &self.file_path
+    }
+
+    #[cfg(test)]
+    fn disk_read_count(&self) -> usize {
+        self.disk_reads.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// 读取全部数据
     pub fn load_all(&self) -> Result<Vec<T>> {
-        self.load_all_unlocked()
+        Ok((*self.load_all_arc_unlocked()?).clone())
     }
 
-    fn load_all_unlocked(&self) -> Result<Vec<T>> {
-        if !self.file_path.exists() {
-            return Ok(Vec::new());
+    fn load_all_arc_unlocked(&self) -> Result<Arc<Vec<T>>> {
+        let meta = match fs::metadata(&self.file_path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                self.clear_cache();
+                return Ok(Arc::new(Vec::new()));
+            }
+            Err(err) => return Err(err).with_context(|| "读取数据文件失败"),
+        };
+        let stamp_before = FileStamp::from_metadata(&meta);
+
+        {
+            let guard = self
+                .cache
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(cached) = guard.as_ref() {
+                if cached.stamp == stamp_before {
+                    return Ok(Arc::clone(&cached.items));
+                }
+            }
         }
-        let content = fs::read_to_string(&self.file_path).with_context(|| "读取数据文件失败")?;
-        if content.trim().is_empty() {
-            return Ok(Vec::new());
+
+        #[cfg(test)]
+        self.disk_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+        let content = match fs::read_to_string(&self.file_path) {
+            Ok(content) => content,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                self.clear_cache();
+                return Ok(Arc::new(Vec::new()));
+            }
+            Err(err) => return Err(err).with_context(|| "读取数据文件失败"),
+        };
+        let parsed: Vec<T> = if content.trim().is_empty() {
+            Vec::new()
+        } else {
+            serde_json::from_str(&content).with_context(|| "解析 JSON 数据失败")?
+        };
+        let items = Arc::new(parsed);
+
+        // Only populate cache when metadata remained unchanged across the read,
+        // preventing a concurrent atomic replace from leaving stale data under a newer stamp.
+        if let Ok(meta_after) = fs::metadata(&self.file_path) {
+            if FileStamp::from_metadata(&meta_after) == stamp_before {
+                let mut guard = self
+                    .cache
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                *guard = Some(CachedSnapshot {
+                    stamp: stamp_before,
+                    items: Arc::clone(&items),
+                });
+            }
         }
-        serde_json::from_str(&content).with_context(|| "解析 JSON 数据失败")
+
+        Ok(items)
     }
 
-    /// 写入全部数据
+    /// 写入全部数据（调用方须已依次持有 `storage::read_lock()` 与 `self.mutation_lock`）
     fn save_all_unlocked(&self, items: &[T]) -> Result<()> {
         let _permit = crate::storage::read_lock();
         let content = serde_json::to_string_pretty(items).with_context(|| "序列化数据失败")?;
         crate::storage::atomic::atomic_write(&self.file_path, content.as_bytes())
             .map_err(anyhow::Error::from)
-            .with_context(|| "写入数据文件失败")
+            .with_context(|| "写入数据文件失败")?;
+
+        let mut guard = self
+            .cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match fs::metadata(&self.file_path) {
+            Ok(meta) => {
+                *guard = Some(CachedSnapshot {
+                    stamp: FileStamp::from_metadata(&meta),
+                    items: Arc::new(items.to_vec()),
+                });
+            }
+            Err(_) => {
+                *guard = None;
+            }
+        }
+        Ok(())
     }
 
     /// 新增一条记录
@@ -116,8 +250,8 @@ impl<T: Serialize + DeserializeOwned + Identifiable> JsonStore<T> {
 
     /// 按 ID 查询
     pub fn get_by_id(&self, id: &str) -> Result<Option<T>> {
-        let items = self.load_all()?;
-        Ok(items.into_iter().find(|item| item.id() == id))
+        let items = self.load_all_arc_unlocked()?;
+        Ok(items.iter().find(|item| item.id() == id).cloned())
     }
 
     /// 更新指定 ID 的记录
@@ -148,8 +282,8 @@ impl<T: Serialize + DeserializeOwned + Identifiable> JsonStore<T> {
     where
         F: Fn(&T) -> bool,
     {
-        let items = self.load_all()?;
-        Ok(items.into_iter().filter(predicate).collect())
+        let items = self.load_all_arc_unlocked()?;
+        Ok(items.iter().filter(|item| predicate(item)).cloned().collect())
     }
 
     /// 批量 upsert：一次读、内存合并、一次写
@@ -206,6 +340,7 @@ impl<T: Serialize + DeserializeOwned + Identifiable> JsonStore<T> {
 
     /// 批量写入（覆盖）
     pub fn replace_all(&self, items: Vec<T>) -> Result<()> {
+        let _permit = crate::storage::read_lock();
         let _guard = self
             .mutation_lock
             .lock()
@@ -222,11 +357,12 @@ impl<T: Serialize + DeserializeOwned + Identifiable> JsonStore<T> {
     where
         F: FnOnce(&mut Vec<T>) -> Result<(R, bool)>,
     {
+        let _permit = crate::storage::read_lock();
         let _guard = self
             .mutation_lock
             .lock()
             .map_err(|error| anyhow::anyhow!("获取数据事务锁失败: {error}"))?;
-        let mut items = self.load_all_unlocked()?;
+        let mut items = (*self.load_all_arc_unlocked()?).clone();
         let (result, changed) = mutation(&mut items)?;
         if changed {
             self.save_all_unlocked(&items)?;
@@ -236,7 +372,7 @@ impl<T: Serialize + DeserializeOwned + Identifiable> JsonStore<T> {
 
     /// 统计记录数
     pub fn count(&self) -> Result<usize> {
-        Ok(self.load_all()?.len())
+        Ok(self.load_all_arc_unlocked()?.len())
     }
 }
 
@@ -446,5 +582,93 @@ mod tests {
         }
 
         assert_eq!(store.count().unwrap(), THREADS * 20);
+    }
+
+    #[test]
+    fn cache_hits_avoid_disk_reads_and_writes_update_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = setup(tmp.path());
+
+        // Write populates cache directly after atomic write.
+        store
+            .insert(TestItem {
+                id: "1".into(),
+                name: "Alice".into(),
+            })
+            .unwrap();
+        assert_eq!(store.disk_read_count(), 0);
+
+        // Repeated reads hit in-memory cache with zero disk reads.
+        assert_eq!(store.load_all().unwrap().len(), 1);
+        assert_eq!(store.get_by_id("1").unwrap().unwrap().name, "Alice");
+        assert_eq!(store.count().unwrap(), 1);
+        assert_eq!(store.disk_read_count(), 0);
+
+        // Clearing cache forces exactly one disk read, then hits cache again.
+        store.clear_cache();
+        assert_eq!(store.load_all().unwrap()[0].name, "Alice");
+        assert_eq!(store.disk_read_count(), 1);
+        assert_eq!(store.load_all().unwrap()[0].name, "Alice");
+        assert_eq!(store.disk_read_count(), 1);
+
+        // Subsequent update refreshes cache immediately without extra disk reads.
+        assert!(store
+            .update_by_id(
+                "1",
+                TestItem {
+                    id: "1".into(),
+                    name: "Bob".into(),
+                },
+            )
+            .unwrap());
+        assert_eq!(store.get_by_id("1").unwrap().unwrap().name, "Bob");
+        assert_eq!(store.disk_read_count(), 1);
+    }
+
+    #[test]
+    fn external_modification_and_deletion_invalidate_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = setup(tmp.path());
+
+        store
+            .insert(TestItem {
+                id: "1".into(),
+                name: "Alice".into(),
+            })
+            .unwrap();
+        assert_eq!(store.get_by_id("1").unwrap().unwrap().name, "Alice");
+        assert_eq!(store.disk_read_count(), 0);
+
+        // External write bypassing JsonStore changes metadata (length/mtime/inode).
+        let replacement = vec![
+            TestItem {
+                id: "1".into(),
+                name: "Alice-External".into(),
+            },
+            TestItem {
+                id: "2".into(),
+                name: "Charlie".into(),
+            },
+        ];
+        crate::storage::atomic::atomic_write(
+            store.file_path(),
+            serde_json::to_string_pretty(&replacement).unwrap().as_bytes(),
+        )
+        .unwrap();
+
+        let reloaded = store.load_all().unwrap();
+        assert_eq!(reloaded.len(), 2);
+        assert_eq!(reloaded[0].name, "Alice-External");
+        assert_eq!(reloaded[1].name, "Charlie");
+        assert_eq!(store.disk_read_count(), 1);
+
+        // Next read hits refreshed cache without re-reading disk.
+        assert_eq!(store.count().unwrap(), 2);
+        assert_eq!(store.disk_read_count(), 1);
+
+        // External deletion invalidates cache and returns empty collection.
+        fs::remove_file(store.file_path()).unwrap();
+        assert!(store.load_all().unwrap().is_empty());
+        assert_eq!(store.count().unwrap(), 0);
     }
 }

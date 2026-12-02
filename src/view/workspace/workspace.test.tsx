@@ -25,6 +25,7 @@ import WorkspacePage, {
   requestResumeAuthPausedTask,
   requestStopJobTask,
   resolvePlatformQuotaStatus,
+  resolveSkipChipTarget,
   resolveStepStatus,
   resolveWorkspaceEffectiveStage,
   saveRememberedMode,
@@ -522,6 +523,21 @@ describe("paused_for_auth, quota status, and periodic profile rotation", () => {
       if (command === "resume_auth_paused_task") {
         return { success: true, data: { ...pausedTask, status: "running" }, error: null };
       }
+      if (command === "clear_platform_guard_state") {
+        return {
+          success: true,
+          data: {
+            platform: "boss",
+            watermark_ms: 0,
+            last_scanned: 0,
+            last_updated: 0,
+            last_unread_total: 0,
+            daily_cap_hit_date: null,
+            cooldown_until_ms: null,
+          },
+          error: null,
+        };
+      }
       if (command === "get_readiness_report") {
         return {
           success: true,
@@ -541,18 +557,27 @@ describe("paused_for_auth, quota status, and periodic profile rotation", () => {
 
     render(<WorkspacePage config={createWorkspaceConfig(true)} pendingReviewCount={0} />);
 
-    // Daily-cap inline status pill & multi-city summary rendered
+    // Daily-cap inline status pill, guard reset action & multi-city summary rendered
     await waitFor(() => expect(screen.getByText("已达平台今日上限")).toBeInTheDocument());
+    expect(screen.getByText("BOSS 已达平台今日上限")).toBeInTheDocument();
     expect(screen.getByText("北京 · 上海")).toBeInTheDocument();
 
-    // PausedForAuth pill (shown on platform tab + task card), reason, and actions rendered
+    fireEvent.click(screen.getByRole("button", { name: "解除限制" }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("clear_platform_guard_state", { platform: "boss" }),
+    );
+
+    // PausedForAuth turns Hero CTA directly into 「已扫码，继续运行」 alongside the task card action
     expect(screen.getAllByText("登录已失效").length).toBeGreaterThanOrEqual(2);
     expect(screen.getByText("Cookie 已过期，请重新扫码")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /开始 BOSS/ })).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "重新扫码" }));
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("check_env", { platform: "boss" }));
 
-    fireEvent.click(screen.getByRole("button", { name: "已扫码，继续运行" }));
+    const resumeButtons = screen.getAllByRole("button", { name: "已扫码，继续运行" });
+    expect(resumeButtons.length).toBeGreaterThanOrEqual(2);
+    fireEvent.click(resumeButtons[0]);
     await waitFor(() =>
       expect(invoke).toHaveBeenCalledWith("resume_auth_paused_task", { taskId: "boss-auth-1" }),
     );
@@ -644,9 +669,53 @@ describe("workspace ergonomics, telemetry, and 1-click launch", () => {
       tone: "idle",
       label: "今日 0/40",
     });
+
+    // SyncMetaList surfaces daily cap, cooldown, and sync errors on inactive tabs immediately
+    const now = new Date(2026, 11, 2, 14, 0, 0);
+    const today = formatLocalDateYmd(now);
+    const syncMetas = [
+      {
+        platform: "boss",
+        watermark_ms: 0,
+        last_scanned: 0,
+        last_updated: 0,
+        last_unread_total: 0,
+        daily_cap_hit_date: today,
+        cooldown_until_ms: null,
+      },
+      {
+        platform: "liepin",
+        watermark_ms: 0,
+        last_scanned: 0,
+        last_updated: 0,
+        last_unread_total: 0,
+        daily_cap_hit_date: null,
+        cooldown_until_ms: now.getTime() + 600_000,
+      },
+      {
+        platform: "job51",
+        watermark_ms: 0,
+        last_scanned: 0,
+        last_updated: 0,
+        last_unread_total: 0,
+        last_error: "network timeout",
+      },
+    ];
+    expect(describePlatformTabStatus("boss", [], counts, 40, jobs, syncMetas, now)).toEqual({
+      tone: "warn",
+      label: "今日达上限",
+    });
+    expect(describePlatformTabStatus("liepin", [], counts, 40, jobs, syncMetas, now)).toEqual({
+      tone: "warn",
+      label: "冷却中",
+    });
+    expect(describePlatformTabStatus("51job", [], counts, 40, jobs, syncMetas, now)).toEqual({
+      tone: "warn",
+      label: "同步异常",
+    });
   });
 
-  it("builds non-zero skip breakdown chips with actionable markers", () => {
+  it("builds non-zero skip breakdown chips with actionable markers and accurate targets", () => {
     const chips = buildProgressSkipChips({
       phase: "投递中",
       scanned: 60,
@@ -656,21 +725,55 @@ describe("workspace ergonomics, telemetry, and 1-click launch", () => {
       skip_keyword: 8,
       skip_company: 3,
       skip_inactive: 11,
-      skip_headhunter: 0,
+      skip_headhunter: 2,
       skip_ai: 4,
-      skip_existing: 0,
+      skip_existing: 5,
     });
 
     expect(chips).toEqual([
       { key: "salary", label: "薪资", count: 14, actionable: true },
       { key: "keyword", label: "排除词", count: 8, actionable: true },
       { key: "company", label: "公司限制", count: 3, actionable: true },
-      { key: "inactive", label: "不活跃", count: 11, actionable: false },
-      { key: "ai", label: "AI", count: 4, actionable: false },
+      { key: "inactive", label: "不活跃", count: 11, actionable: true },
+      { key: "headhunter", label: "猎头", count: 2, actionable: true },
+      { key: "ai", label: "AI", count: 4, actionable: true },
+      { key: "existing", label: "已沟通", count: 5, actionable: false },
     ]);
+
+    expect(resolveSkipChipTarget("salary")).toEqual({
+      group: "job",
+      mode: "advanced",
+      jobFilterTab: "guard",
+    });
+    expect(resolveSkipChipTarget("company")).toEqual({
+      group: "job",
+      mode: "advanced",
+      jobFilterTab: "guard",
+    });
+    expect(resolveSkipChipTarget("keyword")).toEqual({
+      group: "job",
+      mode: "advanced",
+      jobFilterTab: "basic",
+    });
+    expect(resolveSkipChipTarget("inactive")).toEqual({
+      group: "job",
+      mode: "advanced",
+      jobFilterTab: "platform",
+    });
+    expect(resolveSkipChipTarget("headhunter")).toEqual({
+      group: "job",
+      mode: "advanced",
+      jobFilterTab: "platform",
+    });
+    expect(resolveSkipChipTarget("ai")).toEqual({
+      group: "job",
+      mode: "advanced",
+      jobFilterTab: "platform",
+    });
+    expect(resolveSkipChipTarget("existing")).toBeNull();
   });
 
-  it("formats nearest upcoming interview hint and ignores past or closed jobs", () => {
+  it("formats nearest upcoming interview hint using canonical parser (relative Chinese dates, notes, year rollover)", () => {
     const now = new Date(2026, 11, 2, 10, 0, 0);
     expect(
       formatNextInterviewHint(
@@ -678,7 +781,7 @@ describe("workspace ergonomics, telemetry, and 1-click launch", () => {
           sampleJob({ id: "boss:past", interview_at: "2026-12-02 09:00" }),
           sampleJob({ id: "boss:rejected", interview_at: "2026-12-02 15:00", pipeline_stage: "rejected" }),
           sampleJob({ id: "boss:later", interview_at: "2026-12-04 10:00", pipeline_stage: "interview_scheduled" }),
-          sampleJob({ id: "boss:tomorrow", interview_at: "2026-12-03 14:30", pipeline_stage: "interview_scheduled" }),
+          sampleJob({ id: "boss:tomorrow", interview_at: "明天 14:30 线上二面", pipeline_stage: "interview_scheduled" }),
         ],
         now,
       ),
@@ -686,10 +789,17 @@ describe("workspace ergonomics, telemetry, and 1-click launch", () => {
 
     expect(
       formatNextInterviewHint(
-        [sampleJob({ id: "boss:today", interview_at: "2026-12-02 16:00" })],
+        [sampleJob({ id: "boss:today", interview_at: "一面 今天 16:00 腾讯会议" })],
         now,
       ),
     ).toBe("下一场 · 今天 16:00");
+
+    expect(
+      formatNextInterviewHint(
+        [sampleJob({ id: "boss:next-year", interview_at: "1月4日 10:00 终面" })],
+        now,
+      ),
+    ).toBe("下一场 · 01-04 10:00");
   });
 
   it("persists remembered launch mode per platform", () => {
@@ -705,11 +815,14 @@ describe("workspace ergonomics, telemetry, and 1-click launch", () => {
   it("renders telemetry chips, supports 1-click launch when ready, and jumps to insights/config", async () => {
     const onOpenConfig = vi.fn();
     const onOpenInsights = vi.fn();
+    const onSelectProfile = vi.fn();
     const tomorrow = new Date(Date.now() + 86_400_000);
     const tomorrowStr = `${tomorrow.getFullYear()}-${String(tomorrow.getMonth() + 1).padStart(2, "0")}-${String(tomorrow.getDate()).padStart(2, "0")} 14:30`;
 
     const runningTask: JobTaskInfo = {
       ...task("boss-live-1", "boss", "running", "2026-12-02T03:00:00Z"),
+      profile_id: "p2",
+      profile_name: "全栈备选",
       progress: {
         phase: "正在投递第 2 页",
         scanned: 64,
@@ -719,8 +832,8 @@ describe("workspace ergonomics, telemetry, and 1-click launch", () => {
         skip_keyword: 8,
         skip_company: 3,
         skip_inactive: 11,
-        skip_headhunter: 0,
-        skip_ai: 0,
+        skip_headhunter: 2,
+        skip_ai: 4,
         skip_existing: 0,
       },
     };
@@ -778,7 +891,9 @@ describe("workspace ergonomics, telemetry, and 1-click launch", () => {
 
     render(
       <WorkspacePage
-        config={createWorkspaceConfig(false)}
+        config={createWorkspaceConfig(true)}
+        activeProfileId="p1"
+        onSelectProfile={onSelectProfile}
         pendingReviewCount={0}
         onOpenConfig={onOpenConfig}
         onOpenInsights={onOpenInsights}
@@ -791,9 +906,22 @@ describe("workspace ergonomics, telemetry, and 1-click launch", () => {
     expect(screen.getByText("已投 18 / 40 · 扫描 64")).toBeInTheDocument();
     expect(screen.getByText("下一场 · 明天 14:30")).toBeInTheDocument();
 
-    // Actionable skip chip navigates to job filter settings
+    // Actionable skip chips sync task.profile_id and route to exact job filter sub-tab
     fireEvent.click(screen.getByRole("button", { name: "薪资 14" }));
-    expect(onOpenConfig).toHaveBeenCalledWith("job");
+    expect(onSelectProfile).toHaveBeenCalledWith("p2");
+    expect(onOpenConfig).toHaveBeenCalledWith("job", "advanced", { jobFilterTab: "guard" });
+
+    fireEvent.click(screen.getByRole("button", { name: "不活跃 11" }));
+    expect(onOpenConfig).toHaveBeenCalledWith("job", "advanced", { jobFilterTab: "platform" });
+
+    fireEvent.click(screen.getByRole("button", { name: "猎头 2" }));
+    expect(onOpenConfig).toHaveBeenCalledWith("job", "advanced", { jobFilterTab: "platform" });
+
+    fireEvent.click(screen.getByRole("button", { name: "AI 4" }));
+    expect(onOpenConfig).toHaveBeenCalledWith("job", "advanced", { jobFilterTab: "platform" });
+
+    fireEvent.click(screen.getByRole("button", { name: "排除词 8" }));
+    expect(onOpenConfig).toHaveBeenCalledWith("job", "advanced", { jobFilterTab: "basic" });
 
     // Clicking reply-rate tile triggers onOpenInsights
     fireEvent.click(screen.getByTitle("查看转化复盘"));
@@ -904,5 +1032,60 @@ describe("workspace ergonomics, telemetry, and 1-click launch", () => {
     fireEvent.click(screen.getByRole("button", { name: /开始 猎聘 · 单轮自动投递/ }));
     await waitFor(() => expect(screen.getByText("启动 猎聘 任务")).toBeInTheDocument());
     expect(invoke).not.toHaveBeenCalledWith("start_job_task", expect.anything());
+  });
+
+  it("refreshes job_sync_status even when externalTasks is provided", async () => {
+    const onRefreshExternalTasks = vi.fn().mockResolvedValue(undefined);
+    let syncCalls = 0;
+
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === "job_list_with_status") {
+        return { success: true, data: [], error: null };
+      }
+      if (command === "job_today_greet_counts") {
+        return { success: true, data: { boss: 0, liepin: 0, job51: 0 }, error: null };
+      }
+      if (command === "job_sync_status") {
+        syncCalls += 1;
+        return { success: true, data: [], error: null };
+      }
+      if (command === "get_readiness_report") {
+        return {
+          success: true,
+          data: { ready: true, platform: "boss", mode: "job_hunting", items: [], summary: [] },
+          error: null,
+        };
+      }
+      if (command === "start_job_task") {
+        return {
+          success: true,
+          data: task("boss-ext-1", "boss", "queued", "2026-12-02T05:00:00Z"),
+          error: null,
+        };
+      }
+      return { success: true, data: null, error: null };
+    });
+
+    render(
+      <WorkspacePage
+        config={createWorkspaceConfig(false)}
+        externalTasks={[]}
+        onRefreshExternalTasks={onRefreshExternalTasks}
+        pendingReviewCount={0}
+      />,
+    );
+
+    await waitFor(() => expect(syncCalls).toBe(1));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith(
+        "get_readiness_report",
+        expect.objectContaining({ platform: "boss", mode: "job_hunting" }),
+      ),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /开始 BOSS · 单轮自动投递/ }));
+
+    await waitFor(() => expect(onRefreshExternalTasks).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(syncCalls).toBeGreaterThanOrEqual(2));
   });
 });

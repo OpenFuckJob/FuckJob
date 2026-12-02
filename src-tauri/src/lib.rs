@@ -53,6 +53,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             command::base::open_external_url,
+            command::base::write_export_text_file,
             command::config::load_app_config,
             command::config::save_app_config,
             command::config::import_app_config,
@@ -73,6 +74,7 @@ pub fn run() {
             command::job::job_sync_status,
             command::job::job_search_overview,
             command::job::job_today_greet_counts,
+            command::job::clear_platform_guard_state,
             command::job::job_update,
             command::job::job_delete,
             command::job::job_batch_delete,
@@ -111,17 +113,22 @@ pub fn run() {
         .expect("error while building tauri application");
 
     app.run(|app_handle, event| {
-        #[cfg(target_os = "macos")]
-        if let tauri::RunEvent::Reopen {
-            has_visible_windows,
-            ..
-        } = event
-        {
-            if !has_visible_windows {
-                tray::show_main_window(app_handle);
+        match event {
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen {
+                has_visible_windows,
+                ..
+            } => {
+                if !has_visible_windows {
+                    tray::show_main_window(app_handle);
+                }
             }
+            tauri::RunEvent::ExitRequested { .. } => {
+                tray::prepare_app_exit();
+            }
+            _ => {}
         }
         #[cfg(not(target_os = "macos"))]
-        let _ = (app_handle, event);
+        let _ = app_handle;
     });
 }

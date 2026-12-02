@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Alert,
   Button,
@@ -163,7 +163,7 @@ function BossActiveThresholdScale({
                         ? "bg-blue-600"
                         : beforeSelected
                           ? "bg-blue-300"
-                          : "bg-slate-200 group-hover:bg-blue-200",
+                          : "bg-[var(--of-border-strong)] group-hover:bg-blue-400/60",
                     ].join(" ")}
                   />
                 </span>
@@ -173,8 +173,8 @@ function BossActiveThresholdScale({
                     selected
                       ? "text-blue-600"
                       : beforeSelected
-                        ? "text-slate-700"
-                        : "text-slate-500 group-hover:text-slate-700",
+                        ? "text-[var(--of-text)]"
+                        : "text-[var(--of-text-muted)] group-hover:text-[var(--of-text)]",
                   ].join(" ")}
                 >
                   {option.label}
@@ -184,7 +184,7 @@ function BossActiveThresholdScale({
           })}
         </div>
       </div>
-      <div className="mt-3 text-xs leading-5 text-slate-500">
+      <div className="mt-3 text-xs leading-5 text-[var(--of-text-muted)]">
         当前阈值 ·{" "}
         <Text strong>
           {bossActiveThresholdOptions[selectedIndex]?.label ?? "本周内"}
@@ -194,8 +194,12 @@ function BossActiveThresholdScale({
   );
 }
 
+export type JobFilterTab = "basic" | "guard" | "platform";
+
 export interface JobFilterConfigSectionProps {
   config: AppRuntimeConfig;
+  initialTab?: JobFilterTab;
+  navigationSeq?: number;
   llmActive: boolean;
   llmConfigured: boolean;
   onOpenLlmConfig: () => void;
@@ -218,6 +222,8 @@ export interface JobFilterConfigSectionProps {
 
 export function JobFilterConfigSection({
   config,
+  initialTab,
+  navigationSeq,
   llmActive,
   llmConfigured,
   onOpenLlmConfig,
@@ -232,9 +238,15 @@ export function JobFilterConfigSection({
   addRules,
   removeRule,
 }: JobFilterConfigSectionProps) {
-  const [jobFilterTab, setJobFilterTab] = useState<
-    "basic" | "guard" | "platform"
-  >("basic");
+  const [jobFilterTab, setJobFilterTab] = useState<JobFilterTab>(
+    initialTab ?? "basic",
+  );
+
+  useEffect(() => {
+    if (initialTab) {
+      setJobFilterTab(initialTab);
+    }
+  }, [initialTab, navigationSeq]);
   const [ruleRequirement, setRuleRequirement] = useState("");
   const [generatingRules, setGeneratingRules] = useState(false);
   const [keywordRequirement, setKeywordRequirement] = useState("");

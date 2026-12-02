@@ -600,6 +600,34 @@ fn is_process_alive(pid: u32) -> bool {
     }
 }
 
+fn terminate_process(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+    }
+}
+
 fn is_cdp_port_active(port: u16) -> bool {
     probe_debug_port(port) == DebugPortProbe::Cdp
 }
@@ -1039,6 +1067,10 @@ fn restore_browser_session(mut browser: ChromiumPage, error: Option<&anyhow::Err
     Ok(())
 }
 
+pub fn active_browser_leases() -> usize {
+    ACTIVE_TASK_BROWSER_LEASES.load(Ordering::Acquire)
+}
+
 pub fn close_browser_session() -> Result<()> {
     let _lifecycle_guard = MANAGED_BROWSER_START_LOCK
         .lock()
@@ -1060,6 +1092,56 @@ pub fn close_browser_session() -> Result<()> {
             };
         }
         BrowserSession::Empty => {}
+    }
+
+    Ok(())
+}
+
+/// 应用退出时的强制浏览器清理：
+/// 1. 关闭当前锚点连接，并通过 CDP `Browser.close` 优雅关闭受管 Chrome；
+/// 2. 若由本应用拉起的受管 Chrome（`pid > 0`）仍存活，再发送终止信号，避免退出后遗留孤儿进程。
+pub fn force_close_browser_session() -> Result<()> {
+    let active_port = ACTIVE_DEBUG_PORT.read().ok().and_then(|guard| *guard);
+    let managed_record = load_managed_browser_record();
+
+    if let Ok(mut session) = BROWSER_SESSION.try_write() {
+        match std::mem::replace(&mut *session, BrowserSession::Empty) {
+            BrowserSession::Ready(mut browser) => {
+                browser.close_browser();
+            }
+            BrowserSession::InUse { .. } => {
+                *session = BrowserSession::InUse {
+                    close_requested: true,
+                };
+            }
+            BrowserSession::Empty => {}
+        }
+    }
+
+    let target_port = active_port.or_else(|| {
+        managed_record
+            .as_ref()
+            .filter(|record| record.pid > 0 && is_process_alive(record.pid))
+            .map(|record| record.port)
+    });
+    if let Some(port) = target_port {
+        if let Ok(client) = connect_browser_cdp(port) {
+            let _ = client.send("Browser.close", None);
+        }
+    }
+
+    if let Some(record) = managed_record.filter(|record| record.pid > 0) {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while is_process_alive(record.pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if is_process_alive(record.pid) {
+            terminate_process(record.pid);
+        }
+    }
+
+    if let Ok(mut guard) = ACTIVE_DEBUG_PORT.write() {
+        *guard = None;
     }
 
     Ok(())

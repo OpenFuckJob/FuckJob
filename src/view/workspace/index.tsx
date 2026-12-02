@@ -76,7 +76,7 @@ import type {
   PlatformSyncMeta,
 } from "../../types/job-detail";
 import { useJobDataRefresh } from "../../hooks/useJobDataRefresh";
-import { useManualReview } from "./manual-review-drawer";
+import { useManualReview } from "../../hooks/useManualReview";
 import {
   DEFAULT_MAX_GREETS_PER_DAY,
   getDefaultJobProfile,
@@ -90,8 +90,9 @@ import {
   type PeriodicDeliveryConfig,
   type ReplyPollingConfig,
 } from "../../types/app-config";
-import type { ConfigViewMode } from "../config";
+import type { ConfigViewMode, JobFilterTab } from "../config";
 import { getCitiesLabel } from "../../lib/constants";
+import { parseInterviewDateTime } from "../../lib/ics";
 import { describeSafetySummary } from "../../lib/safety-presets";
 import PeriodicDeliverySection, {
   canResetPeriodicDelivery,
@@ -270,7 +271,7 @@ export function describePendingReview(
   const urgent = count > 0;
   return {
     value: `${count}`,
-    subtitle: urgent ? "点击查看并接手" : "AI 都自己处理了",
+    subtitle: urgent ? "点击查看并接手" : "暂无待接手会话",
     color: urgent ? "#ef4444" : "#64748b",
     bg: urgent ? "rgba(239,68,68,0.1)" : "rgba(148,163,184,0.1)",
   };
@@ -503,6 +504,8 @@ export function describePlatformTabStatus(
   todayCounts: TodayGreetCounts,
   dailyLimit: number,
   jobs: JobListItem[],
+  syncMetaList: PlatformSyncMeta[] = [],
+  now: Date = new Date(),
 ): PlatformTabStatus {
   const todayUsed =
     platform === "boss"
@@ -525,6 +528,18 @@ export function describePlatformTabStatus(
       return { tone: "idle", label: `排队中 · ${counter}` };
     }
     return { tone: "running", label: `运行中 · ${counter}` };
+  }
+
+  const syncMeta = findPlatformSyncMeta(syncMetaList, platform);
+  const quotaStatus = resolvePlatformQuotaStatus(syncMeta, now);
+  if (quotaStatus?.kind === "daily_cap") {
+    return { tone: "warn", label: "今日达上限" };
+  }
+  if (quotaStatus?.kind === "cooldown") {
+    return { tone: "warn", label: "冷却中" };
+  }
+  if (syncMeta?.last_error?.trim()) {
+    return { tone: "warn", label: "同步异常" };
   }
 
   const unread = jobs.reduce((sum, job) => {
@@ -550,61 +565,39 @@ export function buildProgressSkipChips(progress: TaskProgress): ProgressSkipChip
     { key: "salary", label: "薪资", count: progress.skip_salary, actionable: true },
     { key: "keyword", label: "排除词", count: progress.skip_keyword, actionable: true },
     { key: "company", label: "公司限制", count: progress.skip_company, actionable: true },
-    { key: "inactive", label: "不活跃", count: progress.skip_inactive, actionable: false },
-    { key: "headhunter", label: "猎头", count: progress.skip_headhunter, actionable: false },
-    { key: "ai", label: "AI", count: progress.skip_ai, actionable: false },
+    { key: "inactive", label: "不活跃", count: progress.skip_inactive, actionable: true },
+    { key: "headhunter", label: "猎头", count: progress.skip_headhunter, actionable: true },
+    { key: "ai", label: "AI", count: progress.skip_ai, actionable: true },
     { key: "existing", label: "已沟通", count: progress.skip_existing, actionable: false },
   ];
   return entries.filter((entry) => entry.count > 0);
 }
 
-function parseInterviewDateTime(
-  raw: string,
-  now: Date,
-): { date: Date; hasTime: boolean } | null {
-  const text = raw.trim();
-  if (!text) return null;
-
-  const fullMatch = text.match(
-    /^(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?(?:[T\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?/,
-  );
-  if (fullMatch) {
-    const year = Number(fullMatch[1]);
-    const month = Number(fullMatch[2]);
-    const day = Number(fullMatch[3]);
-    const hasTime = fullMatch[4] !== undefined && fullMatch[5] !== undefined;
-    const hour = hasTime ? Number(fullMatch[4]) : 23;
-    const minute = hasTime ? Number(fullMatch[5]) : 59;
-    const date = new Date(year, month - 1, day, hour, minute, 0, 0);
-    return Number.isNaN(date.getTime()) ? null : { date, hasTime };
+export function resolveSkipChipTarget(
+  key: string,
+): { group: ConfigGroup; mode: ConfigViewMode; jobFilterTab: JobFilterTab } | null {
+  switch (key) {
+    case "salary":
+    case "salary_span":
+    case "company":
+    case "company_cap":
+      return { group: "job", mode: "advanced", jobFilterTab: "guard" };
+    case "keyword":
+      return { group: "job", mode: "advanced", jobFilterTab: "basic" };
+    case "inactive":
+    case "headhunter":
+    case "ai":
+      return { group: "job", mode: "advanced", jobFilterTab: "platform" };
+    default:
+      return null;
   }
-
-  const shortMatch = text.match(
-    /^(\d{1,2})[-/.月](\d{1,2})日?(?:\s+(\d{1,2}):(\d{2}))?/,
-  );
-  if (shortMatch) {
-    const month = Number(shortMatch[1]);
-    const day = Number(shortMatch[2]);
-    const hasTime = shortMatch[3] !== undefined && shortMatch[4] !== undefined;
-    const hour = hasTime ? Number(shortMatch[3]) : 23;
-    const minute = hasTime ? Number(shortMatch[4]) : 59;
-    const date = new Date(now.getFullYear(), month - 1, day, hour, minute, 0, 0);
-    return Number.isNaN(date.getTime()) ? null : { date, hasTime };
-  }
-
-  const fallback = new Date(text);
-  if (!Number.isNaN(fallback.getTime())) {
-    const hasTime = /\d{1,2}:\d{2}/.test(text);
-    return { date: fallback, hasTime };
-  }
-  return null;
 }
 
 export function formatNextInterviewHint(
   jobs: JobListItem[],
   now: Date = new Date(),
 ): string | null {
-  let nearest: { date: Date; hasTime: boolean } | null = null;
+  let nearest: Date | null = null;
   const nowMs = now.getTime();
   for (const job of jobs) {
     if (!job.interview_at?.trim()) continue;
@@ -613,21 +606,21 @@ export function formatNextInterviewHint(
     const parsed = parseInterviewDateTime(job.interview_at, now);
     if (!parsed) continue;
     if (parsed.date.getTime() < nowMs) continue;
-    if (!nearest || parsed.date.getTime() < nearest.date.getTime()) {
-      nearest = parsed;
+    if (!nearest || parsed.date.getTime() < nearest.getTime()) {
+      nearest = parsed.date;
     }
   }
   if (!nearest) return null;
 
   const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
   const startOfTarget = new Date(
-    nearest.date.getFullYear(),
-    nearest.date.getMonth(),
-    nearest.date.getDate(),
+    nearest.getFullYear(),
+    nearest.getMonth(),
+    nearest.getDate(),
   ).getTime();
   const dayDiff = Math.round((startOfTarget - startOfToday) / 86_400_000);
-  const mm = String(nearest.date.getMonth() + 1).padStart(2, "0");
-  const dd = String(nearest.date.getDate()).padStart(2, "0");
+  const mm = String(nearest.getMonth() + 1).padStart(2, "0");
+  const dd = String(nearest.getDate()).padStart(2, "0");
   const dayLabel =
     dayDiff === 0
       ? "今天"
@@ -636,11 +629,8 @@ export function formatNextInterviewHint(
         : dayDiff === 2
           ? "后天"
           : `${mm}-${dd}`;
-  if (!nearest.hasTime) {
-    return `下一场 · ${dayLabel}`;
-  }
-  const hh = String(nearest.date.getHours()).padStart(2, "0");
-  const min = String(nearest.date.getMinutes()).padStart(2, "0");
+  const hh = String(nearest.getHours()).padStart(2, "0");
+  const min = String(nearest.getMinutes()).padStart(2, "0");
   return `下一场 · ${dayLabel} ${hh}:${min}`;
 }
 
@@ -661,7 +651,11 @@ export interface WorkspacePageProps {
   ) => void;
   onNavigate?: (tab: "job-data") => void;
   onOpenInsights?: () => void;
-  onOpenConfig?: (group: ConfigGroup, mode?: ConfigViewMode) => void;
+  onOpenConfig?: (
+    group: ConfigGroup,
+    mode?: ConfigViewMode,
+    options?: { jobFilterTab?: JobFilterTab },
+  ) => void;
   onOpenConversation?: (jobId: string) => void;
   pendingReviewCount?: number;
   onOpenManualReview?: () => void;
@@ -742,6 +736,8 @@ const WorkspacePage = ({
     Partial<Record<PlatformKind, boolean>>
   >({});
   const [resumingTaskIds, setResumingTaskIds] = useState<Record<string, boolean>>({});
+  const [clearingGuardPlatform, setClearingGuardPlatform] = useState<PlatformKind | null>(null);
+  const [readinessRefreshSeq, setReadinessRefreshSeq] = useState(0);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [queueFilter, setQueueFilter] = useState<QueueFilter>("all");
   const [jobs, setJobs] = useState<JobListItem[]>([]);
@@ -806,14 +802,29 @@ const WorkspacePage = ({
     }
   }, [loadJobs, tasks]);
 
-  const refreshTaskStatus = useCallback((): Promise<void> => {
-    if (usesExternalTasks) {
-      return onRefreshExternalTasks ? onRefreshExternalTasks() : Promise.resolve();
+  const refreshSyncStatus = useCallback(async () => {
+    try {
+      const syncResult = await invoke<CommandResult<PlatformSyncMeta[]>>("job_sync_status");
+      if (syncResult?.success && syncResult.data) {
+        setSyncMetaList(syncResult.data);
+      }
+    } catch {
+      // ignore transient errors
     }
+  }, []);
+
+  const refreshTaskStatus = useCallback((): Promise<void> => {
     if (taskRefreshPromiseRef.current) return taskRefreshPromiseRef.current;
 
     const request = (async () => {
       try {
+        if (usesExternalTasks) {
+          await Promise.all([
+            onRefreshExternalTasks ? onRefreshExternalTasks() : Promise.resolve(),
+            refreshSyncStatus(),
+          ]);
+          return;
+        }
         const [result, syncResult] = await Promise.all([
           invoke<CommandResult<JobTaskOverview>>("get_job_task_status"),
           invoke<CommandResult<PlatformSyncMeta[]>>("job_sync_status").catch(() => null),
@@ -836,7 +847,7 @@ const WorkspacePage = ({
       }
     });
     return request;
-  }, [onRefreshExternalTasks, usesExternalTasks]);
+  }, [onRefreshExternalTasks, refreshSyncStatus, usesExternalTasks]);
 
   const refreshLog = useCallback(async () => {
     try {
@@ -854,9 +865,19 @@ const WorkspacePage = ({
   }, [loadJobs]);
 
   useEffect(() => {
-    if (usesExternalTasks) return;
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    if (usesExternalTasks) {
+      const pollSync = async () => {
+        await refreshSyncStatus();
+        if (!disposed) timer = setTimeout(() => void pollSync(), 4000);
+      };
+      timer = setTimeout(() => void pollSync(), 4000);
+      return () => {
+        disposed = true;
+        if (timer) clearTimeout(timer);
+      };
+    }
     const poll = async () => {
       await refreshTaskStatus();
       if (!disposed) timer = setTimeout(() => void poll(), 2000);
@@ -866,7 +887,7 @@ const WorkspacePage = ({
       disposed = true;
       if (timer) clearTimeout(timer);
     };
-  }, [refreshTaskStatus, usesExternalTasks]);
+  }, [refreshSyncStatus, refreshTaskStatus, usesExternalTasks]);
 
   useEffect(() => {
     if (logCollapsed) return;
@@ -906,7 +927,7 @@ const WorkspacePage = ({
     return () => {
       stale = true;
     };
-  }, [activeProfile.id, config, currentRememberedMode, platform]);
+  }, [activeProfile.id, config, currentRememberedMode, platform, readinessRefreshSeq]);
 
   useEffect(() => {
     if (!startModalOpen) {
@@ -1146,6 +1167,52 @@ const WorkspacePage = ({
     [messageApi, refreshTaskStatus],
   );
 
+  const handleClearPlatformGuard = useCallback(
+    async (targetPlatform: PlatformKind, kind: "daily_cap" | "cooldown") => {
+      setClearingGuardPlatform(targetPlatform);
+      try {
+        const result = await invoke<CommandResult<PlatformSyncMeta>>(
+          "clear_platform_guard_state",
+          { platform: targetPlatform },
+        );
+        if (!result.success) {
+          messageApi.error(commandErrorMessage(result.error, "解除失败"));
+          return;
+        }
+        if (result.data) {
+          const updatedMeta = result.data;
+          setSyncMetaList((prev) => {
+            const exists = prev.some(
+              (item) =>
+                item.platform === updatedMeta.platform ||
+                item.platform === targetPlatform ||
+                (targetPlatform === "51job" && item.platform === "job51"),
+            );
+            return exists
+              ? prev.map((item) =>
+                  item.platform === updatedMeta.platform ||
+                  item.platform === targetPlatform ||
+                  (targetPlatform === "51job" && item.platform === "job51")
+                    ? updatedMeta
+                    : item,
+                )
+              : [...prev, updatedMeta];
+          });
+        }
+        await refreshSyncStatus();
+        setReadinessRefreshSeq((seq) => seq + 1);
+        messageApi.success(kind === "daily_cap" ? "已解除今日限制" : "已解除风控冷却");
+      } catch (error: unknown) {
+        messageApi.error(error instanceof Error ? error.message : "解除失败");
+      } finally {
+        setClearingGuardPlatform((current) =>
+          current === targetPlatform ? null : current,
+        );
+      }
+    },
+    [messageApi, refreshSyncStatus],
+  );
+
   const handleCopyLog = useCallback(() => {
     if (!logContent) return;
     void navigator.clipboard.writeText(filterTaskLogContent(logContent, selectedTaskId));
@@ -1163,10 +1230,16 @@ const WorkspacePage = ({
   );
   const currentPlatformMeta = PLATFORM_META[platform];
   const currentEnvironment = environmentStates[platform];
+  const currentPlatformActiveTask = getActiveTaskForPlatform(tasks, platform);
+  const currentPlatformPausedAuthTask =
+    currentPlatformActiveTask?.status === "paused_for_auth"
+      ? currentPlatformActiveTask
+      : null;
   const currentPlatformHasRunningTask = activeTasks.some(
     (task) => task.platform === platform && task.status !== "paused_for_auth",
   );
   const currentStartPending = pendingStartPlatforms[platform] === true;
+  const heroLaunchLabel = `开始 ${currentPlatformMeta.shortLabel} · ${getFlowModeLabel(currentRememberedMode)}`;
   const currentStepIndex = currentEnvironment.result
     ? getStepIndex(currentEnvironment.result.current_step)
     : 0;
@@ -1497,6 +1570,7 @@ const WorkspacePage = ({
                   todayCounts,
                   dailyLimit,
                   jobs,
+                  syncMetaList,
                 );
                 return (
                   <button
@@ -1698,7 +1772,7 @@ const WorkspacePage = ({
                     style={{ marginTop: 10 }}
                     type="warning"
                     showIcon
-                    message={currentEnvironment.message}
+                    title={currentEnvironment.message}
                   />
                 )}
                 {currentEnvironment.result?.message && !currentEnvironment.message && (
@@ -1727,42 +1801,80 @@ const WorkspacePage = ({
               </div>
             )}
 
+            {/* Daily-cap / cooldown guard banner with manual override */}
+            {quotaStatus && (
+              <Alert
+                type={quotaStatus.kind === "daily_cap" ? "error" : "warning"}
+                showIcon
+                title={`${currentPlatformMeta.shortLabel} ${quotaStatus.label}`}
+                action={
+                  <Button
+                    size="small"
+                    loading={clearingGuardPlatform === platform}
+                    onClick={() => void handleClearPlatformGuard(platform, quotaStatus.kind)}
+                  >
+                    {quotaStatus.kind === "daily_cap" ? "解除限制" : "解除冷却"}
+                  </Button>
+                }
+              />
+            )}
+
             {/* Primary + secondary CTA buttons */}
             <div style={{ marginTop: "auto", display: "flex", flexDirection: "column", gap: 10 }}>
-              <div className="ws-hero-split">
+              {currentPlatformPausedAuthTask ? (
                 <Button
                   type="primary"
                   size="large"
-                  className="ws-hero-cta ws-hero-cta-main"
+                  block
+                  className="ws-hero-cta"
                   icon={<IconPlaySolid size={15} />}
-                  loading={currentStartPending}
-                  disabled={currentStartPending}
+                  loading={resumingTaskIds[currentPlatformPausedAuthTask.task_id] === true}
                   style={{
-                    backgroundColor: currentPlatformMeta.accent,
-                    borderColor: currentPlatformMeta.accent,
+                    backgroundColor: "#d97706",
+                    borderColor: "#d97706",
                   }}
-                  onClick={() => void handleQuickLaunch()}
+                  onClick={() =>
+                    void handleResumeAuthTask(currentPlatformPausedAuthTask.task_id)
+                  }
                 >
-                  {currentStartPending
-                    ? "正在启动..."
-                    : `开始 ${currentPlatformMeta.shortLabel} · ${getFlowModeLabel(currentRememberedMode)}`}
+                  {resumingTaskIds[currentPlatformPausedAuthTask.task_id]
+                    ? "正在恢复..."
+                    : "已扫码，继续运行"}
                 </Button>
-                <Button
-                  type="primary"
-                  size="large"
-                  className="ws-hero-cta ws-hero-cta-more"
-                  aria-label="更多模式"
-                  title="切换启动模式或调整参数"
-                  disabled={currentStartPending}
-                  style={{
-                    backgroundColor: currentPlatformMeta.accent,
-                    borderColor: currentPlatformMeta.accent,
-                  }}
-                  onClick={() => openStartModal(platform, currentRememberedMode)}
-                >
-                  ▾
-                </Button>
-              </div>
+              ) : (
+                <div className="ws-hero-split">
+                  <Button
+                    type="primary"
+                    size="large"
+                    className="ws-hero-cta ws-hero-cta-main"
+                    icon={<IconPlaySolid size={15} />}
+                    loading={currentStartPending}
+                    disabled={currentStartPending}
+                    style={{
+                      backgroundColor: currentPlatformMeta.accent,
+                      borderColor: currentPlatformMeta.accent,
+                    }}
+                    onClick={() => void handleQuickLaunch()}
+                  >
+                    {currentStartPending ? "正在启动..." : heroLaunchLabel}
+                  </Button>
+                  <Button
+                    type="primary"
+                    size="large"
+                    className="ws-hero-cta ws-hero-cta-more"
+                    aria-label="更多模式"
+                    title="切换启动模式或调整参数"
+                    disabled={currentStartPending}
+                    style={{
+                      backgroundColor: currentPlatformMeta.accent,
+                      borderColor: currentPlatformMeta.accent,
+                    }}
+                    onClick={() => openStartModal(platform, currentRememberedMode)}
+                  >
+                    ▾
+                  </Button>
+                </div>
+              )}
 
               <div
                 className="ws-secondary-actions"
@@ -1854,7 +1966,8 @@ const WorkspacePage = ({
                 {queueTasks.length === 0 ? "当前没有运行中的任务" : "该平台暂无任务记录"}
               </Typography.Text>
               <Typography.Text type="secondary" style={{ fontSize: 12, maxWidth: 270 }}>
-                确认左侧 3 盏准备灯后，点击「开始自动投递」即可按安全节奏试跑一轮。
+                确认左侧 3 盏准备灯后，点击「
+                {currentPlatformPausedAuthTask ? "已扫码，继续运行" : heroLaunchLabel}」即可启动。
               </Typography.Text>
             </div>
           ) : (
@@ -1977,8 +2090,9 @@ const WorkspacePage = ({
                               onClick={(event) => event.stopPropagation()}
                             >
                               <span className="ws-telemetry-skip-label">跳过</span>
-                              {skipChips.map((chip) =>
-                                chip.actionable && onOpenConfig ? (
+                              {skipChips.map((chip) => {
+                                const target = resolveSkipChipTarget(chip.key);
+                                return chip.actionable && target && onOpenConfig ? (
                                   <button
                                     key={chip.key}
                                     type="button"
@@ -1986,7 +2100,17 @@ const WorkspacePage = ({
                                     title="调整筛选条件"
                                     onClick={(event) => {
                                       event.stopPropagation();
-                                      onOpenConfig("job");
+                                      if (
+                                        task.profile_id &&
+                                        getJobProfiles(config).some(
+                                          (profile) => profile.id === task.profile_id,
+                                        )
+                                      ) {
+                                        setSelectedProfileId(task.profile_id);
+                                      }
+                                      onOpenConfig(target.group, target.mode, {
+                                        jobFilterTab: target.jobFilterTab,
+                                      });
                                     }}
                                   >
                                     {chip.label} {chip.count}
@@ -1995,8 +2119,8 @@ const WorkspacePage = ({
                                   <span key={chip.key} className="ws-skip-chip">
                                     {chip.label} {chip.count}
                                   </span>
-                                ),
-                              )}
+                                );
+                              })}
                             </div>
                           )}
                         </div>
@@ -2167,7 +2291,7 @@ const WorkspacePage = ({
                   padding: "9px 12px",
                   borderRadius: 8,
                   cursor: "pointer",
-                  background: selected ? "rgba(22, 119, 255, 0.08)" : undefined,
+                  background: selected ? "var(--of-accent-soft)" : undefined,
                 }}
               >
                 <Radio value={option.key}>
@@ -2222,7 +2346,7 @@ const WorkspacePage = ({
                     key={item.key}
                     type={item.level === "blocked" ? "error" : "warning"}
                     showIcon
-                    message={`${item.label}：${item.message}`}
+                    title={`${item.label}：${item.message}`}
                     action={
                       item.config_group && onOpenConfig ? (
                         <Button
@@ -2277,7 +2401,7 @@ const WorkspacePage = ({
           type="info"
           showIcon
           style={{ marginBottom: 16 }}
-          message="这里的改动仅作用于本次任务"
+          title="这里的改动仅作用于本次任务"
           description="如需永久修改默认防封档位或每日上限，请前往「求职设置」。"
         />
         <PeriodicDeliverySection

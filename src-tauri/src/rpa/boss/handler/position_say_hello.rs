@@ -1687,7 +1687,7 @@ fn extract_job_id(url: &str) -> Option<&str> {
 }
 
 fn greet_mode_label(config: &AppRuntimeConfig) -> String {
-    if config.greet_config.enable_llm && config.llm_active() {
+    if config.greet_config.llm_resource_ready() && config.llm_active() {
         "llm".to_string()
     } else {
         "static".to_string()
@@ -2106,12 +2106,13 @@ async fn handle_greet_on_work_tab(
     // 已显示成功提示但站点没有跳转聊天页时，默认招呼已经真实发出；不能误判为失败。
     if greet_success_seen {
         logger::info("站点已确认向 BOSS 发送消息，未跳转聊天页，当前岗位视为建联成功")?;
-        save_job_detail(
+        let saved = save_job_detail(
             &greet_job.platform_job_id,
             &greet_job,
             &config,
             Some(active_query),
         );
+        auto_analysis::schedule(&saved, AnalysisTrigger::GreetSent, &config);
         return Ok(true);
     }
 
@@ -3052,5 +3053,27 @@ mod tests {
         let detail = build_job_detail("job-xyz", &job, &config, Some("Rust 工程师"));
         assert_eq!(detail.search_query.as_deref(), Some("Rust 工程师"));
         assert_eq!(detail.greet_mode.as_deref(), Some("static"));
+
+        // 即使启用 enable_llm 且配置了模型，只要缺少提示词或未启用 LLM 槽位，仍应归因为 static
+        config.llm_config = Some(crate::config::LlmConfig {
+            provider: crate::config::LlmProviderPreset::DeepSeek,
+            base_url: "https://api.deepseek.com".to_string(),
+            model: "deepseek-chat".to_string(),
+            insecure: false,
+        });
+        config.greet_config.enable_llm = true;
+        config.greet_config.reply_prompt = Some("生成开场白".to_string());
+        config.greet_config.default_template = vec![crate::config::GreetResource {
+            enabled: false,
+            resource_type: crate::config::ReplayResourceType::LLM,
+            content: String::new(),
+        }];
+        assert_eq!(greet_mode_label(&config), "static");
+
+        config.greet_config.default_template[0].enabled = true;
+        assert_eq!(greet_mode_label(&config), "llm");
+
+        config.greet_config.reply_prompt = Some("   ".to_string());
+        assert_eq!(greet_mode_label(&config), "static");
     }
 }

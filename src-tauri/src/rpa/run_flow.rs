@@ -537,7 +537,9 @@ pub async fn execute_rpa_flow_with_rotation(
     config: &AppRuntimeConfig,
     rotation_configs: &[AppRuntimeConfig],
 ) -> Result<(), anyhow::Error> {
-    if has_managed_job_task_context() && !mode.is_long_running() {
+    if has_managed_job_task_context()
+        && matches!(mode, FlowMode::ReplyUnread | FlowMode::SyncChatHistory)
+    {
         let config = config.clone();
         return crate::browser::with_task_browser(|connection, main_tab| {
             Box::pin(async move {
@@ -549,21 +551,7 @@ pub async fn execute_rpa_flow_with_rotation(
     }
 
     match mode {
-        FlowMode::JobHunting => {
-            let daily_limit = config.periodic_delivery_config.max_greets_per_day;
-            let today_count = crate::dao::job_detail_dao::count_today_for_platform(platform.as_str())
-                .unwrap_or(0);
-            let Some(budget) = RoundBudget::for_single_round(daily_limit, today_count) else {
-                logger::info(format!(
-                    "今日 {} 已建联 {} 条，已达每日安全上限 {} 条，本次单轮投递跳过（可在「运行与防封」调整每日上限）",
-                    platform.as_str(),
-                    today_count,
-                    daily_limit
-                ))?;
-                return Ok(());
-            };
-            execute_job_hunting(platform, config, budget).await
-        }
+        FlowMode::JobHunting => run_single_round_job_hunting(platform, config).await,
         FlowMode::ReplyUnread => {
             execute_reply_unread(platform, config).await?;
             Ok(())
@@ -608,25 +596,9 @@ pub async fn execute_rpa_flow_with_browser(
 ) -> Result<(), anyhow::Error> {
     match mode {
         FlowMode::JobHunting => {
-            let daily_limit = config.periodic_delivery_config.max_greets_per_day;
-            let today_count = crate::dao::job_detail_dao::count_today_for_platform(platform.as_str())
-                .unwrap_or(0);
-            let Some(budget) = RoundBudget::for_single_round(daily_limit, today_count) else {
-                logger::info(format!(
-                    "今日 {} 已建联 {} 条，已达每日安全上限 {} 条，本次单轮投递跳过（可在「运行与防封」调整每日上限）",
-                    platform.as_str(),
-                    today_count,
-                    daily_limit
-                ))?;
-                return Ok(());
-            };
-            execute_job_hunting_on_page(
-                connection,
-                main_tab,
-                platform,
-                config,
-                budget,
-            )
+            run_single_round_job_hunting_with(platform, config, |budget| async move {
+                execute_job_hunting_on_page(connection, main_tab, platform, config, budget).await
+            })
             .await
         }
         FlowMode::ReplyUnread => execute_reply_unread_on_page(main_tab, platform, config).await,
@@ -657,6 +629,147 @@ pub async fn execute_rpa_flow_with_browser(
         }
         FlowMode::PollingReply => {
             polling_reply(&ReplyTarget::NewTab(platform), config).await
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SingleRoundErrorAction {
+    PlatformDailyCap,
+    AuthExpired,
+    SoftRiskCooldown,
+    Other,
+}
+
+fn classify_single_round_error(error_text: &str) -> SingleRoundErrorAction {
+    if is_platform_daily_cap_error(error_text) {
+        SingleRoundErrorAction::PlatformDailyCap
+    } else if is_auth_expired_error(error_text) {
+        SingleRoundErrorAction::AuthExpired
+    } else if is_soft_risk_cooldown_error(error_text) {
+        SingleRoundErrorAction::SoftRiskCooldown
+    } else {
+        SingleRoundErrorAction::Other
+    }
+}
+
+async fn run_single_round_job_hunting(
+    platform: PlatformKind,
+    config: &AppRuntimeConfig,
+) -> Result<(), anyhow::Error> {
+    run_single_round_job_hunting_with(platform, config, |budget| async move {
+        execute_job_hunting(platform, config, budget).await
+    })
+    .await
+}
+
+async fn run_single_round_job_hunting_with<F, Fut>(
+    platform: PlatformKind,
+    config: &AppRuntimeConfig,
+    mut run_once: F,
+) -> Result<(), anyhow::Error>
+where
+    F: FnMut(RoundBudget) -> Fut,
+    Fut: std::future::Future<Output = Result<(), anyhow::Error>>,
+{
+    let platform_str = platform.as_str();
+    loop {
+        if is_job_task_stop_requested() {
+            logger::info("单轮求职任务已结束")?;
+            return Ok(());
+        }
+
+        // 1. 平台每日沟通/投递上限跨日冻结检查（与周期投递统一）
+        if crate::dao::sync_state_dao::is_daily_cap_hit_today(platform_str) {
+            logger::warning(format!(
+                "{platform_str} 今日已触发平台每日沟通/投递上限，本次单轮投递已跳过（次日自动恢复，或可在工作台手动解除保护状态）"
+            ))?;
+            crate::task::set_current_task_phase("今日平台上限已达 · 已跳过");
+            return Ok(());
+        }
+
+        // 2. 软风控冷却期检查（如 code=37 触发的 2 小时冷却）
+        if let Some(until_ms) = crate::dao::sync_state_dao::active_cooldown_until_ms(platform_str) {
+            let cooldown_until = local_datetime_from_millis(until_ms).unwrap_or_else(|| {
+                Local::now() + chrono::Duration::seconds(SOFT_RISK_COOLDOWN_SECS)
+            });
+            logger::warning(format!(
+                "{platform_str} 正处于风控冷却期至 {}，本次单轮投递已跳过（冷却结束后自动恢复，或可手动解除保护状态）",
+                cooldown_until.format("%m-%d %H:%M")
+            ))?;
+            crate::task::set_current_task_phase(format!(
+                "风控冷却中 · {}",
+                cooldown_until.format("%H:%M")
+            ));
+            return Ok(());
+        }
+
+        // 3. 本地每日安全上限检查
+        let daily_limit = config.periodic_delivery_config.max_greets_per_day;
+        let today_count =
+            crate::dao::job_detail_dao::count_today_for_platform(platform_str).unwrap_or(0);
+        let Some(budget) = RoundBudget::for_single_round(daily_limit, today_count) else {
+            logger::info(format!(
+                "今日 {} 已建联 {} 条，已达每日安全上限 {} 条，本次单轮投递跳过（可在「运行与防封」调整每日上限）",
+                platform_str, today_count, daily_limit
+            ))?;
+            crate::task::set_current_task_phase("已达今日上限 · 已跳过");
+            return Ok(());
+        };
+
+        match run_once(budget).await {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                let error_text = format!("{error:#}");
+                match classify_single_round_error(&error_text) {
+                    SingleRoundErrorAction::PlatformDailyCap => {
+                        let today = Local::now().format("%Y-%m-%d").to_string();
+                        let _ = crate::dao::sync_state_dao::mark_daily_cap_hit(platform_str, &today);
+                        logger::warning(format!(
+                            "{platform_str} 触发平台每日沟通/投递上限，已记录今日冻结标记：{error_text}"
+                        ))?;
+                        return Err(error);
+                    }
+                    SingleRoundErrorAction::AuthExpired => {
+                        logger::warning(format!(
+                            "检测到登录态失效，单轮求职已暂停等待人工重新登录：{error_text}"
+                        ))?;
+                        if !crate::notification::risk_alert_sent_recently(Duration::from_secs(5)) {
+                            crate::notification::notify_current(
+                                crate::notification::NotificationEvent::RiskAlert,
+                                format!(
+                                    "{platform_str} 单轮求职检测到登录态失效，已暂停等待重新登录"
+                                ),
+                                error_text.clone(),
+                            );
+                        }
+                        if current_job_task_id().is_some() {
+                            crate::task::pause_current_for_auth(error_text);
+                            if !crate::task::wait_while_current_auth_paused() {
+                                logger::info("单轮求职任务已结束")?;
+                                return Ok(());
+                            }
+                            logger::info("检测到人工恢复指令，继续执行单轮求职")?;
+                            continue;
+                        }
+                        return Err(error.context("检测到登录态失效，单轮求职已中止"));
+                    }
+                    SingleRoundErrorAction::SoftRiskCooldown => {
+                        let cooldown_until =
+                            Local::now() + chrono::Duration::seconds(SOFT_RISK_COOLDOWN_SECS);
+                        let _ = crate::dao::sync_state_dao::set_cooldown_until(
+                            platform_str,
+                            cooldown_until.timestamp_millis(),
+                        );
+                        logger::warning(format!(
+                            "{platform_str} 触发风控限制（code=37），已记录 2 小时冷却至 {}：{error_text}",
+                            cooldown_until.format("%m-%d %H:%M")
+                        ))?;
+                        return Err(error);
+                    }
+                    SingleRoundErrorAction::Other => return Err(error),
+                }
+            }
         }
     }
 }
@@ -744,14 +857,32 @@ pub(crate) fn is_platform_daily_cap_error(error_text: &str) -> bool {
 /// 判断错误文本是否属于登录态失效（应暂停任务等待用户重新登录后手动恢复）。
 pub(crate) fn is_auth_expired_error(error_text: &str) -> bool {
     let lower = error_text.to_ascii_lowercase();
+    // 沟通页冷加载超时文案带有“页面可能未登录或未加载完成”诊断提示，不是确凿的登录失效信号
+    const LOAD_TIMEOUT_EXCLUSIONS: &[&str] = &[
+        "可能未登录或未加载完成",
+        "等待会话列表加载超时",
+        "等待会话分类标签超时",
+    ];
+    if LOAD_TIMEOUT_EXCLUSIONS
+        .iter()
+        .any(|pattern| lower.contains(pattern))
+    {
+        return false;
+    }
     const KEYWORDS: &[&str] = &[
         "登录态已失效",
+        "登录态失效",
         "登录已失效",
         "需要重新扫码",
+        "未检测到登录",
         "未登录",
         "重新登录",
+        "请确认已登录",
+        "请先确认已登录",
         "停留在猎聘登录入口",
         "要求处理：login",
+        "投递中断：login",
+        "需要处理\"login\"",
     ];
     KEYWORDS.iter().any(|keyword| lower.contains(keyword))
 }
@@ -766,6 +897,9 @@ fn local_datetime_from_millis(ts_ms: i64) -> Option<DateTime<Local>> {
 
 /// 判断错误文本是否属于需要立即告警（并在周期投递中立即熔断）的风控、安全验证或登录失效异常。
 pub(crate) fn is_fatal_risk_or_auth_error(error_text: &str) -> bool {
+    if is_auth_expired_error(error_text) {
+        return true;
+    }
     let lower = error_text.to_ascii_lowercase();
     const KEYWORDS: &[&str] = &[
         "code=37",
@@ -776,12 +910,6 @@ pub(crate) fn is_fatal_risk_or_auth_error(error_text: &str) -> bool {
         "人机验证",
         "访问验证",
         "验证码",
-        "登录态已失效",
-        "登录已失效",
-        "需要重新扫码",
-        "未登录",
-        "重新登录",
-        "停留在猎聘登录入口",
         "captcha",
     ];
     KEYWORDS.iter().any(|keyword| lower.contains(keyword))
@@ -958,6 +1086,47 @@ impl PeriodicTarget {
     }
 }
 
+fn resolve_periodic_rotation_configs(
+    config: &AppRuntimeConfig,
+    plan: &PeriodicPlan,
+    rotation_configs: &[AppRuntimeConfig],
+) -> Vec<AppRuntimeConfig> {
+    if !rotation_configs.is_empty() {
+        return rotation_configs.to_vec();
+    }
+    if !plan.profile_ids.is_empty() {
+        let mut resolved: Vec<AppRuntimeConfig> = plan
+            .profile_ids
+            .iter()
+            .filter_map(|pid| {
+                crate::config::resolve_job_profile(config, Some(pid.as_str()))
+                    .ok()
+                    .map(|resolved| resolved.config)
+            })
+            .collect();
+        if let Some(active) = config.active_job_profile.as_ref() {
+            if let Some(pos) = resolved.iter().position(|cfg| {
+                cfg.active_job_profile
+                    .as_ref()
+                    .is_some_and(|item| item.id == active.id)
+            }) {
+                let first = resolved.remove(pos);
+                resolved.insert(0, first);
+            } else {
+                resolved.insert(0, config.clone());
+            }
+        }
+        if !resolved.is_empty() {
+            return resolved;
+        }
+    }
+    vec![config.clone()]
+}
+
+fn local_daily_cap_freeze_until(plan: &PeriodicPlan, now: DateTime<Local>) -> DateTime<Local> {
+    schedule::next_day_first_window_start(plan, now)
+}
+
 /// 周期投递主循环。
 ///
 /// 每次转到循环顶部都重新问一遍计划「现在该干嘛」，而不是自己记状态：任务可能
@@ -969,26 +1138,7 @@ async fn periodic_job_hunting(
     rotation_configs: &[AppRuntimeConfig],
 ) -> Result<(), anyhow::Error> {
     let base_budget = RoundBudget::from_plan(plan);
-    let effective_rotation: Vec<AppRuntimeConfig> = if !rotation_configs.is_empty() {
-        rotation_configs.to_vec()
-    } else if !plan.profile_ids.is_empty() {
-        let resolved: Vec<AppRuntimeConfig> = plan
-            .profile_ids
-            .iter()
-            .filter_map(|pid| {
-                crate::config::resolve_job_profile(config, Some(pid.as_str()))
-                    .ok()
-                    .map(|resolved| resolved.config)
-            })
-            .collect();
-        if resolved.is_empty() {
-            vec![config.clone()]
-        } else {
-            resolved
-        }
-    } else {
-        vec![config.clone()]
-    };
+    let effective_rotation = resolve_periodic_rotation_configs(config, plan, rotation_configs);
     let platform_str = target.platform().as_str();
     let mut consecutive_failures = 0u32;
     // 时段外每轮都播报一次「暂停中」会把日志刷满，只在刚进入暂停时说一次
@@ -1096,21 +1246,17 @@ async fn periodic_job_hunting(
                     None => base_budget,
                 };
                 let Some(budget) = shaped_budget.clamp_to_daily_limit(daily_limit, today_count) else {
+                    let next_day_at = local_daily_cap_freeze_until(plan, Local::now());
                     logger::info(format!(
-                        "今日已建联 {} 条，已达每日安全上限 {} 条，本轮暂停投递，等待期间继续处理未读消息",
-                        today_count, daily_limit
+                        "今日已建联 {} 条，已达每日安全上限 {} 条，冻结投递至 {}（等待期间继续处理未读消息）",
+                        today_count,
+                        daily_limit,
+                        next_day_at.format("%m-%d %H:%M")
                     ))?;
-                    let interval = match persona.as_ref() {
-                        Some(persona) => {
-                            persona.shape_interval_minutes(plan.interval_minutes, humanize::roll())
-                        }
-                        None => plan.interval_minutes,
-                    };
-                    let next_at = schedule::next_delivery_at_after(plan, Local::now(), interval);
                     if !idle_until(
                         target,
                         &round_config,
-                        next_at,
+                        next_day_at,
                         "已达今日上限 · 仅盯回复",
                     )
                     .await?
@@ -1834,15 +1980,115 @@ mod tests {
 
     #[test]
     fn detects_auth_expired_errors() {
+        // 真实登录失效信号
         assert!(is_auth_expired_error("BOSS 登录态已失效"));
+        assert!(is_auth_expired_error("BOSS 岗位列表接口返回异常（code=1：登录态失效）"));
         assert!(is_auth_expired_error("账号登录已失效，请重试"));
         assert!(is_auth_expired_error("需要重新扫码验证身份"));
         assert!(is_auth_expired_error("当前页面未登录"));
+        assert!(is_auth_expired_error("未检测到登录信息"));
         assert!(is_auth_expired_error("请重新登录账号"));
         assert!(is_auth_expired_error("停留在猎聘登录入口"));
+        assert!(is_auth_expired_error("没找到猎聘沟通入口，请确认已登录候选人端"));
+        assert!(is_auth_expired_error("未找到猎聘沟通入口，请先确认已登录猎聘"));
         assert!(is_auth_expired_error("51job详情页要求处理：login"));
+        assert!(is_auth_expired_error("51job投递中断：login"));
+        assert!(is_auth_expired_error("51job公开详情需要处理\"login\"，已保留页面"));
+
+        // 明确不能误判为登录失效的超时或风控错误
+        assert!(!is_auth_expired_error(
+            "等待会话分类标签超时，页面可能未登录或未加载完成"
+        ));
+        assert!(!is_auth_expired_error(
+            "BOSS 沟通页两次加载均未就绪；首次等待：等待会话分类标签超时，页面可能未登录或未加载完成"
+        ));
+        assert!(!is_auth_expired_error("等待会话列表加载超时"));
+        assert!(!is_auth_expired_error("页面可能未登录或未加载完成"));
+        assert!(!is_fatal_risk_or_auth_error(
+            "等待会话分类标签超时，页面可能未登录或未加载完成"
+        ));
         assert!(!is_auth_expired_error("检测到滑块验证码"));
         assert!(!is_auth_expired_error("打开沟通页面超时"));
+    }
+
+    #[test]
+    fn classifies_single_round_errors_consistently_with_periodic_mode() {
+        assert_eq!(
+            classify_single_round_error("[PLATFORM_DAILY_CAP] BOSS 今日沟通人数已达上限"),
+            SingleRoundErrorAction::PlatformDailyCap
+        );
+        assert_eq!(
+            classify_single_round_error("BOSS 岗位列表接口返回异常（code=1：登录态失效）"),
+            SingleRoundErrorAction::AuthExpired
+        );
+        assert_eq!(
+            classify_single_round_error("检测到 BOSS 风控熔断（code=37：您的账号存在异常行为）"),
+            SingleRoundErrorAction::SoftRiskCooldown
+        );
+        assert_eq!(
+            classify_single_round_error("等待会话分类标签超时，页面可能未登录或未加载完成"),
+            SingleRoundErrorAction::Other
+        );
+    }
+
+    #[test]
+    fn local_daily_cap_freezes_until_next_day_first_window_not_next_interval() {
+        use chrono::TimeZone;
+
+        let now = Local.with_ymd_and_hms(2026, 12, 2, 10, 15, 0).unwrap();
+        let plan = PeriodicPlan {
+            interval_minutes: 30,
+            windows: vec![
+                schedule::DailyWindow::new(9 * 60 + 30, 12 * 60),
+                schedule::DailyWindow::new(14 * 60, 18 * 60),
+            ],
+            run_until: None,
+            max_greets_per_round: 10,
+            max_round_minutes: 20,
+            max_greets_per_day: 40,
+            profile_ids: Vec::new(),
+        };
+
+        let budget = RoundBudget::from_plan(&plan);
+        assert!(budget.clamp_to_daily_limit(plan.max_greets_per_day, 40).is_none());
+
+        let freeze_until = local_daily_cap_freeze_until(&plan, now);
+        assert_eq!(
+            freeze_until,
+            Local.with_ymd_and_hms(2026, 12, 3, 9, 30, 0).unwrap()
+        );
+
+        // 若设置了更早的 run_until，则按 run_until 夹紧
+        let capped_plan = PeriodicPlan {
+            run_until: Some(Local.with_ymd_and_hms(2026, 12, 2, 20, 0, 0).unwrap()),
+            ..plan
+        };
+        assert_eq!(
+            local_daily_cap_freeze_until(&capped_plan, now),
+            Local.with_ymd_and_hms(2026, 12, 2, 20, 0, 0).unwrap()
+        );
+    }
+
+    #[test]
+    fn periodic_rotation_configs_prioritize_active_profile_when_fallback_resolving() {
+        let mut config = default_app_config();
+        let mut second = config.job_profiles[0].clone();
+        second.id = "profile-b".to_string();
+        second.name = "方案 B".to_string();
+        config.job_profiles.push(second);
+
+        let resolved_b = crate::config::resolve_job_profile(&config, Some("profile-b"))
+            .unwrap()
+            .config;
+        let mut plan = PeriodicPlan::every(30);
+        plan.profile_ids = vec![config.job_profiles[0].id.clone(), "profile-b".to_string()];
+
+        let rotation = resolve_periodic_rotation_configs(&resolved_b, &plan, &[]);
+        let ids: Vec<&str> = rotation
+            .iter()
+            .filter_map(|cfg| cfg.active_job_profile.as_ref().map(|p| p.id.as_str()))
+            .collect();
+        assert_eq!(ids, vec!["profile-b", config.job_profiles[0].id.as_str()]);
     }
 
     #[test]

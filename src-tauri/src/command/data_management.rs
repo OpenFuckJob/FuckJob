@@ -1,6 +1,7 @@
 use crate::command::base::CommandResult;
 use crate::dao::{
-    analysis_dao, chat_message_dao, job_detail_dao, model::*, profile_snapshot_dao, sync_state_dao,
+    analysis_dao, auto_reply_log_dao, chat_message_dao, job_detail_dao, manual_review_dao,
+    model::*, processed_job_dao, profile_snapshot_dao, store::BatchResult, sync_state_dao,
 };
 use crate::storage::atomic::atomic_write;
 use anyhow::{Context, Result};
@@ -21,6 +22,12 @@ pub struct BackupStats {
     pub user_resumes_count: usize,
     #[serde(default)]
     pub job_profile_snapshots_count: usize,
+    #[serde(default)]
+    pub manual_reviews_count: usize,
+    #[serde(default)]
+    pub auto_reply_logs_count: usize,
+    #[serde(default)]
+    pub processed_job_ids_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -32,7 +39,7 @@ pub struct ExportManifest {
     pub includes_config: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ImportResultStats {
     pub job_details_added: usize,
     pub job_details_updated: usize,
@@ -45,6 +52,14 @@ pub struct ImportResultStats {
     pub job_profile_snapshots_added: usize,
     #[serde(default)]
     pub job_profile_snapshots_updated: usize,
+    #[serde(default)]
+    pub manual_reviews_added: usize,
+    #[serde(default)]
+    pub manual_reviews_updated: usize,
+    #[serde(default)]
+    pub auto_reply_logs_added: usize,
+    #[serde(default)]
+    pub processed_job_ids_added: usize,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -56,6 +71,124 @@ pub enum ImportStrategy {
 
 fn user_resumes_path(data_dir: &Path) -> PathBuf {
     data_dir.join("data").join("user_resumes.json")
+}
+
+trait BackupStoreOps {
+    fn list_jobs(&self) -> Vec<JobDetail>;
+    fn list_chats(&self) -> Vec<ChatMessageRecord>;
+    fn list_analyses(&self) -> Vec<InterviewJobAnalysis>;
+    fn list_snapshots(&self) -> Vec<JobProfileSnapshot>;
+    fn export_sync_state(&self) -> sync_state_dao::SyncStateFile;
+    fn list_manual_reviews(&self) -> Vec<ManualReviewRecord>;
+    fn list_auto_reply_logs(&self) -> Vec<AutoReplyLogRecord>;
+    fn list_processed_jobs(&self) -> Vec<processed_job_dao::ProcessedJobId>;
+
+    fn replace_jobs(&self, items: Vec<JobDetail>) -> Result<()>;
+    fn merge_jobs(&self, items: Vec<JobDetail>) -> Result<BatchResult>;
+    fn replace_chats(&self, items: Vec<ChatMessageRecord>) -> Result<()>;
+    fn insert_new_chats(&self, items: Vec<ChatMessageRecord>) -> Result<usize>;
+    fn replace_analyses(&self, items: Vec<InterviewJobAnalysis>) -> Result<()>;
+    fn merge_analyses(&self, items: Vec<InterviewJobAnalysis>) -> Result<BatchResult>;
+    fn replace_snapshots(&self, items: Vec<JobProfileSnapshot>) -> Result<()>;
+    fn merge_snapshots(&self, items: Vec<JobProfileSnapshot>) -> Result<BatchResult>;
+    fn replace_sync_state(&self, state: sync_state_dao::SyncStateFile) -> Result<()>;
+    fn merge_sync_state(&self, state: sync_state_dao::SyncStateFile) -> Result<usize>;
+    fn replace_manual_reviews(&self, items: Vec<ManualReviewRecord>) -> Result<()>;
+    fn merge_manual_reviews(&self, items: Vec<ManualReviewRecord>) -> Result<BatchResult>;
+    fn replace_auto_reply_logs(&self, items: Vec<AutoReplyLogRecord>) -> Result<()>;
+    fn insert_new_auto_reply_logs(&self, items: Vec<AutoReplyLogRecord>) -> Result<usize>;
+    fn replace_processed_jobs(&self, items: Vec<processed_job_dao::ProcessedJobId>) -> Result<()>;
+    fn insert_new_processed_jobs(
+        &self,
+        items: Vec<processed_job_dao::ProcessedJobId>,
+    ) -> Result<usize>;
+}
+
+struct GlobalDaoOps;
+
+impl BackupStoreOps for GlobalDaoOps {
+    fn list_jobs(&self) -> Vec<JobDetail> {
+        job_detail_dao::list().unwrap_or_default()
+    }
+    fn list_chats(&self) -> Vec<ChatMessageRecord> {
+        chat_message_dao::list().unwrap_or_default()
+    }
+    fn list_analyses(&self) -> Vec<InterviewJobAnalysis> {
+        analysis_dao::list().unwrap_or_default()
+    }
+    fn list_snapshots(&self) -> Vec<JobProfileSnapshot> {
+        profile_snapshot_dao::list().unwrap_or_default()
+    }
+    fn export_sync_state(&self) -> sync_state_dao::SyncStateFile {
+        sync_state_dao::export_state()
+    }
+    fn list_manual_reviews(&self) -> Vec<ManualReviewRecord> {
+        manual_review_dao::list().unwrap_or_default()
+    }
+    fn list_auto_reply_logs(&self) -> Vec<AutoReplyLogRecord> {
+        auto_reply_log_dao::list().unwrap_or_default()
+    }
+    fn list_processed_jobs(&self) -> Vec<processed_job_dao::ProcessedJobId> {
+        processed_job_dao::list().unwrap_or_default()
+    }
+
+    fn replace_jobs(&self, items: Vec<JobDetail>) -> Result<()> {
+        job_detail_dao::replace_all(items)
+    }
+    fn merge_jobs(&self, items: Vec<JobDetail>) -> Result<BatchResult> {
+        job_detail_dao::batch_upsert(items, |existing, incoming| {
+            incoming.updated_at >= existing.updated_at
+        })
+    }
+    fn replace_chats(&self, items: Vec<ChatMessageRecord>) -> Result<()> {
+        chat_message_dao::replace_all(items)
+    }
+    fn insert_new_chats(&self, items: Vec<ChatMessageRecord>) -> Result<usize> {
+        chat_message_dao::batch_insert_new(items)
+    }
+    fn replace_analyses(&self, items: Vec<InterviewJobAnalysis>) -> Result<()> {
+        analysis_dao::replace_all(items)
+    }
+    fn merge_analyses(&self, items: Vec<InterviewJobAnalysis>) -> Result<BatchResult> {
+        analysis_dao::batch_upsert(items, |existing, incoming| {
+            incoming.analyzed_at >= existing.analyzed_at
+        })
+    }
+    fn replace_snapshots(&self, items: Vec<JobProfileSnapshot>) -> Result<()> {
+        profile_snapshot_dao::replace_all(items)
+    }
+    fn merge_snapshots(&self, items: Vec<JobProfileSnapshot>) -> Result<BatchResult> {
+        profile_snapshot_dao::batch_upsert(items)
+    }
+    fn replace_sync_state(&self, state: sync_state_dao::SyncStateFile) -> Result<()> {
+        sync_state_dao::replace_state(state)
+    }
+    fn merge_sync_state(&self, state: sync_state_dao::SyncStateFile) -> Result<usize> {
+        sync_state_dao::merge_state(state)
+    }
+    fn replace_manual_reviews(&self, items: Vec<ManualReviewRecord>) -> Result<()> {
+        manual_review_dao::replace_all(items)
+    }
+    fn merge_manual_reviews(&self, items: Vec<ManualReviewRecord>) -> Result<BatchResult> {
+        manual_review_dao::batch_upsert(items, |existing, incoming| {
+            incoming.updated_at >= existing.updated_at
+        })
+    }
+    fn replace_auto_reply_logs(&self, items: Vec<AutoReplyLogRecord>) -> Result<()> {
+        auto_reply_log_dao::replace_all(items)
+    }
+    fn insert_new_auto_reply_logs(&self, items: Vec<AutoReplyLogRecord>) -> Result<usize> {
+        auto_reply_log_dao::batch_insert_new(items)
+    }
+    fn replace_processed_jobs(&self, items: Vec<processed_job_dao::ProcessedJobId>) -> Result<()> {
+        processed_job_dao::replace_all(items)
+    }
+    fn insert_new_processed_jobs(
+        &self,
+        items: Vec<processed_job_dao::ProcessedJobId>,
+    ) -> Result<usize> {
+        processed_job_dao::batch_insert_new(items)
+    }
 }
 
 #[tauri::command]
@@ -80,23 +213,7 @@ fn export_data_bundle_inner(
         .app_data_dir()
         .map_err(|e| anyhow::anyhow!("无法获取 app_data_dir: {}", e))?;
 
-    let jobs = job_detail_dao::list().unwrap_or_default();
-    let chats = chat_message_dao::list().unwrap_or_default();
-    let analyses = analysis_dao::list().unwrap_or_default();
-    let profile_snapshots = profile_snapshot_dao::list().unwrap_or_default();
-    let sync_state = sync_state_dao::export_state();
-
-    let user_resumes_file = user_resumes_path(&data_dir);
-    let user_resumes_content = if user_resumes_file.exists() {
-        fs::read_to_string(&user_resumes_file).unwrap_or_else(|_| "{}".to_string())
-    } else {
-        "{}".to_string()
-    };
-    let user_resumes_count = serde_json::from_str::<serde_json::Value>(&user_resumes_content)
-        .ok()
-        .and_then(|v| v.as_object().map(|o| o.len()))
-        .unwrap_or(0);
-
+    let _exclusive = crate::storage::write_lock();
     let config_content = if include_config {
         match crate::config::config_path(app_handle) {
             Ok(cfg_path) if cfg_path.exists() => Some(
@@ -109,12 +226,46 @@ fn export_data_bundle_inner(
         None
     };
 
+    export_bundle_with_ops(&GlobalDaoOps, &data_dir, target_path, config_content)
+}
+
+fn export_bundle_with_ops(
+    ops: &impl BackupStoreOps,
+    data_dir: &Path,
+    target_path: &str,
+    config_content: Option<String>,
+) -> Result<ExportManifest> {
+    let _exclusive = crate::storage::write_lock();
+
+    let jobs = ops.list_jobs();
+    let chats = ops.list_chats();
+    let analyses = ops.list_analyses();
+    let profile_snapshots = ops.list_snapshots();
+    let sync_state = ops.export_sync_state();
+    let manual_reviews = ops.list_manual_reviews();
+    let auto_reply_logs = ops.list_auto_reply_logs();
+    let processed_jobs = ops.list_processed_jobs();
+
+    let user_resumes_file = user_resumes_path(data_dir);
+    let user_resumes_content = if user_resumes_file.exists() {
+        fs::read_to_string(&user_resumes_file).unwrap_or_else(|_| "{}".to_string())
+    } else {
+        "{}".to_string()
+    };
+    let user_resumes_count = serde_json::from_str::<serde_json::Value>(&user_resumes_content)
+        .ok()
+        .and_then(|v| v.as_object().map(|o| o.len()))
+        .unwrap_or(0);
+
     let stats = BackupStats {
         job_details_count: jobs.len(),
         chat_messages_count: chats.len(),
         interview_analyses_count: analyses.len(),
         user_resumes_count,
         job_profile_snapshots_count: profile_snapshots.len(),
+        manual_reviews_count: manual_reviews.len(),
+        auto_reply_logs_count: auto_reply_logs.len(),
+        processed_job_ids_count: processed_jobs.len(),
     };
 
     let manifest = ExportManifest {
@@ -146,6 +297,15 @@ fn export_data_bundle_inner(
 
     zip.start_file("data/sync_state.json", options)?;
     zip.write_all(serde_json::to_string_pretty(&sync_state)?.as_bytes())?;
+
+    zip.start_file("data/manual_review.json", options)?;
+    zip.write_all(serde_json::to_string_pretty(&manual_reviews)?.as_bytes())?;
+
+    zip.start_file("data/auto_reply_log.json", options)?;
+    zip.write_all(serde_json::to_string_pretty(&auto_reply_logs)?.as_bytes())?;
+
+    zip.start_file("data/processed_job_ids.json", options)?;
+    zip.write_all(serde_json::to_string_pretty(&processed_jobs)?.as_bytes())?;
 
     zip.start_file("data/user_resumes.json", options)?;
     zip.write_all(user_resumes_content.as_bytes())?;
@@ -213,13 +373,41 @@ fn import_data_bundle_inner(
     strategy: ImportStrategy,
     import_config: bool,
 ) -> Result<ImportResultStats> {
-    let file = File::open(archive_path).context("无法打开备份归档文件")?;
-    let mut zip = ZipArchive::new(file).context("无效的备份压缩包格式")?;
-
     let data_dir = app_handle
         .path()
         .app_data_dir()
         .map_err(|e| anyhow::anyhow!("无法获取 app_data_dir: {}", e))?;
+
+    import_bundle_with_ops(
+        &GlobalDaoOps,
+        &data_dir,
+        archive_path,
+        strategy,
+        import_config,
+        |mut cfg| {
+            crate::config::ensure_browser_user_data_dir(app_handle, &mut cfg)
+                .context("修复浏览器数据目录失败")?;
+            crate::config::ensure_browser_exe_path(&mut cfg);
+            crate::config::save_app_config_inner(app_handle.clone(), cfg)
+                .context("导入应用配置失败")?;
+            Ok(())
+        },
+    )
+}
+
+fn import_bundle_with_ops<F>(
+    ops: &impl BackupStoreOps,
+    data_dir: &Path,
+    archive_path: &str,
+    strategy: ImportStrategy,
+    import_config: bool,
+    save_config: F,
+) -> Result<ImportResultStats>
+where
+    F: FnOnce(crate::config::AppRuntimeConfig) -> Result<()>,
+{
+    let file = File::open(archive_path).context("无法打开备份归档文件")?;
+    let mut zip = ZipArchive::new(file).context("无效的备份压缩包格式")?;
 
     // 先完成所有条目的解析与校验，任一文件损坏即立刻中止，避免半覆盖本地数据
     let incoming_jobs = read_optional_zip_entry(&mut zip, "data/job_details.json")?
@@ -252,6 +440,25 @@ fn import_data_bundle_inner(
                 .context("解析备份中的同步状态 (sync_state.json) 失败")
         })
         .transpose()?;
+    let incoming_manual_reviews = read_optional_zip_entry(&mut zip, "data/manual_review.json")?
+        .map(|content| {
+            serde_json::from_str::<Vec<ManualReviewRecord>>(&content)
+                .context("解析备份中的待人工处理记录 (manual_review.json) 失败")
+        })
+        .transpose()?;
+    let incoming_auto_reply_logs = read_optional_zip_entry(&mut zip, "data/auto_reply_log.json")?
+        .map(|content| {
+            serde_json::from_str::<Vec<AutoReplyLogRecord>>(&content)
+                .context("解析备份中的自动回复流水 (auto_reply_log.json) 失败")
+        })
+        .transpose()?;
+    let incoming_processed_jobs =
+        read_optional_zip_entry(&mut zip, "data/processed_job_ids.json")?
+            .map(|content| {
+                serde_json::from_str::<Vec<processed_job_dao::ProcessedJobId>>(&content)
+                    .context("解析备份中的已处理岗位记录 (processed_job_ids.json) 失败")
+            })
+            .transpose()?;
     let incoming_resumes = read_optional_zip_entry(&mut zip, "data/user_resumes.json")?
         .map(|content| {
             serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&content)
@@ -271,30 +478,21 @@ fn import_data_bundle_inner(
         None
     };
 
-    let mut result_stats = ImportResultStats {
-        job_details_added: 0,
-        job_details_updated: 0,
-        chat_messages_added: 0,
-        interview_analyses_added: 0,
-        interview_analyses_updated: 0,
-        user_resumes_added: 0,
-        config_imported: false,
-        job_profile_snapshots_added: 0,
-        job_profile_snapshots_updated: 0,
-    };
+    // 获取全局独占写锁，防止备份导入与运行中的 RPA 写入发生竞态
+    let _exclusive = crate::storage::write_lock();
+
+    let mut result_stats = ImportResultStats::default();
 
     // 1. 导入/合并 JobDetails — 批量操作，只读写各一次
     if let Some(incoming_jobs) = incoming_jobs {
         match strategy {
             ImportStrategy::Overwrite => {
                 let count = incoming_jobs.len();
-                job_detail_dao::replace_all(incoming_jobs)?;
+                ops.replace_jobs(incoming_jobs)?;
                 result_stats.job_details_added = count;
             }
             ImportStrategy::Merge => {
-                let batch = job_detail_dao::batch_upsert(incoming_jobs, |existing, incoming| {
-                    incoming.updated_at >= existing.updated_at
-                })?;
+                let batch = ops.merge_jobs(incoming_jobs)?;
                 result_stats.job_details_added = batch.added;
                 result_stats.job_details_updated = batch.updated;
             }
@@ -306,11 +504,11 @@ fn import_data_bundle_inner(
         match strategy {
             ImportStrategy::Overwrite => {
                 let count = incoming_chats.len();
-                chat_message_dao::replace_all(incoming_chats)?;
+                ops.replace_chats(incoming_chats)?;
                 result_stats.chat_messages_added = count;
             }
             ImportStrategy::Merge => {
-                let added = chat_message_dao::batch_insert_new(incoming_chats)?;
+                let added = ops.insert_new_chats(incoming_chats)?;
                 result_stats.chat_messages_added = added;
             }
         }
@@ -321,14 +519,11 @@ fn import_data_bundle_inner(
         match strategy {
             ImportStrategy::Overwrite => {
                 let count = incoming_analyses.len();
-                analysis_dao::replace_all(incoming_analyses)?;
+                ops.replace_analyses(incoming_analyses)?;
                 result_stats.interview_analyses_added = count;
             }
             ImportStrategy::Merge => {
-                let batch =
-                    analysis_dao::batch_upsert(incoming_analyses, |existing, incoming| {
-                        incoming.analyzed_at >= existing.analyzed_at
-                    })?;
+                let batch = ops.merge_analyses(incoming_analyses)?;
                 result_stats.interview_analyses_added = batch.added;
                 result_stats.interview_analyses_updated = batch.updated;
             }
@@ -340,10 +535,10 @@ fn import_data_bundle_inner(
         match strategy {
             ImportStrategy::Overwrite => {
                 result_stats.job_profile_snapshots_added = incoming.len();
-                profile_snapshot_dao::replace_all(incoming)?;
+                ops.replace_snapshots(incoming)?;
             }
             ImportStrategy::Merge => {
-                let batch = profile_snapshot_dao::batch_upsert(incoming)?;
+                let batch = ops.merge_snapshots(incoming)?;
                 result_stats.job_profile_snapshots_added = batch.added;
                 result_stats.job_profile_snapshots_updated = batch.updated;
             }
@@ -354,21 +549,84 @@ fn import_data_bundle_inner(
     match incoming_sync_state {
         Some(incoming_state) => match strategy {
             ImportStrategy::Overwrite => {
-                sync_state_dao::replace_state(incoming_state)?;
+                ops.replace_sync_state(incoming_state)?;
             }
             ImportStrategy::Merge => {
-                sync_state_dao::merge_state(incoming_state)?;
+                ops.merge_sync_state(incoming_state)?;
             }
         },
         None if matches!(strategy, ImportStrategy::Overwrite) => {
-            sync_state_dao::replace_state(sync_state_dao::SyncStateFile::default())?;
+            ops.replace_sync_state(sync_state_dao::SyncStateFile::default())?;
         }
         None => {}
     }
 
-    // 6. 导入/合并 UserResumes
+    // 6. 导入/合并待人工处理列表（老版本备份不含此文件，覆盖恢复时清空本地残留项）
+    match incoming_manual_reviews {
+        Some(incoming) => match strategy {
+            ImportStrategy::Overwrite => {
+                let count = incoming.len();
+                ops.replace_manual_reviews(incoming)?;
+                result_stats.manual_reviews_added = count;
+            }
+            ImportStrategy::Merge => {
+                let batch = ops.merge_manual_reviews(incoming)?;
+                result_stats.manual_reviews_added = batch.added;
+                result_stats.manual_reviews_updated = batch.updated;
+            }
+        },
+        None if matches!(strategy, ImportStrategy::Overwrite) => {
+            ops.replace_manual_reviews(Vec::new())?;
+        }
+        None => {}
+    }
+
+    // 7. 导入/合并自动回复发送流水
+    match incoming_auto_reply_logs {
+        Some(incoming) => match strategy {
+            ImportStrategy::Overwrite => {
+                let count = incoming.len();
+                ops.replace_auto_reply_logs(incoming)?;
+                result_stats.auto_reply_logs_added = count;
+            }
+            ImportStrategy::Merge => {
+                let added = ops.insert_new_auto_reply_logs(incoming)?;
+                result_stats.auto_reply_logs_added = added;
+            }
+        },
+        None if matches!(strategy, ImportStrategy::Overwrite) => {
+            ops.replace_auto_reply_logs(Vec::new())?;
+        }
+        None => {}
+    }
+
+    // 8. 导入/合并已处理岗位去重集
+    match incoming_processed_jobs {
+        Some(incoming) => match strategy {
+            ImportStrategy::Overwrite => {
+                let count = incoming
+                    .iter()
+                    .filter(|item| !item.id.trim().is_empty())
+                    .map(|item| item.id.as_str())
+                    .collect::<std::collections::HashSet<_>>()
+                    .len();
+                ops.replace_processed_jobs(incoming)?;
+                result_stats.processed_job_ids_added = count;
+            }
+            ImportStrategy::Merge => {
+                let added = ops.insert_new_processed_jobs(incoming)?;
+                result_stats.processed_job_ids_added = added;
+            }
+        },
+        None if matches!(strategy, ImportStrategy::Overwrite) => {
+            ops.replace_processed_jobs(Vec::new())?;
+        }
+        None => {}
+    }
+
+    // 9. 导入/合并 UserResumes
     if let Some(incoming_resumes) = incoming_resumes {
-        let target_file = user_resumes_path(&data_dir);
+        let target_file = user_resumes_path(data_dir);
         let mut local_resumes: serde_json::Map<String, serde_json::Value> =
             if matches!(strategy, ImportStrategy::Overwrite) {
                 serde_json::Map::new()
@@ -391,15 +649,442 @@ fn import_data_bundle_inner(
         atomic_write(&target_file, serialized.as_bytes()).context("写入简历数据失败")?;
     }
 
-    // 7. 可选导入应用配置（跨设备恢复时自动修复缺失或异机浏览器路径）
-    if let Some(mut cfg) = incoming_config {
-        crate::config::ensure_browser_user_data_dir(app_handle, &mut cfg)
-            .context("修复浏览器数据目录失败")?;
-        crate::config::ensure_browser_exe_path(&mut cfg);
-        crate::config::save_app_config_inner(app_handle.clone(), cfg)
-            .context("导入应用配置失败")?;
+    // 10. 可选导入应用配置（跨设备恢复时自动修复缺失或异机浏览器路径）
+    if let Some(cfg) = incoming_config {
+        save_config(cfg)?;
         result_stats.config_imported = true;
     }
 
     Ok(result_stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dao::processed_job_dao::ProcessedJobId;
+    use crate::dao::store::JsonStore;
+    use std::sync::Mutex;
+
+    struct TempDirDaoOps {
+        jobs: JsonStore<JobDetail>,
+        chats: JsonStore<ChatMessageRecord>,
+        analyses: JsonStore<InterviewJobAnalysis>,
+        snapshots: JsonStore<JobProfileSnapshot>,
+        sync_state: Mutex<sync_state_dao::SyncStateFile>,
+        manual_reviews: JsonStore<ManualReviewRecord>,
+        auto_reply_logs: JsonStore<AutoReplyLogRecord>,
+        processed_jobs: JsonStore<ProcessedJobId>,
+    }
+
+    impl TempDirDaoOps {
+        fn new(dir: &Path) -> Self {
+            Self {
+                jobs: JsonStore::new(dir, "job_details.json").unwrap(),
+                chats: JsonStore::new(dir, "chat_messages.json").unwrap(),
+                analyses: JsonStore::new(dir, "interview_analyses.json").unwrap(),
+                snapshots: JsonStore::new(dir, "job_profile_snapshots.json").unwrap(),
+                sync_state: Mutex::new(sync_state_dao::SyncStateFile::default()),
+                manual_reviews: JsonStore::new(dir, "manual_review.json").unwrap(),
+                auto_reply_logs: JsonStore::new(dir, "auto_reply_log.json").unwrap(),
+                processed_jobs: JsonStore::new(dir, "processed_job_ids.json").unwrap(),
+            }
+        }
+    }
+
+    impl BackupStoreOps for TempDirDaoOps {
+        fn list_jobs(&self) -> Vec<JobDetail> {
+            self.jobs.load_all().unwrap_or_default()
+        }
+        fn list_chats(&self) -> Vec<ChatMessageRecord> {
+            self.chats.load_all().unwrap_or_default()
+        }
+        fn list_analyses(&self) -> Vec<InterviewJobAnalysis> {
+            self.analyses.load_all().unwrap_or_default()
+        }
+        fn list_snapshots(&self) -> Vec<JobProfileSnapshot> {
+            self.snapshots.load_all().unwrap_or_default()
+        }
+        fn export_sync_state(&self) -> sync_state_dao::SyncStateFile {
+            self.sync_state.lock().unwrap().clone()
+        }
+        fn list_manual_reviews(&self) -> Vec<ManualReviewRecord> {
+            self.manual_reviews.load_all().unwrap_or_default()
+        }
+        fn list_auto_reply_logs(&self) -> Vec<AutoReplyLogRecord> {
+            self.auto_reply_logs.load_all().unwrap_or_default()
+        }
+        fn list_processed_jobs(&self) -> Vec<ProcessedJobId> {
+            self.processed_jobs.load_all().unwrap_or_default()
+        }
+
+        fn replace_jobs(&self, items: Vec<JobDetail>) -> Result<()> {
+            self.jobs.replace_all(items)
+        }
+        fn merge_jobs(&self, items: Vec<JobDetail>) -> Result<BatchResult> {
+            self.jobs.batch_upsert(items, |existing, incoming| {
+                incoming.updated_at >= existing.updated_at
+            })
+        }
+        fn replace_chats(&self, items: Vec<ChatMessageRecord>) -> Result<()> {
+            self.chats.replace_all(items)
+        }
+        fn insert_new_chats(&self, items: Vec<ChatMessageRecord>) -> Result<usize> {
+            self.chats.batch_insert_new(items)
+        }
+        fn replace_analyses(&self, items: Vec<InterviewJobAnalysis>) -> Result<()> {
+            self.analyses.replace_all(items)
+        }
+        fn merge_analyses(&self, items: Vec<InterviewJobAnalysis>) -> Result<BatchResult> {
+            self.analyses.batch_upsert(items, |existing, incoming| {
+                incoming.analyzed_at >= existing.analyzed_at
+            })
+        }
+        fn replace_snapshots(&self, items: Vec<JobProfileSnapshot>) -> Result<()> {
+            self.snapshots.replace_all(items)
+        }
+        fn merge_snapshots(&self, items: Vec<JobProfileSnapshot>) -> Result<BatchResult> {
+            self.snapshots
+                .batch_upsert(items, |existing, incoming| existing != incoming)
+        }
+        fn replace_sync_state(&self, state: sync_state_dao::SyncStateFile) -> Result<()> {
+            *self.sync_state.lock().unwrap() = state;
+            Ok(())
+        }
+        fn merge_sync_state(&self, state: sync_state_dao::SyncStateFile) -> Result<usize> {
+            let mut guard = self.sync_state.lock().unwrap();
+            let mut count = 0;
+            for (k, v) in state.platforms {
+                guard.platforms.insert(k, v);
+                count += 1;
+            }
+            for (k, v) in state.signals {
+                guard.signals.insert(k, v);
+                count += 1;
+            }
+            Ok(count)
+        }
+        fn replace_manual_reviews(&self, items: Vec<ManualReviewRecord>) -> Result<()> {
+            self.manual_reviews.replace_all(items)
+        }
+        fn merge_manual_reviews(&self, items: Vec<ManualReviewRecord>) -> Result<BatchResult> {
+            self.manual_reviews.batch_upsert(items, |existing, incoming| {
+                incoming.updated_at >= existing.updated_at
+            })
+        }
+        fn replace_auto_reply_logs(&self, items: Vec<AutoReplyLogRecord>) -> Result<()> {
+            self.auto_reply_logs.replace_all(items)
+        }
+        fn insert_new_auto_reply_logs(&self, items: Vec<AutoReplyLogRecord>) -> Result<usize> {
+            self.auto_reply_logs.batch_insert_new(items)
+        }
+        fn replace_processed_jobs(&self, items: Vec<ProcessedJobId>) -> Result<()> {
+            let mut seen = std::collections::HashSet::new();
+            let deduped = items
+                .into_iter()
+                .filter(|item| !item.id.trim().is_empty() && seen.insert(item.id.clone()))
+                .collect();
+            self.processed_jobs.replace_all(deduped)
+        }
+        fn insert_new_processed_jobs(&self, items: Vec<ProcessedJobId>) -> Result<usize> {
+            let cleaned = items
+                .into_iter()
+                .filter(|item| !item.id.trim().is_empty())
+                .collect();
+            self.processed_jobs.batch_insert_new(cleaned)
+        }
+    }
+
+    fn sample_job(id: &str) -> JobDetail {
+        JobDetail {
+            resume_delivery_pending: false,
+            source_url: Some(format!("https://www.zhipin.com/job_detail/{id}.html")),
+            id: id.into(),
+            platform: "boss".into(),
+            source_task_id: None,
+            profile_id: None,
+            profile_name: None,
+            profile_snapshot_id: None,
+            search_query: None,
+            greet_mode: None,
+            title: format!("Rust {id}"),
+            company_name: "星辰科技".into(),
+            detail: "JD".into(),
+            salary: "30-45K".into(),
+            location: Some("上海".into()),
+            is_reply: false,
+            is_send_resume: false,
+            pipeline_stage: None,
+            notes: None,
+            interview_at: None,
+            created_at: "2026-12-01 10:00:00".into(),
+            resume_sent_at: None,
+            updated_at: "2026-12-01 10:00:00".into(),
+        }
+    }
+
+    fn sample_review(cid: &str, job_id: &str, updated_at: i64, detail: &str) -> ManualReviewRecord {
+        ManualReviewRecord {
+            id: ManualReviewRecord::build_id("boss", cid),
+            platform: "boss".into(),
+            conversation_id: cid.into(),
+            job_id: job_id.into(),
+            job_name: "Rust".into(),
+            company_name: "星辰科技".into(),
+            reason: ManualReviewReason::RiskKeyword,
+            detail: detail.into(),
+            last_message: "请提供身份证号".into(),
+            created_at: 100,
+            updated_at,
+            hit_count: 1,
+        }
+    }
+
+    fn sample_auto_reply(cid: &str, job_id: &str, sent_at: i64) -> AutoReplyLogRecord {
+        AutoReplyLogRecord {
+            id: AutoReplyLogRecord::build_id("boss", cid, sent_at),
+            platform: "boss".into(),
+            conversation_id: cid.into(),
+            job_id: job_id.into(),
+            action: AutoReplyAction::Reply,
+            sent_at,
+            chars: 24,
+        }
+    }
+
+    #[test]
+    fn round_trip_export_and_import_preserves_all_stores_in_overwrite_and_merge_modes() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let src = TempDirDaoOps::new(src_dir.path());
+        src.jobs.insert(sample_job("job-1")).unwrap();
+        src.chats
+            .insert(ChatMessageRecord {
+                id: ChatMessageRecord::build_id("boss", "job-1", 1),
+                job_id: "job-1".into(),
+                platform: "boss".into(),
+                conversation_id: "job-1".into(),
+                mid: 1,
+                received: true,
+                text: "发份简历看看".into(),
+                time: 1_000,
+                from_name: "HR".into(),
+            })
+            .unwrap();
+        src.analyses
+            .insert(InterviewJobAnalysis {
+                job_id: "job-1".into(),
+                analyzed_at: "2026-12-01 11:00:00".into(),
+                fit_summary: "很契合".into(),
+                match_score: 88,
+                strengths: vec!["Rust".into()],
+                risks: vec![],
+                skill_matrix: vec![],
+                likely_questions: vec![],
+                questions_to_ask_interviewer: vec![],
+                search_summary: String::new(),
+                search_sources: vec![],
+                chat_context: String::new(),
+                raw_response: "{}".into(),
+                parse_error: None,
+            })
+            .unwrap();
+        src.manual_reviews
+            .insert(sample_review("c-1", "job-1", 500, "备份版本"))
+            .unwrap();
+        src.auto_reply_logs
+            .insert(sample_auto_reply("c-1", "job-1", 2_000))
+            .unwrap();
+        src.processed_jobs
+            .insert(ProcessedJobId { id: "job-1".into() })
+            .unwrap();
+        src.processed_jobs
+            .insert(ProcessedJobId { id: "job-2".into() })
+            .unwrap();
+
+        let archive_dir = tempfile::tempdir().unwrap();
+        let zip_path = archive_dir.path().join("backup.zip");
+        let zip_str = zip_path.to_string_lossy().to_string();
+
+        let manifest = export_bundle_with_ops(&src, src_dir.path(), &zip_str, None).unwrap();
+        assert_eq!(manifest.stats.job_details_count, 1);
+        assert_eq!(manifest.stats.manual_reviews_count, 1);
+        assert_eq!(manifest.stats.auto_reply_logs_count, 1);
+        assert_eq!(manifest.stats.processed_job_ids_count, 2);
+
+        let inspected = inspect_data_bundle_inner(&zip_str).unwrap();
+        assert_eq!(inspected.stats.manual_reviews_count, 1);
+        assert_eq!(inspected.stats.auto_reply_logs_count, 1);
+        assert_eq!(inspected.stats.processed_job_ids_count, 2);
+
+        // Overwrite into destination with stale local items
+        let dst_dir = tempfile::tempdir().unwrap();
+        let dst = TempDirDaoOps::new(dst_dir.path());
+        dst.manual_reviews
+            .insert(sample_review("c-stale", "stale", 100, "旧待办"))
+            .unwrap();
+        dst.auto_reply_logs
+            .insert(sample_auto_reply("c-stale", "stale", 100))
+            .unwrap();
+        dst.processed_jobs
+            .insert(ProcessedJobId { id: "stale".into() })
+            .unwrap();
+
+        let overwrite_stats = import_bundle_with_ops(
+            &dst,
+            dst_dir.path(),
+            &zip_str,
+            ImportStrategy::Overwrite,
+            false,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(overwrite_stats.manual_reviews_added, 1);
+        assert_eq!(overwrite_stats.auto_reply_logs_added, 1);
+        assert_eq!(overwrite_stats.processed_job_ids_added, 2);
+        assert_eq!(dst.list_manual_reviews().len(), 1);
+        assert_eq!(dst.list_manual_reviews()[0].detail, "备份版本");
+        assert_eq!(dst.list_auto_reply_logs().len(), 1);
+        assert_eq!(dst.list_processed_jobs().len(), 2);
+
+        // Merge into destination with an older review for c-1 + a local-only item
+        let merge_dir = tempfile::tempdir().unwrap();
+        let merge_dst = TempDirDaoOps::new(merge_dir.path());
+        merge_dst
+            .manual_reviews
+            .insert(sample_review("c-1", "job-1", 200, "本地旧版本"))
+            .unwrap();
+        merge_dst
+            .manual_reviews
+            .insert(sample_review("c-local", "job-local", 300, "本地独有"))
+            .unwrap();
+        merge_dst
+            .auto_reply_logs
+            .insert(sample_auto_reply("c-local", "job-local", 1_500))
+            .unwrap();
+        merge_dst
+            .processed_jobs
+            .insert(ProcessedJobId { id: "job-1".into() })
+            .unwrap();
+        merge_dst
+            .processed_jobs
+            .insert(ProcessedJobId { id: "job-local".into() })
+            .unwrap();
+
+        let merge_stats = import_bundle_with_ops(
+            &merge_dst,
+            merge_dir.path(),
+            &zip_str,
+            ImportStrategy::Merge,
+            false,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(merge_stats.manual_reviews_added, 0);
+        assert_eq!(merge_stats.manual_reviews_updated, 1);
+        assert_eq!(merge_stats.auto_reply_logs_added, 1);
+        assert_eq!(merge_stats.processed_job_ids_added, 1);
+        assert_eq!(merge_dst.list_manual_reviews().len(), 2);
+        assert_eq!(
+            merge_dst
+                .list_manual_reviews()
+                .iter()
+                .find(|r| r.conversation_id == "c-1")
+                .unwrap()
+                .detail,
+            "备份版本"
+        );
+        assert_eq!(merge_dst.list_auto_reply_logs().len(), 2);
+        assert_eq!(merge_dst.list_processed_jobs().len(), 3);
+    }
+
+    #[test]
+    fn legacy_backup_without_new_stores_imports_gracefully_in_merge_and_overwrite_modes() {
+        let archive_dir = tempfile::tempdir().unwrap();
+        let zip_path = archive_dir.path().join("legacy.zip");
+        let zip_str = zip_path.to_string_lossy().to_string();
+
+        // Build a legacy archive lacking manual_review, auto_reply_log, processed_job_ids
+        // and lacking the 3 new manifest count fields.
+        {
+            let file = File::create(&zip_path).unwrap();
+            let mut zip = ZipWriter::new(file);
+            let options = SimpleFileOptions::default();
+
+            let legacy_manifest = serde_json::json!({
+                "version": "1.0",
+                "app_version": "0.3.0",
+                "exported_at": "2026-10-01 10:00:00",
+                "stats": {
+                    "job_details_count": 1,
+                    "chat_messages_count": 0,
+                    "interview_analyses_count": 0,
+                    "user_resumes_count": 0
+                },
+                "includes_config": false
+            });
+            zip.start_file("manifest.json", options).unwrap();
+            zip.write_all(legacy_manifest.to_string().as_bytes())
+                .unwrap();
+
+            zip.start_file("data/job_details.json", options).unwrap();
+            zip.write_all(
+                serde_json::to_string(&vec![sample_job("legacy-job")])
+                    .unwrap()
+                    .as_bytes(),
+            )
+            .unwrap();
+            zip.finish().unwrap();
+        }
+
+        // Legacy manifest deserializes cleanly via #[serde(default)]
+        let manifest = inspect_data_bundle_inner(&zip_str).unwrap();
+        assert_eq!(manifest.stats.job_details_count, 1);
+        assert_eq!(manifest.stats.manual_reviews_count, 0);
+        assert_eq!(manifest.stats.auto_reply_logs_count, 0);
+        assert_eq!(manifest.stats.processed_job_ids_count, 0);
+
+        // Merge preserves existing local manual_review / auto_reply_log / processed_job_ids
+        let merge_dir = tempfile::tempdir().unwrap();
+        let merge_dst = TempDirDaoOps::new(merge_dir.path());
+        merge_dst
+            .manual_reviews
+            .insert(sample_review("c-1", "keep", 100, "本地待办"))
+            .unwrap();
+        merge_dst
+            .auto_reply_logs
+            .insert(sample_auto_reply("c-1", "keep", 200))
+            .unwrap();
+        merge_dst
+            .processed_jobs
+            .insert(ProcessedJobId { id: "keep".into() })
+            .unwrap();
+
+        import_bundle_with_ops(
+            &merge_dst,
+            merge_dir.path(),
+            &zip_str,
+            ImportStrategy::Merge,
+            false,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(merge_dst.list_jobs().len(), 1);
+        assert_eq!(merge_dst.list_manual_reviews().len(), 1);
+        assert_eq!(merge_dst.list_auto_reply_logs().len(), 1);
+        assert_eq!(merge_dst.list_processed_jobs().len(), 1);
+
+        // Overwrite clears stale local records cleanly when legacy backup omits the 3 new stores
+        import_bundle_with_ops(
+            &merge_dst,
+            merge_dir.path(),
+            &zip_str,
+            ImportStrategy::Overwrite,
+            false,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(merge_dst.list_jobs().len(), 1);
+        assert!(merge_dst.list_manual_reviews().is_empty());
+        assert!(merge_dst.list_auto_reply_logs().is_empty());
+        assert!(merge_dst.list_processed_jobs().is_empty());
+    }
 }

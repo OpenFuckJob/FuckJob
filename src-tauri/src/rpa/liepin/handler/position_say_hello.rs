@@ -1595,7 +1595,7 @@ pub(crate) fn is_liepin_daily_cap_text(text: &str) -> bool {
 }
 
 fn greet_mode_label(config: &AppRuntimeConfig) -> String {
-    if config.greet_config.enable_llm && config.llm_active() {
+    if config.greet_config.llm_resource_ready() && config.llm_active() {
         "llm".to_string()
     } else {
         "static".to_string()
@@ -2057,6 +2057,26 @@ mod tests {
         assert!(detail.resume_sent_at.is_some());
         assert_eq!(detail.search_query.as_deref(), Some("AI应用工程师"));
         assert_eq!(detail.greet_mode.as_deref(), Some("static"));
+
+        // 即使 enable_llm=true 且模型已激活，若未就绪（缺 LLM 槽位或提示词）仍应为 static
+        let mut llm_cfg = default_app_config();
+        llm_cfg.llm_config = Some(crate::config::LlmConfig {
+            provider: crate::config::LlmProviderPreset::DeepSeek,
+            base_url: "https://api.deepseek.com".to_string(),
+            model: "deepseek-chat".to_string(),
+            insecure: false,
+        });
+        llm_cfg.greet_config.enable_llm = true;
+        llm_cfg.greet_config.reply_prompt = Some("请生成开场白".to_string());
+        llm_cfg.greet_config.default_template = vec![crate::config::GreetResource {
+            enabled: false,
+            resource_type: ReplayResourceType::LLM,
+            content: String::new(),
+        }];
+        assert_eq!(greet_mode_label(&llm_cfg), "static");
+
+        llm_cfg.greet_config.default_template[0].enabled = true;
+        assert_eq!(greet_mode_label(&llm_cfg), "llm");
     }
 
 

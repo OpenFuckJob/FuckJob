@@ -1329,14 +1329,6 @@ async fn select_resume(page: &Page) -> Result<()> {
     bail!("51job 简历提交后弹窗仍未关闭，保留待办防止重复提交");
 }
 
-fn greet_mode_label(config: &AppRuntimeConfig) -> String {
-    if config.greet_config.enable_llm && config.llm_active() {
-        "llm".to_string()
-    } else {
-        "static".to_string()
-    }
-}
-
 fn build_record(job: &RpaJob, config: &AppRuntimeConfig, active_query: &str) -> JobDetail {
     let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let profile = config.active_job_profile.as_ref();
@@ -1371,7 +1363,7 @@ fn build_record(job: &RpaJob, config: &AppRuntimeConfig, active_query: &str) -> 
         notes: None,
         interview_at: None,
         search_query,
-        greet_mode: Some(greet_mode_label(config)),
+        greet_mode: Some("direct".to_string()),
         created_at: now.clone(),
         resume_sent_at: None,
         updated_at: now,
@@ -1619,6 +1611,6 @@ mod tests {
         .unwrap();
         let record = build_record(&job, &config, "Go");
         assert_eq!(record.search_query.as_deref(), Some("Go"));
-        assert_eq!(record.greet_mode.as_deref(), Some("static"));
+        assert_eq!(record.greet_mode.as_deref(), Some("direct"));
     }
 }

@@ -1,4 +1,5 @@
 import type { JobDetail, JobListItem } from "../types/job-detail";
+import { exportTextFile, type ExportTextFileResult } from "./export-file";
 
 export interface ParsedInterviewDateTime {
   date: Date;
@@ -99,9 +100,9 @@ export function parseInterviewDateTime(
     const text = raw.trim();
     if (!text) return null;
 
-    // 1. Full YYYY-MM-DD HH:mm or YYYY/MM/DD HH:mm (also accepts ISO T separator)
+    // 1. Full YYYY-MM-DD HH:mm, YYYY/MM/DD HH:mm, or YYYY年MM月DD日 HH:mm (also accepts ISO T separator)
     const fullMatch =
-      /(?<year>\d{4})[-/.](?<month>\d{1,2})[-/.](?<day>\d{1,2})(?:[T\s]+)(?:(?<meridiem>上午|中午|下午|晚上)\s*)?(?<hour>\d{1,2})[:：](?<minute>\d{2})(?:[:：]\d{2})?/.exec(
+      /(?<year>\d{4})[-/.年](?<month>\d{1,2})[-/.月](?<day>\d{1,2})[日号]?(?:[T\s]+)(?:(?<meridiem>上午|中午|下午|晚上)\s*)?(?<hour>\d{1,2})[:：](?<minute>\d{2})(?:[:：]\d{2})?/.exec(
         text,
       );
     if (fullMatch?.groups && fullMatch.index !== undefined) {
@@ -385,43 +386,24 @@ function sanitizeFileSegment(value: string, fallback: string): string {
 }
 
 /**
- * Triggers a clean browser download of an `.ics` calendar file with zero backend dependencies.
+ * Exports an `.ics` calendar file via native Tauri Save dialog (or Blob download in web/test runtimes).
  */
 export async function exportInterviewIcsFile(
   job: Pick<JobDetail, "id" | "company_name" | "title" | "salary" | "location" | "source_url" | "detail">,
   startDate: Date,
   note?: string,
-): Promise<boolean> {
-  if (
-    typeof document === "undefined" ||
-    typeof Blob === "undefined" ||
-    typeof URL === "undefined" ||
-    typeof URL.createObjectURL !== "function"
-  ) {
-    return false;
-  }
+): Promise<ExportTextFileResult> {
+  const icsContent = buildInterviewIcs(job, startDate, note);
+  const companySegment = sanitizeFileSegment(job.company_name, "公司");
+  const titleSegment = sanitizeFileSegment(job.title, "岗位");
+  const filename = `面试-${companySegment}-${titleSegment}.ics`;
 
-  try {
-    const icsContent = buildInterviewIcs(job, startDate, note);
-    const blob = new Blob([icsContent], { type: "text/calendar;charset=utf-8" });
-    const objectUrl = URL.createObjectURL(blob);
-    const companySegment = sanitizeFileSegment(job.company_name, "公司");
-    const titleSegment = sanitizeFileSegment(job.title, "岗位");
-    const filename = `面试-${companySegment}-${titleSegment}.ics`;
-
-    const anchor = document.createElement("a");
-    anchor.href = objectUrl;
-    anchor.download = filename;
-    anchor.style.display = "none";
-    document.body.appendChild(anchor);
-    anchor.click();
-    document.body.removeChild(anchor);
-
-    if (typeof URL.revokeObjectURL === "function") {
-      setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
-    }
-    return true;
-  } catch {
-    return false;
-  }
+  return exportTextFile({
+    defaultFilename: filename,
+    content: icsContent,
+    mimeType: "text/calendar;charset=utf-8",
+    filters: [{ name: "日历文件", extensions: ["ics"] }],
+  });
 }
+
+export const downloadIcsFile = exportInterviewIcsFile;

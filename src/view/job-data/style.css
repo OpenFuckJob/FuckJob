@@ -1059,6 +1059,12 @@
   flex-wrap: wrap;
 }
 
+.chat-followup-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .chat-followup-title {
   font-size: 12px;
   font-weight: 600;

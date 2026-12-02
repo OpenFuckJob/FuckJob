@@ -772,6 +772,8 @@ fn spawn_worker(inner: Arc<TaskManagerInner>, worker: WorkerInput) {
             let result = if worker.cancelled.load(Ordering::SeqCst) {
                 Ok(())
             } else {
+                // 自动分析的限额按「一次求职任务」计，每个新任务启动时归零
+                crate::auto_analysis::reset_task_counter();
                 match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()

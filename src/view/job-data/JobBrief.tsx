@@ -271,6 +271,13 @@ interface SavedCrmSnapshot {
   notes: string;
 }
 
+interface PendingCrmPersist {
+  job: JobDetail;
+  pipeline_stage: JobPipelineStage | null;
+  interview_at: string;
+  notes: string;
+}
+
 /**
  * 岗位原始信息的可视化。
  *
@@ -314,8 +321,10 @@ const JobBrief = ({
     notes: (job.notes ?? "").trim(),
   });
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const latestJobRef = useRef(job);
-  latestJobRef.current = job;
+  const prevJobIdRef = useRef(job.id);
+  const loadedJobRef = useRef(job);
+  const pendingPersistRef = useRef<PendingCrmPersist | null>(null);
+  const mountedRef = useRef(true);
   const onJobUpdatedRef = useRef(onJobUpdated);
   onJobUpdatedRef.current = onJobUpdated;
 
@@ -336,11 +345,37 @@ const JobBrief = ({
     interviewAtCombined,
     notesDraft,
   });
-  draftRef.current = {
-    stageDraft,
-    interviewAtCombined,
-    notesDraft,
-  };
+
+  // Only keep loadedJobRef / pendingPersistRef synced while rendering the same job;
+  // on the render where `job.id` switches, preserve the previous job & its unsaved draft
+  // so the switch effect can flush them before loading the new job.
+  if (prevJobIdRef.current === job.id) {
+    loadedJobRef.current = job;
+    draftRef.current = {
+      stageDraft,
+      interviewAtCombined,
+      notesDraft,
+    };
+    const snap = savedSnapshotRef.current;
+    const nextStage = stageDraft ?? null;
+    const nextInterviewAt = interviewAtCombined.trim();
+    const nextNotes = notesDraft.trim();
+    if (
+      snap.jobId === job.id &&
+      (snap.pipeline_stage !== nextStage ||
+        snap.interview_at !== nextInterviewAt ||
+        snap.notes !== nextNotes)
+    ) {
+      pendingPersistRef.current = {
+        job,
+        pipeline_stage: nextStage,
+        interview_at: nextInterviewAt,
+        notes: nextNotes,
+      };
+    } else {
+      pendingPersistRef.current = null;
+    }
+  }
 
   const isDirtyAgainstSnapshot = useCallback((snapshot: SavedCrmSnapshot) => {
     const current = draftRef.current;
@@ -352,35 +387,47 @@ const JobBrief = ({
   }, []);
 
   const persistCrm = useCallback(
-    async (silent = false) => {
-      if (debounceTimerRef.current) {
+    async (silent = false, explicitPending?: PendingCrmPersist) => {
+      if (!explicitPending && debounceTimerRef.current) {
         clearTimeout(debounceTimerRef.current);
         debounceTimerRef.current = null;
       }
-      const targetJob = latestJobRef.current;
-      const current = draftRef.current;
-      const nextStage = current.stageDraft ?? null;
-      const nextInterviewAt = current.interviewAtCombined.trim();
-      const nextNotes = current.notesDraft.trim();
 
+      const targetJob = explicitPending ? explicitPending.job : loadedJobRef.current;
+      const nextStage = explicitPending
+        ? explicitPending.pipeline_stage
+        : (draftRef.current.stageDraft ?? null);
+      const nextInterviewAt = explicitPending
+        ? explicitPending.interview_at
+        : draftRef.current.interviewAtCombined.trim();
+      const nextNotes = explicitPending
+        ? explicitPending.notes
+        : draftRef.current.notesDraft.trim();
+
+      const isCurrentJob = prevJobIdRef.current === targetJob.id;
       const snap = savedSnapshotRef.current;
-      if (
-        snap.jobId === targetJob.id &&
-        snap.pipeline_stage === nextStage &&
-        snap.interview_at === nextInterviewAt &&
-        snap.notes === nextNotes
-      ) {
-        return;
+      if (isCurrentJob) {
+        if (
+          snap.jobId === targetJob.id &&
+          snap.pipeline_stage === nextStage &&
+          snap.interview_at === nextInterviewAt &&
+          snap.notes === nextNotes
+        ) {
+          pendingPersistRef.current = null;
+          return;
+        }
+        // Advance snapshot immediately so unmount, job switch, or concurrent saves never double-fire
+        savedSnapshotRef.current = {
+          jobId: targetJob.id,
+          pipeline_stage: nextStage,
+          interview_at: nextInterviewAt,
+          notes: nextNotes,
+        };
+        pendingPersistRef.current = null;
+        if (mountedRef.current) {
+          setSaveState("saving");
+        }
       }
-
-      // Advance snapshot immediately so unmount or concurrent saves never double-fire
-      savedSnapshotRef.current = {
-        jobId: targetJob.id,
-        pipeline_stage: nextStage,
-        interview_at: nextInterviewAt,
-        notes: nextNotes,
-      };
-      setSaveState("saving");
 
       try {
         const updated: JobDetail = {
@@ -394,18 +441,24 @@ const JobBrief = ({
           job: updated,
         });
         if (!result.success) {
-          savedSnapshotRef.current = snap;
-          setSaveState("idle");
+          if (mountedRef.current && prevJobIdRef.current === targetJob.id) {
+            savedSnapshotRef.current = snap;
+            setSaveState("idle");
+          }
           if (!silent) {
             message.error(commandErrorMessage(result.error, "保存面试进度失败"));
           }
           return;
         }
-        setSaveState("saved");
+        if (mountedRef.current && prevJobIdRef.current === targetJob.id) {
+          setSaveState("saved");
+        }
         onJobUpdatedRef.current?.(updated);
       } catch (error) {
-        savedSnapshotRef.current = snap;
-        setSaveState("idle");
+        if (mountedRef.current && prevJobIdRef.current === targetJob.id) {
+          savedSnapshotRef.current = snap;
+          setSaveState("idle");
+        }
         if (!silent) {
           message.error(String(error));
         }
@@ -414,15 +467,18 @@ const JobBrief = ({
     [],
   );
 
-  // Sync drafts when switching to a different job
-  const prevJobIdRef = useRef(job.id);
+  // Sync drafts when switching to a different job (flushing any pending unsaved edits for the previous job first)
   useEffect(() => {
     if (prevJobIdRef.current !== job.id) {
       if (debounceTimerRef.current) {
         clearTimeout(debounceTimerRef.current);
         debounceTimerRef.current = null;
       }
+      const pendingToFlush = pendingPersistRef.current;
+      pendingPersistRef.current = null;
+
       prevJobIdRef.current = job.id;
+      loadedJobRef.current = job;
       const split = splitInterviewDraft(job.interview_at);
       setStageDraft(job.pipeline_stage ?? undefined);
       setInterviewDateDraft(split.date);
@@ -435,6 +491,10 @@ const JobBrief = ({
         interview_at: (job.interview_at ?? "").trim(),
         notes: (job.notes ?? "").trim(),
       };
+
+      if (pendingToFlush) {
+        void persistCrm(true, pendingToFlush);
+      }
       return;
     }
 
@@ -466,12 +526,13 @@ const JobBrief = ({
         };
       }
     }
-  }, [isDirtyAgainstSnapshot, job.id, job.interview_at, job.notes, job.pipeline_stage]);
+  }, [isDirtyAgainstSnapshot, job, job.id, job.interview_at, job.notes, job.pipeline_stage, persistCrm]);
 
   const crmDirty =
-    (stageDraft ?? null) !== savedSnapshotRef.current.pipeline_stage ||
-    interviewAtCombined.trim() !== savedSnapshotRef.current.interview_at ||
-    notesDraft.trim() !== savedSnapshotRef.current.notes;
+    prevJobIdRef.current === job.id &&
+    ((stageDraft ?? null) !== savedSnapshotRef.current.pipeline_stage ||
+      interviewAtCombined.trim() !== savedSnapshotRef.current.interview_at ||
+      notesDraft.trim() !== savedSnapshotRef.current.notes);
 
   // 600ms debounced auto-save for notes, interview_at, and stage
   useEffect(() => {
@@ -491,16 +552,20 @@ const JobBrief = ({
 
   // Flush pending edits on unmount (e.g., pressing Esc before 600ms debounce finishes)
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (debounceTimerRef.current) {
         clearTimeout(debounceTimerRef.current);
         debounceTimerRef.current = null;
       }
-      if (isDirtyAgainstSnapshot(savedSnapshotRef.current)) {
-        void persistCrm(true);
+      const pendingToFlush = pendingPersistRef.current;
+      pendingPersistRef.current = null;
+      if (pendingToFlush) {
+        void persistCrm(true, pendingToFlush);
       }
     };
-  }, [isDirtyAgainstSnapshot, persistCrm]);
+  }, [persistCrm]);
 
   const platform =
     job.platform === "51job"
@@ -513,11 +578,13 @@ const JobBrief = ({
 
   const handleExportIcs = async () => {
     if (!resolvedInterview) return;
-    const ok = await exportInterviewIcsFile(job, resolvedInterview.date, resolvedInterview.note);
-    if (ok) {
-      message.success("已导出日程文件");
-    } else {
-      message.error("导出日程文件失败");
+    try {
+      const status = await exportInterviewIcsFile(job, resolvedInterview.date, resolvedInterview.note);
+      if (status === "saved") {
+        message.success("已导出日程文件");
+      }
+    } catch (error: unknown) {
+      message.error(error instanceof Error ? error.message : "导出日程文件失败");
     }
   };
 

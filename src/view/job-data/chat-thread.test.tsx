@@ -2,9 +2,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
-import ChatThreadModal, { buildThread, isSystemMessage } from "./ChatThread";
+import ChatThreadModal, { ChatThreadPanel, buildThread, isSystemMessage } from "./ChatThread";
+import { buildBackendFallbackDraft } from "../../lib/follow-up";
 import type { ChatMessageRecord, JobDetail } from "../../types/job-detail";
 
 // vitest 没开 globals，testing-library 的自动清理不会注册
@@ -107,5 +108,51 @@ describe("ChatThreadModal", () => {
     await waitFor(() =>
       expect(screen.getByText("暂无沟通记录")).toBeInTheDocument(),
     );
+  });
+
+  it("真实反映跟进草稿来源：AI 生成显示「AI 起草」，回退或失败显示「本地模板」", async () => {
+    const backendFallback = buildBackendFallbackDraft("gentle_ping", job);
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "chat_messages_by_job") {
+        return { success: true, data: [], error: null };
+      }
+      if (command === "draft_followup_message") {
+        const style = (args as { style?: string } | undefined)?.style;
+        if (style === "highlight") {
+          return {
+            success: true,
+            data: "您好，结合贵司 AI 架构方向，我主导过多个高并发 Agent 平台落地，方便进一步沟通吗？",
+            error: null,
+          };
+        }
+        if (style === "gentle_ping") {
+          return { success: true, data: backendFallback, error: null };
+        }
+        if (style === "confirm_interview") {
+          return {
+            success: true,
+            data: { text: "结构化本地模板", used_llm: false },
+            error: null,
+          };
+        }
+        throw new Error("llm unavailable");
+      }
+      return { success: true, data: null, error: null };
+    });
+
+    render(<ChatThreadPanel job={job} inline />);
+
+    fireEvent.click(screen.getByRole("button", { name: "补充亮点" }));
+    await waitFor(() => expect(screen.getByText("AI 起草")).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole("button", { name: "礼貌跟进" }));
+    await waitFor(() => expect(screen.getByText("本地模板")).toBeInTheDocument());
+    expect(screen.queryByText("AI 起草")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "确认面试" }));
+    await waitFor(() => expect(screen.getByText("本地模板")).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole("button", { name: "礼貌婉拒" }));
+    await waitFor(() => expect(screen.getByText("本地模板")).toBeInTheDocument());
   });
 });

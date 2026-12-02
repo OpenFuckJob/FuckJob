@@ -95,6 +95,26 @@ pub fn get_readiness_report(
     CommandResult::ok(run_flow::inspect_readiness(platform, mode, &config))
 }
 
+fn merge_periodic_profile_ids(
+    plan_profile_ids: &[String],
+    explicit_profile_id: Option<&str>,
+) -> Vec<String> {
+    let explicit = explicit_profile_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let mut ordered = Vec::new();
+    if let Some(pid) = explicit {
+        ordered.push(pid.to_string());
+    }
+    for pid in plan_profile_ids {
+        let trimmed = pid.trim();
+        if !trimmed.is_empty() && !ordered.iter().any(|existing| existing == trimmed) {
+            ordered.push(trimmed.to_string());
+        }
+    }
+    ordered
+}
+
 /// Enqueues a browser automation job and returns immediately.
 ///
 /// The scheduler applies a global concurrency limit and a capacity-one lock per platform. The
@@ -109,7 +129,7 @@ pub fn start_job_task(
 ) -> CommandResult<JobTaskInfo> {
     // 计划在入队时就校验并规整一次，落进任务里的是最终形态。等到 worker 起来才发现
     // 「结束时间已经过了」，用户看到的是任务一闪而过，什么都没发生
-    let plan = if mode == FlowMode::PeriodicJobHunting {
+    let mut plan = if mode == FlowMode::PeriodicJobHunting {
         match schedule::resolve_plan(plan, chrono::Local::now()) {
             Ok(plan) => Some(plan),
             Err(error) => return CommandResult::err(error),
@@ -124,51 +144,37 @@ pub fn start_job_task(
     };
     let mut rotation_configs: Vec<crate::config::AppRuntimeConfig> = Vec::new();
     let (config, task_profile) = match mode {
-        FlowMode::JobHunting | FlowMode::PeriodicJobHunting => {
-            if mode == FlowMode::PeriodicJobHunting {
-                if let Some(ref resolved_plan) = plan {
-                    for pid in &resolved_plan.profile_ids {
-                        if let Ok(resolved) =
-                            resolve_job_profile(&base_config, Some(pid.as_str()))
-                        {
-                            let Some(snapshot) =
-                                JobProfileSnapshot::from_resolved(&resolved.config)
-                            else {
-                                return CommandResult::err(
-                                    "创建求职方案快照失败：缺少活动方案元信息",
-                                );
-                            };
-                            if let Err(error) = profile_snapshot_dao::upsert(snapshot) {
-                                return CommandResult::err(format!(
-                                    "保存求职方案快照失败：{error}"
-                                ));
-                            }
-                            rotation_configs.push(resolved.config);
+        FlowMode::PeriodicJobHunting => {
+            let explicit_profile_id = profile_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty());
+            let plan_profile_ids = plan
+                .as_ref()
+                .map(|resolved_plan| resolved_plan.profile_ids.as_slice())
+                .unwrap_or(&[]);
+            let merged_ids = merge_periodic_profile_ids(plan_profile_ids, explicit_profile_id);
+
+            for (idx, pid) in merged_ids.iter().enumerate() {
+                let is_explicit = idx == 0 && explicit_profile_id.is_some();
+                match resolve_job_profile(&base_config, Some(pid.as_str())) {
+                    Ok(resolved) => {
+                        let Some(snapshot) = JobProfileSnapshot::from_resolved(&resolved.config)
+                        else {
+                            return CommandResult::err("创建求职方案快照失败：缺少活动方案元信息");
+                        };
+                        if let Err(error) = profile_snapshot_dao::upsert(snapshot) {
+                            return CommandResult::err(format!("保存求职方案快照失败：{error}"));
                         }
+                        rotation_configs.push(resolved.config);
                     }
+                    Err(error) if is_explicit => return CommandResult::err(error),
+                    Err(_) => {}
                 }
             }
-            if !rotation_configs.is_empty()
-                && profile_id.as_deref().is_none_or(|id| id.trim().is_empty())
-            {
-                let primary = rotation_configs[0].clone();
-                let active = primary.active_job_profile.clone();
-                let primary_name = active
-                    .as_ref()
-                    .map(|a| a.name.clone())
-                    .unwrap_or_else(|| "默认求职方案".to_string());
-                let profile = JobTaskProfile {
-                    profile_id: active.as_ref().map(|a| a.id.clone()),
-                    profile_name: Some(if rotation_configs.len() > 1 {
-                        format!("{primary_name} 等 {} 个方案轮转", rotation_configs.len())
-                    } else {
-                        primary_name
-                    }),
-                    profile_snapshot_id: active.map(|a| a.snapshot_id),
-                };
-                (primary, Some(profile))
-            } else {
-                let resolved = match resolve_job_profile(&base_config, profile_id.as_deref()) {
+
+            if rotation_configs.is_empty() {
+                let resolved = match resolve_job_profile(&base_config, None) {
                     Ok(resolved) => resolved,
                     Err(error) => return CommandResult::err(error),
                 };
@@ -178,24 +184,50 @@ pub fn start_job_task(
                 if let Err(error) = profile_snapshot_dao::upsert(snapshot) {
                     return CommandResult::err(format!("保存求职方案快照失败：{error}"));
                 }
-                if mode == FlowMode::PeriodicJobHunting && rotation_configs.is_empty() {
-                    rotation_configs.push(resolved.config.clone());
-                }
-                let profile = JobTaskProfile {
-                    profile_id: Some(resolved.profile_id),
-                    profile_name: Some(if rotation_configs.len() > 1 {
-                        format!(
-                            "{} 等 {} 个方案轮转",
-                            resolved.profile_name,
-                            rotation_configs.len()
-                        )
-                    } else {
-                        resolved.profile_name
-                    }),
-                    profile_snapshot_id: Some(resolved.snapshot_id),
-                };
-                (resolved.config, Some(profile))
+                rotation_configs.push(resolved.config);
             }
+
+            if let Some(ref mut resolved_plan) = plan {
+                resolved_plan.profile_ids = rotation_configs
+                    .iter()
+                    .filter_map(|cfg| cfg.active_job_profile.as_ref().map(|a| a.id.clone()))
+                    .collect();
+            }
+
+            let primary = rotation_configs[0].clone();
+            let active = primary.active_job_profile.clone();
+            let primary_name = active
+                .as_ref()
+                .map(|a| a.name.clone())
+                .unwrap_or_else(|| "默认求职方案".to_string());
+            let profile = JobTaskProfile {
+                profile_id: active.as_ref().map(|a| a.id.clone()),
+                profile_name: Some(if rotation_configs.len() > 1 {
+                    format!("{primary_name} 等 {} 个方案轮转", rotation_configs.len())
+                } else {
+                    primary_name
+                }),
+                profile_snapshot_id: active.map(|a| a.snapshot_id),
+            };
+            (primary, Some(profile))
+        }
+        FlowMode::JobHunting => {
+            let resolved = match resolve_job_profile(&base_config, profile_id.as_deref()) {
+                Ok(resolved) => resolved,
+                Err(error) => return CommandResult::err(error),
+            };
+            let Some(snapshot) = JobProfileSnapshot::from_resolved(&resolved.config) else {
+                return CommandResult::err("创建求职方案快照失败：缺少活动方案元信息");
+            };
+            if let Err(error) = profile_snapshot_dao::upsert(snapshot) {
+                return CommandResult::err(format!("保存求职方案快照失败：{error}"));
+            }
+            let profile = JobTaskProfile {
+                profile_id: Some(resolved.profile_id),
+                profile_name: Some(resolved.profile_name),
+                profile_snapshot_id: Some(resolved.snapshot_id),
+            };
+            (resolved.config, Some(profile))
         }
         FlowMode::ReplyUnread | FlowMode::PollingReply => {
             // 回复任务会逐会话恢复首次建联快照，不能在整批任务上固定一张方案。
@@ -511,5 +543,33 @@ mod tests {
 
         drop(liepin_guard);
         assert!(try_acquire_sync_guard(PlatformKind::Liepin).is_ok());
+    }
+
+    #[test]
+    fn merge_periodic_profile_ids_respects_explicit_profile_without_breaking_rotation() {
+        // 前端多方案轮转：profile_id 与 plan.profile_ids[0] 相同，保持原顺序去重
+        assert_eq!(
+            merge_periodic_profile_ids(&["p1".into(), "p2".into()], Some("p1")),
+            vec!["p1", "p2"]
+        );
+        // 显式 profile_id 在轮转列表靠后位置：前置为首个执行方案，保留轮转
+        assert_eq!(
+            merge_periodic_profile_ids(&["p2".into(), "p1".into(), "p3".into()], Some("p1")),
+            vec!["p1", "p2", "p3"]
+        );
+        // 显式 profile_id 不在 plan.profile_ids 中：前置纳入轮转，不会被静默忽略
+        assert_eq!(
+            merge_periodic_profile_ids(&["p2".into(), "p3".into()], Some("p1")),
+            vec!["p1", "p2", "p3"]
+        );
+        // plan.profile_ids 为空时采用显式 profile_id
+        assert_eq!(merge_periodic_profile_ids(&[], Some("p1")), vec!["p1"]);
+        // 无显式 profile_id 时保留 plan.profile_ids 去重顺序
+        assert_eq!(
+            merge_periodic_profile_ids(&["p1".into(), "p2".into(), "p1".into()], None),
+            vec!["p1", "p2"]
+        );
+        // 两者均为空或空白时返回空列表（调用方回落默认方案）
+        assert!(merge_periodic_profile_ids(&[], Some("   ")).is_empty());
     }
 }

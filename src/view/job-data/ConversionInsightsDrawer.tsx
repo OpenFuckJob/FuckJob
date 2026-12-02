@@ -11,13 +11,13 @@ export interface ConversionInsightsDrawerProps {
   onClose: () => void;
 }
 
-type RangeDays = 7 | 30 | 365;
+type RangeDays = 7 | 30 | 0;
 type BreakdownKey = "profile" | "platform" | "query" | "greet_mode" | "salary_band";
 
 const RANGE_OPTIONS: Array<{ label: string; value: RangeDays }> = [
   { label: "近 7 天", value: 7 },
   { label: "近 30 天", value: 30 },
-  { label: "全部", value: 365 },
+  { label: "全部", value: 0 },
 ];
 
 const BREAKDOWN_OPTIONS: Array<{ label: string; value: BreakdownKey }> = [
@@ -103,10 +103,11 @@ export default function ConversionInsightsDrawer({
     }
   }, [breakdown, overview]);
 
-  const replyDelta = overview
+  const showPeriodDelta = days !== 0 && overview !== null;
+  const replyDelta = showPeriodDelta
     ? formatRateDelta(overview.metrics.reply_rate, overview.previous_metrics.reply_rate)
     : null;
-  const interviewDelta = overview
+  const interviewDelta = showPeriodDelta
     ? formatRateDelta(
         overview.metrics.interview_rate ?? 0,
         overview.previous_metrics.interview_rate ?? 0,
@@ -143,7 +144,7 @@ export default function ConversionInsightsDrawer({
                 <span className="insights-kpi-label">投递数</span>
                 <span className="insights-kpi-value">{overview.metrics.total_jobs}</span>
                 <span className="insights-kpi-sub">
-                  已发简历 {overview.metrics.resume_sent_jobs}
+                  已建联 {overview.metrics.communicated_jobs} · 简历 {overview.metrics.resume_sent_jobs}
                 </span>
               </div>
 
@@ -152,9 +153,13 @@ export default function ConversionInsightsDrawer({
                 <span className="insights-kpi-value">
                   {formatPercent(overview.metrics.reply_rate)}
                 </span>
-                {replyDelta && (
+                {replyDelta ? (
                   <span className={`insights-kpi-sub is-${replyDelta.tone}`}>
                     {replyDelta.text}
+                  </span>
+                ) : (
+                  <span className="insights-kpi-sub">
+                    已回 {overview.metrics.replied_jobs} / 已建联 {overview.metrics.communicated_jobs}
                   </span>
                 )}
               </div>
@@ -174,9 +179,13 @@ export default function ConversionInsightsDrawer({
                 <span className="insights-kpi-value">
                   {formatPercent(overview.metrics.interview_rate ?? 0)}
                 </span>
-                {interviewDelta && (
+                {interviewDelta ? (
                   <span className={`insights-kpi-sub is-${interviewDelta.tone}`}>
                     {interviewDelta.text}
+                  </span>
+                ) : (
+                  <span className="insights-kpi-sub">
+                    约面 {overview.metrics.interview_jobs ?? 0} / 已建联 {overview.metrics.communicated_jobs}
                   </span>
                 )}
               </div>
@@ -213,6 +222,7 @@ export default function ConversionInsightsDrawer({
                 {rows.map((row) => {
                   const interviewRate = row.interview_rate ?? 0;
                   const interviewJobs = row.interview_jobs ?? 0;
+                  const communicatedJobs = row.communicated_jobs ?? row.total_jobs;
                   return (
                     <div className="insights-bar-row" key={row.label}>
                       <div className="insights-bar-top">
@@ -220,7 +230,7 @@ export default function ConversionInsightsDrawer({
                           {row.label}
                         </span>
                         <span className="insights-bar-counts">
-                          已回 {row.replied_jobs} / 已投 {row.total_jobs}
+                          已回 {row.replied_jobs} / 已建联 {communicatedJobs}
                           {interviewJobs > 0 ? ` · 约面 ${interviewJobs}` : ""}
                         </span>
                       </div>
