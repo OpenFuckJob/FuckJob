@@ -31,8 +31,15 @@ import {
   exportInterviewIcsFile,
   parseInterviewDateTime,
 } from "../../lib/ics";
-import type { JobDetail, JobPipelineStage, ParsedJobDescription } from "../../types/job-detail";
+import type {
+  JobDetail,
+  JobListItem,
+  JobPipelineStage,
+  ParsedJobDescription,
+} from "../../types/job-detail";
 import type { InterviewJobAnalysis } from "../../types/analysis";
+import { normalizeEpochMs } from "../../types/audit";
+import { formatRelativeTime } from "../../types/manual-review";
 
 /* ── Native Date adapter for AntD DatePicker (avoids direct dayjs dependency) ── */
 
@@ -230,6 +237,20 @@ const PIPELINE_STAGE_OPTIONS: Array<{ value: JobPipelineStage; label: string }> 
   { value: "archived", label: "已归档" },
 ];
 
+const PIPELINE_STAGE_LABELS: Record<JobPipelineStage, string> = Object.fromEntries(
+  PIPELINE_STAGE_OPTIONS.map((item) => [item.value, item.label]),
+) as Record<JobPipelineStage, string>;
+
+const formatSiblingPlatformMeta = (platform: string): { label: string; color: string } => {
+  if (platform === "51job" || platform === "job51") {
+    return { label: "51job", color: "orange" };
+  }
+  if (platform === "liepin") {
+    return { label: "猎聘", color: "purple" };
+  }
+  return { label: "BOSS", color: "green" };
+};
+
 /** 小节的语义配色：职责说「做什么」，要求说「要什么」，加分项是锦上添花 */
 const sectionTone = (title: string): "duty" | "require" | "bonus" | "plain" => {
   if (/职责|描述|详情|内容/.test(title)) return "duty";
@@ -285,6 +306,14 @@ interface PendingCrmPersist {
  * 里完成——和喂给模型的是同一份文本，前端不再自己洗一遍。这里只负责把
  * 小节铺开，并保证不出现「明明抓到了数据，页面上什么都没有」。
  */
+type JobBriefInput = JobDetail &
+  Partial<
+    Pick<
+      JobListItem,
+      "canonical_company" | "cross_platform_siblings" | "company_reply_stats"
+    >
+  >;
+
 const JobBrief = ({
   job,
   analysis,
@@ -292,8 +321,9 @@ const JobBrief = ({
   onDeliveryResolved,
   onJobUpdated,
   onBlacklistCompany,
+  onSelectJob,
 }: {
-  job: JobDetail;
+  job: JobBriefInput;
   analysis?: InterviewJobAnalysis;
   /** 嵌入右侧详情抽屉时隐藏重复的标题与阶段栏 */
   hideHeader?: boolean;
@@ -302,6 +332,7 @@ const JobBrief = ({
   onBlacklistCompany?: (
     companyName: string,
   ) => void | boolean | { ok: boolean; warning?: string };
+  onSelectJob?: (jobId: string) => void;
 }) => {
   const initialSplit = useMemo(() => splitInterviewDraft(job.interview_at), [job.id]); // eslint-disable-line react-hooks/exhaustive-deps
   const [showRaw, setShowRaw] = useState(false);
@@ -642,11 +673,20 @@ const JobBrief = ({
                 <Tag>未投递</Tag>
               )}
               {job.is_reply && <Tag color="cyan">已回复</Tag>}
-              {analysis && !analysis.parse_error && (
+              {analysis && !analysis.parse_error ? (
                 <Tag color={matchTone(analysis.match_score)}>
                   匹配 {analysis.match_score} 分
                 </Tag>
-              )}
+              ) : job.pre_match_score != null ? (
+                <Tag color={matchTone(job.pre_match_score)}>
+                  初筛 {job.pre_match_score}
+                </Tag>
+              ) : null}
+              {job.company_reply_stats &&
+                job.company_reply_stats.total_jobs >= 2 &&
+                job.company_reply_stats.replied_jobs === 0 && (
+                  <Tag>该公司 {job.company_reply_stats.total_jobs} 岗 0 回复</Tag>
+                )}
               {onBlacklistCompany && job.company_name.trim() && (
                 <Popconfirm
                   title={`将「${job.company_name}」加入全局屏蔽公司？`}
@@ -686,11 +726,20 @@ const JobBrief = ({
             <Tag>未投递</Tag>
           )}
           {job.is_reply && <Tag color="cyan">已回复</Tag>}
-          {analysis && !analysis.parse_error && (
+          {analysis && !analysis.parse_error ? (
             <Tag color={matchTone(analysis.match_score)}>
               匹配 {analysis.match_score} 分
             </Tag>
-          )}
+          ) : job.pre_match_score != null ? (
+            <Tag color={matchTone(job.pre_match_score)}>
+              初筛 {job.pre_match_score}
+            </Tag>
+          ) : null}
+          {job.company_reply_stats &&
+            job.company_reply_stats.total_jobs >= 2 &&
+            job.company_reply_stats.replied_jobs === 0 && (
+              <Tag>该公司 {job.company_reply_stats.total_jobs} 岗 0 回复</Tag>
+            )}
         </div>
       )}
 
@@ -801,6 +850,9 @@ const JobBrief = ({
         <MetaItem label="收录时间" value={shortTime(job.created_at)} />
         <MetaItem label="投递时间" value={shortTime(job.resume_sent_at)} />
         <MetaItem label="最近更新" value={shortTime(job.updated_at)} />
+        {job.recruiter_active_time?.trim() && (
+          <MetaItem label="招聘者活跃" value={job.recruiter_active_time.trim()} />
+        )}
         {parsed && parsed.highlights.length > 0 && (
           <MetaItem
             label="岗位条件"
@@ -816,6 +868,67 @@ const JobBrief = ({
           />
         )}
       </div>
+
+      {/* ── AI 语义初筛摘要 ── */}
+      {(job.pre_match_score != null || job.pre_match_reason?.trim()) && (
+        <div className="brief-pre-match">
+          <div className="brief-pre-match-head">
+            <span className="brief-pre-match-label">AI 初筛</span>
+            {job.pre_match_score != null && (
+              <Tag color={matchTone(job.pre_match_score)} style={{ margin: 0 }}>
+                {job.pre_match_score} 分
+              </Tag>
+            )}
+          </div>
+          {job.pre_match_reason?.trim() && (
+            <div className="brief-pre-match-reason">{job.pre_match_reason.trim()}</div>
+          )}
+        </div>
+      )}
+
+      {/* ── 同公司跨平台关联记录 ── */}
+      {job.cross_platform_siblings && job.cross_platform_siblings.length > 0 && (
+        <div className="brief-siblings">
+          <div className="brief-siblings-head">
+            同公司关联记录 · {job.cross_platform_siblings.length}
+          </div>
+          <div className="brief-siblings-list">
+            {job.cross_platform_siblings.map((sibling) => {
+              const siblingPlatform = formatSiblingPlatformMeta(sibling.platform);
+              const stageLabel = sibling.stage ? PIPELINE_STAGE_LABELS[sibling.stage] : null;
+              const createdMs = normalizeEpochMs(sibling.created_at);
+              return (
+                <button
+                  key={sibling.id}
+                  type="button"
+                  className={`brief-sibling-row${sibling.is_rejected ? " is-rejected" : ""}`}
+                  disabled={!onSelectJob}
+                  onClick={() => onSelectJob?.(sibling.id)}
+                >
+                  <Tag color={siblingPlatform.color} style={{ margin: 0 }}>
+                    {siblingPlatform.label}
+                  </Tag>
+                  <span className="brief-sibling-title" title={sibling.title}>
+                    {sibling.title}
+                  </span>
+                  {sibling.is_rejected ? (
+                    <Tag color="red" style={{ margin: 0 }}>
+                      曾婉拒
+                    </Tag>
+                  ) : stageLabel ? (
+                    <Tag style={{ margin: 0 }}>{stageLabel}</Tag>
+                  ) : null}
+                  {createdMs > 0 && (
+                    <span className="brief-sibling-time">
+                      {formatRelativeTime(createdMs)}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* ── JD 正文 ── */}
       {!parsed ? (

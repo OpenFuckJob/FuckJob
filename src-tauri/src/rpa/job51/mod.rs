@@ -5,13 +5,14 @@ use crate::{
     auto_analysis, browser,
     config::{AnalysisTrigger, AppRuntimeConfig},
     dao::{
-        job_detail_dao, manual_review_dao,
+        company_history_dao, job_detail_dao, manual_review_dao,
         model::{JobDetail, ManualReviewReason},
     },
     error::AppError,
+    llm::JobSemanticMatch,
     logger,
     rpa::{
-        common::RpaJob,
+        common::{record_decision_audit, AuditJobRef, RpaJob},
         human_pace::GreetPacer,
         run_flow::{current_job_task_id, is_job_task_stop_requested, PLATFORM_DAILY_CAP_PREFIX},
         schedule::{BudgetVerdict, RoundBudget},
@@ -759,6 +760,7 @@ pub async fn deliver_on_page(
                     });
                     continue;
                 }
+                let profile_id = config.active_job_profile.as_ref().map(|p| p.id.as_str());
                 let pre_decision = verify::pre_filter_decision_with_global(
                     &job.title,
                     &job.company_name,
@@ -774,6 +776,45 @@ pub async fn deliver_on_page(
                         "51job 列表前置过滤跳过 {} - {}（{}）",
                         job.title, job.company_name, pre_decision.reason
                     ))?;
+                    if !config.replay_config.dry_run {
+                        let (category, matched_rule) =
+                            verify::classify_filter_reason(&pre_decision.reason);
+                        record_decision_audit(
+                            AuditJobRef::from_rpa_job(&job, &id, profile_id),
+                            "skipped",
+                            category,
+                            pre_decision.reason,
+                            matched_rule,
+                            None,
+                        );
+                    }
+                    continue;
+                }
+                if let Some(block) = company_history_dao::check_company_guard(
+                    &job.company_name,
+                    &job.title,
+                    "51job",
+                    &config.job_filter_config,
+                    chrono::Utc::now().timestamp_millis(),
+                ) {
+                    let reason = block.reason(&job.company_name);
+                    crate::task::update_current_task_progress(|progress| {
+                        progress.skip_company += 1;
+                    });
+                    logger::info(format!(
+                        "51job 列表前置过滤跳过 {} - {}（{}）",
+                        job.title, job.company_name, reason
+                    ))?;
+                    if !config.replay_config.dry_run {
+                        record_decision_audit(
+                            AuditJobRef::from_rpa_job(&job, &id, profile_id),
+                            "skipped",
+                            block.category(),
+                            reason,
+                            block.matched_rule(),
+                            None,
+                        );
+                    }
                     continue;
                 }
                 if config.job_filter_config.max_greets_per_company > 0 {
@@ -792,6 +833,19 @@ pub async fn deliver_on_page(
                             "51job 列表前置过滤跳过 {} - {}（{}）",
                             job.title, job.company_name, reason
                         ))?;
+                        if !config.replay_config.dry_run {
+                            record_decision_audit(
+                                AuditJobRef::from_rpa_job(&job, &id, profile_id),
+                                "skipped",
+                                "company_cap",
+                                reason,
+                                Some(format!(
+                                    "max_greets_per_company={}",
+                                    config.job_filter_config.max_greets_per_company
+                                )),
+                                None,
+                            );
+                        }
                         continue;
                     }
                 }
@@ -1093,14 +1147,28 @@ async fn process_detail(
     if job.detail.trim().is_empty() {
         bail!("职位职责未加载，跳过投递");
     }
+    let id = format!("51job:{}", job.platform_job_id);
+    let profile_id = config.active_job_profile.as_ref().map(|p| p.id.as_str());
     let filter=verify::filter_decision(job, config);
     if !filter.matched {
         crate::task::update_current_task_progress(|progress| {
             progress.record_filter_skip(&filter.reason);
         });
         logger::info(format!("51job岗位规则筛选未通过：{}，{}",job.title,filter.reason))?;
+        if !config.replay_config.dry_run {
+            let (category, matched_rule) = verify::classify_filter_reason(&filter.reason);
+            record_decision_audit(
+                AuditJobRef::from_rpa_job(job, &id, profile_id),
+                "skipped",
+                category,
+                filter.reason,
+                matched_rule,
+                None,
+            );
+        }
         return Ok(false);
     }
+    let mut pre_match: Option<JobSemanticMatch> = None;
     if config.job_filter_config.enable_semantic_filter {
         let decision = crate::llm::evaluate_job_match(config, job).await?;
         if !decision.matched {
@@ -1111,8 +1179,19 @@ async fn process_detail(
                 "51job岗位复核未通过（{}分）：{}",
                 decision.score, decision.reason
             ))?;
+            if !config.replay_config.dry_run {
+                record_decision_audit(
+                    AuditJobRef::from_rpa_job(job, &id, profile_id),
+                    "skipped",
+                    "ai",
+                    decision.reason,
+                    None,
+                    Some(decision.score),
+                );
+            }
             return Ok(false);
         }
+        pre_match = Some(decision);
     }
     let decision = agent::run(&ApplyTask { config, job }, config).await?.output;
     logger::info(format!(
@@ -1124,11 +1203,20 @@ async fn process_detail(
             crate::task::update_current_task_progress(|progress| {
                 progress.skip_ai += 1;
             });
+            if !config.replay_config.dry_run {
+                record_decision_audit(
+                    AuditJobRef::from_rpa_job(job, &id, profile_id),
+                    "skipped",
+                    "ai",
+                    decision.reason,
+                    None,
+                    Some(decision.confidence),
+                );
+            }
         }
         return Ok(false);
     }
-    let id = format!("51job:{}", job.platform_job_id);
-    let mut record = build_record(job, config, active_query);
+    let mut record = build_record(job, config, active_query, pre_match.as_ref());
     auto_analysis::schedule(&record, AnalysisTrigger::FilterPassed, config);
     let state = js(
         page,
@@ -1208,6 +1296,24 @@ async fn process_detail(
                 record.updated_at = now;
                 job_detail_dao::update(&id, record.clone())?;
                 manual_review_dao::resolve("51job", &job.platform_job_id)?;
+                let _ = company_history_dao::record_greet(
+                    &id,
+                    "51job",
+                    &record.company_name,
+                    &record.title,
+                    chrono::Utc::now().timestamp_millis(),
+                );
+                record_decision_audit(
+                    AuditJobRef::from_rpa_job(job, &id, profile_id),
+                    "greeted",
+                    "greeted",
+                    record
+                        .pre_match_reason
+                        .clone()
+                        .unwrap_or_else(|| "51job 投递成功".to_string()),
+                    None,
+                    record.pre_match_score.or(Some(decision.confidence)),
+                );
                 logger::info(format!("51job确认投递成功：{}，原始JD已保存", job.title))?;
                 auto_analysis::schedule(&record, AnalysisTrigger::GreetSent, config);
                 return Ok(true);
@@ -1329,7 +1435,12 @@ async fn select_resume(page: &Page) -> Result<()> {
     bail!("51job 简历提交后弹窗仍未关闭，保留待办防止重复提交");
 }
 
-fn build_record(job: &RpaJob, config: &AppRuntimeConfig, active_query: &str) -> JobDetail {
+fn build_record(
+    job: &RpaJob,
+    config: &AppRuntimeConfig,
+    active_query: &str,
+    pre_match: Option<&JobSemanticMatch>,
+) -> JobDetail {
     let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let profile = config.active_job_profile.as_ref();
     let search_query = (!active_query.trim().is_empty())
@@ -1362,6 +1473,9 @@ fn build_record(job: &RpaJob, config: &AppRuntimeConfig, active_query: &str) -> 
         pipeline_stage: None,
         notes: None,
         interview_at: None,
+        recruiter_active_time: job.recruiter_active_time.clone(),
+        pre_match_score: pre_match.map(|m| m.score),
+        pre_match_reason: pre_match.map(|m| m.reason.clone()),
         search_query,
         greet_mode: Some("direct".to_string()),
         created_at: now.clone(),
@@ -1609,8 +1723,18 @@ mod tests {
             "detail_url": "https://jobs.51job.com/shenzhen/87654321.html"
         }))
         .unwrap();
-        let record = build_record(&job, &config, "Go");
+        let pre_match = JobSemanticMatch {
+            matched: true,
+            score: 82,
+            reason: "51job 语义复核通过".to_string(),
+        };
+        let record = build_record(&job, &config, "Go", Some(&pre_match));
         assert_eq!(record.search_query.as_deref(), Some("Go"));
         assert_eq!(record.greet_mode.as_deref(), Some("direct"));
+        assert_eq!(record.pre_match_score, Some(82));
+        assert_eq!(
+            record.pre_match_reason.as_deref(),
+            Some("51job 语义复核通过")
+        );
     }
 }

@@ -1,7 +1,10 @@
 pub mod analysis_dao;
 pub mod auto_reply_log_dao;
 pub mod chat_message_dao;
+pub mod company_history_dao;
+pub mod decision_audit_dao;
 pub mod job_detail_dao;
+pub mod llm_usage_dao;
 pub mod manual_review_dao;
 pub mod model;
 pub mod processed_job_dao;
@@ -90,6 +93,9 @@ pub fn init(data_dir: &Path) -> Result<()> {
     manual_review_dao::init(data_dir)?;
     processed_job_dao::init(data_dir)?;
     sync_state_dao::init(data_dir)?;
+    company_history_dao::init(data_dir)?;
+    decision_audit_dao::init(data_dir)?;
+    llm_usage_dao::init(data_dir)?;
     Ok(())
 }
 

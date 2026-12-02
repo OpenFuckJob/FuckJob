@@ -457,6 +457,67 @@
   color: #fbbf24;
 }
 
+.job-card-sibling {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 6px;
+  background: rgba(14, 165, 233, 0.12);
+  color: #0284c7;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.job-card-sibling.is-rejected {
+  background: rgba(239, 68, 68, 0.14);
+  color: #dc2626;
+}
+
+[data-theme="dark"] .job-card-sibling {
+  background: rgba(56, 189, 248, 0.18);
+  color: #7dd3fc;
+}
+
+[data-theme="dark"] .job-card-sibling.is-rejected {
+  background: rgba(239, 68, 68, 0.22);
+  color: #fca5a5;
+}
+
+.job-card-low-reply {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 6px;
+  background: var(--of-surface-subtle, #f1f5f9);
+  border: 1px solid var(--of-border, #e2e8f0);
+  color: var(--of-text-muted, #64748b);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.job-table-company-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.job-table-company-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.job-table-company-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
 .job-card-preview {
   font-size: 11.5px;
   line-height: 1.45;
@@ -766,6 +827,101 @@
   background: var(--of-surface-subtle, #f1f5f9);
   color: var(--of-text-secondary, #475569);
   font-size: 11.5px;
+}
+
+.brief-pre-match {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--of-border, #e8ecf2);
+  background: var(--of-surface-subtle, #f8fafc);
+}
+
+.brief-pre-match-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.brief-pre-match-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--of-text, #0f172a);
+}
+
+.brief-pre-match-reason {
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--of-text-secondary, #475569);
+}
+
+.brief-siblings {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--of-border, #e8ecf2);
+  background: var(--of-surface-subtle, #f8fafc);
+}
+
+.brief-siblings-head {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--of-text, #0f172a);
+}
+
+.brief-siblings-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.brief-sibling-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--of-border, #e8ecf2);
+  background: var(--of-surface, #ffffff);
+  color: var(--of-text, #0f172a);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.brief-sibling-row:hover:not(:disabled) {
+  border-color: var(--of-accent, #4f46e5);
+  background: var(--of-accent-soft, rgba(79, 70, 229, 0.06));
+}
+
+.brief-sibling-row:disabled {
+  cursor: default;
+}
+
+.brief-sibling-row.is-rejected {
+  border-color: rgba(239, 68, 68, 0.3);
+}
+
+.brief-sibling-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.brief-sibling-time {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--of-text-subtle, #94a3b8);
+  font-variant-numeric: tabular-nums;
 }
 
 .brief-sections {

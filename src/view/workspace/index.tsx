@@ -20,6 +20,7 @@ import {
   CopyOutlined,
   EyeInvisibleOutlined,
   EyeOutlined,
+  FileSearchOutlined,
   FilterOutlined,
   LoadingOutlined,
   SearchOutlined,
@@ -75,6 +76,11 @@ import type {
   JobPipelineStage,
   PlatformSyncMeta,
 } from "../../types/job-detail";
+import {
+  formatCny,
+  formatTokenCount,
+  type LlmUsageSummary,
+} from "../../types/audit";
 import { useJobDataRefresh } from "../../hooks/useJobDataRefresh";
 import { useManualReview } from "../../hooks/useManualReview";
 import {
@@ -100,6 +106,7 @@ import PeriodicDeliverySection, {
 import "./style.css";
 
 const LazyManualReviewDrawer = lazy(() => import("./manual-review-drawer"));
+const LazyDecisionAuditDrawer = lazy(() => import("./DecisionAuditDrawer"));
 
 type CheckPhase = EnvironmentCheckPhase;
 
@@ -581,13 +588,18 @@ export function resolveSkipChipTarget(
     case "salary_span":
     case "company":
     case "company_cap":
+    case "company_cooldown":
+    case "cross_platform_dup":
       return { group: "job", mode: "advanced", jobFilterTab: "guard" };
     case "keyword":
+    case "blacklist":
       return { group: "job", mode: "advanced", jobFilterTab: "basic" };
     case "inactive":
     case "headhunter":
     case "ai":
       return { group: "job", mode: "advanced", jobFilterTab: "platform" };
+    case "greet_skip":
+      return { group: "greet", mode: "advanced", jobFilterTab: "basic" };
     default:
       return null;
   }
@@ -659,6 +671,12 @@ export interface WorkspacePageProps {
   onOpenConversation?: (jobId: string) => void;
   pendingReviewCount?: number;
   onOpenManualReview?: () => void;
+  onBlacklistCompany?: (
+    companyName: string,
+  ) => void | boolean | { ok: boolean; warning?: string };
+  onAddExcludeKeyword?: (
+    keyword: string,
+  ) => void | boolean | { ok: boolean; warning?: string };
   externalTasks?: JobTaskInfo[];
   onRefreshExternalTasks?: () => Promise<void>;
 }
@@ -677,6 +695,8 @@ const WorkspacePage = ({
   onOpenConversation,
   pendingReviewCount: externalPendingReviewCount,
   onOpenManualReview,
+  onBlacklistCompany,
+  onAddExcludeKeyword,
   externalTasks,
   onRefreshExternalTasks,
 }: WorkspacePageProps) => {
@@ -729,6 +749,12 @@ const WorkspacePage = ({
   const setPlatform = onPlatformChange ?? setLocalPlatform;
   const [proactiveReadiness, setProactiveReadiness] = useState<ReadinessReport | null>(null);
   const [reviewDrawerOpen, setReviewDrawerOpen] = useState(false);
+  const [auditDrawerOpen, setAuditDrawerOpen] = useState(false);
+  const [auditDrawerMounted, setAuditDrawerMounted] = useState(false);
+  const [auditInitialPlatform, setAuditInitialPlatform] = useState<PlatformKind | "all">("all");
+  const [auditInitialCategory, setAuditInitialCategory] = useState<string>("all");
+  const [auditProfileId, setAuditProfileId] = useState<string | null>(null);
+  const [llmUsage, setLlmUsage] = useState<LlmUsageSummary | null>(null);
   const usesExternalReview = onOpenManualReview !== undefined;
   const manualReview = useManualReview(!usesExternalReview);
   const [modalPlatform, setModalPlatform] = useState<PlatformKind>("boss");
@@ -768,10 +794,13 @@ const WorkspacePage = ({
 
   const loadJobs = useCallback(async () => {
     try {
-      const [jobsResult, countsResult, syncResult] = await Promise.all([
+      const [jobsResult, countsResult, syncResult, usageResult] = await Promise.all([
         invoke<CommandResult<JobListItem[]>>("job_list_with_status"),
         invoke<CommandResult<TodayGreetCounts>>("job_today_greet_counts").catch(() => null),
         invoke<CommandResult<PlatformSyncMeta[]>>("job_sync_status").catch(() => null),
+        invoke<CommandResult<LlmUsageSummary>>("get_llm_usage_summary", { days: 7 }).catch(
+          () => null,
+        ),
       ]);
       if (jobsResult.success && jobsResult.data) {
         setJobs(jobsResult.data);
@@ -782,10 +811,54 @@ const WorkspacePage = ({
       if (syncResult?.success && syncResult.data) {
         setSyncMetaList(syncResult.data);
       }
+      if (
+        usageResult?.success &&
+        usageResult.data &&
+        typeof usageResult.data.today_cost_cny === "number"
+      ) {
+        setLlmUsage(usageResult.data);
+      }
     } catch {
       // ignore
     }
   }, []);
+
+  const openAuditDrawer = useCallback(
+    (
+      targetPlatform: PlatformKind | "all" = "all",
+      targetCategory = "all",
+      profileId?: string | null,
+    ) => {
+      setAuditInitialPlatform(targetPlatform);
+      setAuditInitialCategory(targetCategory);
+      setAuditProfileId(profileId ?? null);
+      setAuditDrawerMounted(true);
+      setAuditDrawerOpen(true);
+    },
+    [],
+  );
+
+  const handleAdjustAuditRule = useCallback(
+    (category: string) => {
+      if (!onOpenConfig) return;
+      if (
+        auditProfileId &&
+        getJobProfiles(config).some((profile) => profile.id === auditProfileId)
+      ) {
+        setSelectedProfileId(auditProfileId);
+      }
+      const target = resolveSkipChipTarget(category) ?? {
+        group: "job" as ConfigGroup,
+        mode: "advanced" as ConfigViewMode,
+        jobFilterTab: "guard" as JobFilterTab,
+      };
+      setAuditDrawerOpen(false);
+      onOpenConfig(target.group, target.mode, {
+        jobFilterTab: target.jobFilterTab,
+      });
+    },
+    [auditProfileId, config, onOpenConfig, setSelectedProfileId],
+  );
 
   useJobDataRefresh(loadJobs);
 
@@ -1907,6 +1980,28 @@ const WorkspacePage = ({
                   </Button>
                 )}
               </div>
+
+              <div className="ws-utility-bar">
+                <Button
+                  size="small"
+                  type="text"
+                  icon={<FileSearchOutlined />}
+                  onClick={() => openAuditDrawer(platform, "all", activeProfile.id)}
+                >
+                  决策记录
+                </Button>
+                {llmUsage && (llmUsage.today_cost_cny > 0 || llmUsage.budget_exceeded) && (
+                  <button
+                    type="button"
+                    className={`ws-llm-cost-pill${llmUsage.budget_exceeded ? " is-exceeded" : ""}`}
+                    title={`今日 ${formatTokenCount(llmUsage.today_tokens)} · 点击查看模型用量与预算`}
+                    onClick={() => onOpenConfig?.("llm", "advanced")}
+                  >
+                    <span>AI 今日 {formatCny(llmUsage.today_cost_cny)}</span>
+                    {llmUsage.budget_exceeded && <span>· 超预算</span>}
+                  </button>
+                )}
+              </div>
             </div>
           </Space>
         </Card>
@@ -2091,34 +2186,25 @@ const WorkspacePage = ({
                             >
                               <span className="ws-telemetry-skip-label">跳过</span>
                               {skipChips.map((chip) => {
-                                const target = resolveSkipChipTarget(chip.key);
-                                return chip.actionable && target && onOpenConfig ? (
+                                const auditCategory =
+                                  chip.key === "existing" ? "cross_platform_dup" : chip.key;
+                                return (
                                   <button
                                     key={chip.key}
                                     type="button"
                                     className="ws-skip-chip is-actionable"
-                                    title="调整筛选条件"
+                                    title="查看跳过决策记录"
                                     onClick={(event) => {
                                       event.stopPropagation();
-                                      if (
-                                        task.profile_id &&
-                                        getJobProfiles(config).some(
-                                          (profile) => profile.id === task.profile_id,
-                                        )
-                                      ) {
-                                        setSelectedProfileId(task.profile_id);
-                                      }
-                                      onOpenConfig(target.group, target.mode, {
-                                        jobFilterTab: target.jobFilterTab,
-                                      });
+                                      openAuditDrawer(
+                                        task.platform,
+                                        auditCategory,
+                                        task.profile_id,
+                                      );
                                     }}
                                   >
                                     {chip.label} {chip.count}
                                   </button>
-                                ) : (
-                                  <span key={chip.key} className="ws-skip-chip">
-                                    {chip.label} {chip.count}
-                                  </span>
                                 );
                               })}
                             </div>
@@ -2429,6 +2515,19 @@ const WorkspacePage = ({
                   }
                 : undefined
             }
+          />
+        </Suspense>
+      )}
+      {auditDrawerMounted && (
+        <Suspense fallback={null}>
+          <LazyDecisionAuditDrawer
+            open={auditDrawerOpen}
+            onClose={() => setAuditDrawerOpen(false)}
+            initialPlatform={auditInitialPlatform}
+            initialCategory={auditInitialCategory}
+            onBlacklistCompany={onBlacklistCompany}
+            onAddExcludeKeyword={onAddExcludeKeyword}
+            onAdjustRule={onOpenConfig ? handleAdjustAuditRule : undefined}
           />
         </Suspense>
       )}

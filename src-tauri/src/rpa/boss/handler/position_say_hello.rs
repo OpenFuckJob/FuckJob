@@ -8,10 +8,16 @@ use crate::{
         AnalysisTrigger, AppRuntimeConfig, BossFilterConfig, BossRecruiterActiveThreshold,
         JobFilterConfig, ReplyResource,
     },
-    dao::{job_detail_dao, model::JobDetail},
+    dao::{
+        company_history_dao::{self, CompanyGuardBlock},
+        job_detail_dao,
+        model::JobDetail,
+    },
+    llm::JobSemanticMatch,
     logger,
     rpa::{
         boss::{handler::send_messages, model::GreetJob},
+        common::{record_decision_audit, AuditJobRef},
         conversation::SendVerdict,
         greet::build_greet_resources,
         human_input,
@@ -236,6 +242,10 @@ pub async fn position_say_hello_on_page(
                     progress.phase = "扫描岗位中".to_string();
                     progress.scanned += 1;
                 });
+                let profile_id = app_runtime_config
+                    .active_job_profile
+                    .as_ref()
+                    .map(|profile| profile.id.as_str());
                 let greet_job = match read_job_card(
                     page,
                     &job_card_area_ele,
@@ -243,6 +253,7 @@ pub async fn position_say_hello_on_page(
                     &app_runtime_config.job_filter_config,
                     &app_runtime_config.global_company_blacklist,
                     &app_runtime_config.platform_filter_config.boss,
+                    profile_id,
                     &mut pacer,
                 ) {
                     Ok(CardOutcome::Ready(greet_job)) => *greet_job,
@@ -306,6 +317,18 @@ pub async fn position_say_hello_on_page(
                         progress.skip_inactive += 1;
                     });
                     logger::info(format!("岗位招聘者活跃度不满足要求，跳过：{reason}"))?;
+                    record_decision_audit(
+                        AuditJobRef::from_rpa_job(
+                            &greet_job,
+                            &greet_job.platform_job_id,
+                            profile_id,
+                        ),
+                        "skipped",
+                        "inactive",
+                        reason,
+                        None,
+                        None,
+                    );
                     processed_job_ids.insert(greet_job.platform_job_id.clone());
                     reject_job(&greet_job.platform_job_id);
                     if !pacer.after_detail_view().await {
@@ -321,6 +344,20 @@ pub async fn position_say_hello_on_page(
                         progress.record_filter_skip(&filter_decision.reason);
                     });
                     logger::info(format!("岗位不匹配，跳过：{}", filter_decision.reason))?;
+                    let (category, matched_rule) =
+                        verify::classify_filter_reason(&filter_decision.reason);
+                    record_decision_audit(
+                        AuditJobRef::from_rpa_job(
+                            &greet_job,
+                            &greet_job.platform_job_id,
+                            profile_id,
+                        ),
+                        "skipped",
+                        category,
+                        filter_decision.reason,
+                        matched_rule,
+                        None,
+                    );
                     processed_job_ids.insert(greet_job.platform_job_id.clone());
                     reject_job(&greet_job.platform_job_id);
                     if !pacer.after_detail_view().await {
@@ -328,12 +365,16 @@ pub async fn position_say_hello_on_page(
                     }
                     continue;
                 }
+                let mut pre_match: Option<JobSemanticMatch> = None;
                 if app_runtime_config.job_filter_config.enable_semantic_filter {
                     match crate::llm::evaluate_job_match(&app_runtime_config, &greet_job).await {
-                        Ok(decision) if decision.matched => logger::info(format!(
-                            "AI 岗位复核通过（{}分）：{}",
-                            decision.score, decision.reason
-                        ))?,
+                        Ok(decision) if decision.matched => {
+                            logger::info(format!(
+                                "AI 岗位复核通过（{}分）：{}",
+                                decision.score, decision.reason
+                            ))?;
+                            pre_match = Some(decision);
+                        }
                         Ok(decision) => {
                             stats.skipped_ai += 1;
                             crate::task::update_current_task_progress(|progress| {
@@ -343,6 +384,18 @@ pub async fn position_say_hello_on_page(
                                 "AI 岗位复核未通过，跳过（{}分）：{}",
                                 decision.score, decision.reason
                             ))?;
+                            record_decision_audit(
+                                AuditJobRef::from_rpa_job(
+                                    &greet_job,
+                                    &greet_job.platform_job_id,
+                                    profile_id,
+                                ),
+                                "skipped",
+                                "ai",
+                                decision.reason,
+                                None,
+                                Some(decision.score),
+                            );
                             processed_job_ids.insert(greet_job.platform_job_id.clone());
                             reject_job(&greet_job.platform_job_id);
                             if !pacer.after_detail_view().await {
@@ -356,6 +409,18 @@ pub async fn position_say_hello_on_page(
                                 progress.skip_ai += 1;
                             });
                             logger::warning(format!("AI 岗位复核失败，为避免误投已跳过：{}", error))?;
+                            record_decision_audit(
+                                AuditJobRef::from_rpa_job(
+                                    &greet_job,
+                                    &greet_job.platform_job_id,
+                                    profile_id,
+                                ),
+                                "skipped",
+                                "ai",
+                                format!("AI 岗位复核失败：{error}"),
+                                None,
+                                None,
+                            );
                             if !pacer.after_detail_view().await {
                                 break 'outer StopReason::UserStopped;
                             }
@@ -370,6 +435,7 @@ pub async fn position_say_hello_on_page(
                         &greet_job,
                         &app_runtime_config,
                         Some(active_query.as_str()),
+                        pre_match.as_ref(),
                     ),
                     AnalysisTrigger::FilterPassed,
                     &app_runtime_config,
@@ -379,6 +445,7 @@ pub async fn position_say_hello_on_page(
                     greet_job.clone(),
                     app_runtime_config.clone(),
                     active_query.as_str(),
+                    pre_match,
                 )
                 .await
                 {
@@ -851,6 +918,7 @@ fn card_failure_message(error: &anyhow::Error) -> String {
     format!("处理岗位卡片失败，跳过当前岗位，继续处理：{error}")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_job_card(
     page: &Page,
     job_card_area_ele: &Element,
@@ -858,6 +926,7 @@ fn read_job_card(
     job_filter_config: &JobFilterConfig,
     global_company_blacklist: &[String],
     boss_filter_config: &BossFilterConfig,
+    profile_id: Option<&str>,
     pacer: &mut GreetPacer,
 ) -> Result<CardOutcome, anyhow::Error> {
     if job_card_area_ele.attr("class")?.contains("is-seen") {
@@ -872,16 +941,57 @@ fn read_job_card(
         .element(".job-name")?
         .ok_or_else(|| anyhow::anyhow!("未找到岗位名称链接"))?;
     let job_href = job_name_ele.attr("href").unwrap_or_default();
+    let job_detail_url = if job_href.trim().is_empty() {
+        String::new()
+    } else {
+        format!("https://www.zhipin.com{}", job_href)
+    };
 
-    let job_id =
-        extract_job_id(&format!("https://www.zhipin.com{}", job_href)).map(|s| s.to_string());
+    let job_id = extract_job_id(&job_detail_url).map(|s| s.to_string());
     if let Some(ref id) = job_id {
         if processed_job_ids.contains(id.as_str()) {
             return Ok(CardOutcome::Skipped(SkipReason::AlreadyProcessed));
         }
     }
 
+    let card_location = job_card_ele
+        .element(".company-location")
+        .ok()
+        .flatten()
+        .and_then(|ele| ele.text_content().ok());
+
     if boss_filter_config.exclude_headhunter_jobs && is_headhunter_job_card(&job_card_ele)? {
+        let title_preview = job_name_ele.text_content().unwrap_or_default();
+        let company_preview = job_card_ele
+            .element(".boss-name")
+            .ok()
+            .flatten()
+            .and_then(|ele| ele.text_content().ok())
+            .unwrap_or_default();
+        let salary_preview = job_card_ele
+            .element(".job-salary")
+            .ok()
+            .flatten()
+            .and_then(|ele| ele.text_content().ok())
+            .map(|raw| decode_salary(&raw))
+            .unwrap_or_default();
+        record_decision_audit(
+            AuditJobRef {
+                job_id: job_id.as_deref().unwrap_or(""),
+                platform: "boss",
+                title: &title_preview,
+                company_name: &company_preview,
+                salary: &salary_preview,
+                location: card_location.as_deref(),
+                source_url: (!job_detail_url.is_empty()).then_some(job_detail_url.as_str()),
+                profile_id,
+            },
+            "skipped",
+            "headhunter",
+            "检测到猎头岗位，已按配置跳过",
+            Some("exclude_headhunter_jobs".to_string()),
+            None,
+        );
         if let Some(ref id) = job_id {
             processed_job_ids.insert(id.clone());
             reject_job(id);
@@ -890,7 +1000,7 @@ fn read_job_card(
     }
 
     // 零点击前置过滤：在点击展开详情之前，先用列表卡片上的标题、公司、薪资、
-    // 同公司建联上限及卡片级活跃度筛掉明显不匹配的岗位，大幅降低详情页浏览频次。
+    // 同公司冷却/跨平台去重/建联上限及卡片级活跃度筛掉明显不匹配的岗位，大幅降低详情页浏览频次。
     let job_name = job_name_ele.text_content()?;
     let salary_text = job_card_ele
         .element(".job-salary")?
@@ -916,6 +1026,24 @@ fn read_job_card(
             company_text.trim(),
             pre_decision.reason
         ));
+        let (category, matched_rule) = verify::classify_filter_reason(&pre_decision.reason);
+        record_decision_audit(
+            AuditJobRef {
+                job_id: job_id.as_deref().unwrap_or(""),
+                platform: "boss",
+                title: &job_name,
+                company_name: &company_text,
+                salary: &decoded_salary,
+                location: card_location.as_deref(),
+                source_url: (!job_detail_url.is_empty()).then_some(job_detail_url.as_str()),
+                profile_id,
+            },
+            "skipped",
+            category,
+            pre_decision.reason.clone(),
+            matched_rule,
+            None,
+        );
         if let Some(ref id) = job_id {
             processed_job_ids.insert(id.clone());
             reject_job(id);
@@ -923,6 +1051,46 @@ fn read_job_card(
         return Ok(CardOutcome::Skipped(classify_pre_filter_skip(
             &pre_decision.reason,
         )));
+    }
+
+    if let Some(block) = company_history_dao::check_company_guard(
+        &company_text,
+        &job_name,
+        "boss",
+        job_filter_config,
+        chrono::Utc::now().timestamp_millis(),
+    ) {
+        let reason = block.reason(&company_text);
+        let _ = logger::info(format!(
+            "列表前置过滤跳过：{} - {}（{}）",
+            job_name.trim(),
+            company_text.trim(),
+            reason
+        ));
+        record_decision_audit(
+            AuditJobRef {
+                job_id: job_id.as_deref().unwrap_or(""),
+                platform: "boss",
+                title: &job_name,
+                company_name: &company_text,
+                salary: &decoded_salary,
+                location: card_location.as_deref(),
+                source_url: (!job_detail_url.is_empty()).then_some(job_detail_url.as_str()),
+                profile_id,
+            },
+            "skipped",
+            block.category(),
+            reason,
+            block.matched_rule(),
+            None,
+        );
+        if let Some(ref id) = job_id {
+            processed_job_ids.insert(id.clone());
+            if matches!(block, CompanyGuardBlock::CrossPlatformDuplicate { .. }) {
+                reject_job(id);
+            }
+        }
+        return Ok(CardOutcome::Skipped(SkipReason::PreFilteredCompany));
     }
 
     if job_filter_config.max_greets_per_company > 0 {
@@ -939,6 +1107,26 @@ fn read_job_card(
                 company_text.trim(),
                 reason
             ));
+            record_decision_audit(
+                AuditJobRef {
+                    job_id: job_id.as_deref().unwrap_or(""),
+                    platform: "boss",
+                    title: &job_name,
+                    company_name: &company_text,
+                    salary: &decoded_salary,
+                    location: card_location.as_deref(),
+                    source_url: (!job_detail_url.is_empty()).then_some(job_detail_url.as_str()),
+                    profile_id,
+                },
+                "skipped",
+                "company_cap",
+                reason,
+                Some(format!(
+                    "max_greets_per_company={}",
+                    job_filter_config.max_greets_per_company
+                )),
+                None,
+            );
             if let Some(ref id) = job_id {
                 processed_job_ids.insert(id.clone());
                 reject_job(id);
@@ -959,6 +1147,23 @@ fn read_job_card(
                 company_text.trim(),
                 reason
             ));
+            record_decision_audit(
+                AuditJobRef {
+                    job_id: job_id.as_deref().unwrap_or(""),
+                    platform: "boss",
+                    title: &job_name,
+                    company_name: &company_text,
+                    salary: &decoded_salary,
+                    location: card_location.as_deref(),
+                    source_url: (!job_detail_url.is_empty()).then_some(job_detail_url.as_str()),
+                    profile_id,
+                },
+                "skipped",
+                "inactive",
+                reason,
+                None,
+                None,
+            );
             if let Some(ref id) = job_id {
                 processed_job_ids.insert(id.clone());
                 reject_job(id);
@@ -1701,6 +1906,7 @@ fn build_job_detail(
     greet_job: &GreetJob,
     config: &AppRuntimeConfig,
     active_query: Option<&str>,
+    pre_match: Option<&JobSemanticMatch>,
 ) -> JobDetail {
     let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let active = config.active_job_profile.as_ref();
@@ -1733,6 +1939,9 @@ fn build_job_detail(
         location: greet_job.location.clone(),
         is_reply: false,
         is_send_resume: false,
+        recruiter_active_time: greet_job.recruiter_active_time.clone(),
+        pre_match_score: pre_match.map(|m| m.score),
+        pre_match_reason: pre_match.map(|m| m.reason.clone()),
         created_at: now.clone(),
         resume_sent_at: None,
         updated_at: now,
@@ -1749,12 +1958,34 @@ fn save_job_detail(
     greet_job: &GreetJob,
     config: &AppRuntimeConfig,
     active_query: Option<&str>,
+    pre_match: Option<&JobSemanticMatch>,
 ) -> JobDetail {
-    let job_detail = build_job_detail(job_id, greet_job, config, active_query);
+    let job_detail = build_job_detail(job_id, greet_job, config, active_query, pre_match);
 
     if let Err(e) = job_detail_dao::create(job_detail.clone()) {
         let _ = logger::warning(format!("保存岗位数据失败: {}", e));
     }
+    let _ = company_history_dao::record_greet(
+        &job_detail.id,
+        "boss",
+        &job_detail.company_name,
+        &job_detail.title,
+        chrono::Utc::now().timestamp_millis(),
+    );
+    record_decision_audit(
+        AuditJobRef::from_rpa_job(
+            greet_job,
+            &job_detail.id,
+            config.active_job_profile.as_ref().map(|p| p.id.as_str()),
+        ),
+        "greeted",
+        "greeted",
+        pre_match
+            .map(|m| m.reason.clone())
+            .unwrap_or_else(|| "初次沟通成功".to_string()),
+        None,
+        pre_match.map(|m| m.score),
+    );
     job_detail
 }
 
@@ -1937,6 +2168,7 @@ async fn handle_greet(
     greet_job: GreetJob,
     config: AppRuntimeConfig,
     active_query: &str,
+    pre_match: Option<JobSemanticMatch>,
 ) -> Result<bool, anyhow::Error> {
     // 工作标签直接打开已知岗位详情，避免重新定位列表中的分页卡片；ScopedTab 保证异常退出不泄漏标签。
     let work_tab = browser::ScopedTab::new(browser::new_stealth_tab(browser_page)?);
@@ -1944,7 +2176,15 @@ async fn handle_greet(
     work_page.goto(work_tab_navigation_url(&greet_job))?;
     work_page.wait(GREET_BUTTON_SELECTOR, Duration::from_secs(30))?;
     sleep_random_ms(500, 800);
-    handle_greet_on_work_tab(browser_page, work_page, greet_job, config, active_query).await
+    handle_greet_on_work_tab(
+        browser_page,
+        work_page,
+        greet_job,
+        config,
+        active_query,
+        pre_match,
+    )
+    .await
 }
 
 fn work_tab_navigation_url(greet_job: &GreetJob) -> &str {
@@ -1957,6 +2197,7 @@ async fn handle_greet_on_work_tab(
     greet_job: GreetJob,
     config: AppRuntimeConfig,
     active_query: &str,
+    pre_match: Option<JobSemanticMatch>,
 ) -> Result<bool, anyhow::Error> {
     // 1. 在工作标签的岗位详情页中等待并匹配沟通按钮
     let mut current_job_ready = false;
@@ -2017,8 +2258,14 @@ async fn handle_greet_on_work_tab(
         // 弹窗或带岗位 ID 的 URL。这是可用的建联成功信号。
         if is_chat_page_url(&work_page.url()?) {
             logger::info("工作标签已进入聊天页，正在发送招呼")?;
-            return handle_send_message_on_chat_page(work_page, greet_job, config, active_query)
-                .await;
+            return handle_send_message_on_chat_page(
+                work_page,
+                greet_job,
+                config,
+                active_query,
+                pre_match,
+            )
+            .await;
         }
 
         if let Ok(Some(dialog_title)) = work_page.ele(".greet-boss-dialog h3") {
@@ -2111,6 +2358,7 @@ async fn handle_greet_on_work_tab(
             &greet_job,
             &config,
             Some(active_query),
+            pre_match.as_ref(),
         );
         auto_analysis::schedule(&saved, AnalysisTrigger::GreetSent, &config);
         return Ok(true);
@@ -2144,7 +2392,7 @@ async fn handle_greet_on_work_tab(
     let chat_tab = browser::ScopedTab::new(browser::new_stealth_tab(browser_page)?);
     let page = chat_tab.page();
     page.goto(&chat_url)?;
-    handle_send_message_on_chat_page(page, greet_job, config, active_query).await
+    handle_send_message_on_chat_page(page, greet_job, config, active_query, pre_match).await
 }
 
 async fn handle_send_message_on_chat_page(
@@ -2152,6 +2400,7 @@ async fn handle_send_message_on_chat_page(
     greet_job: GreetJob,
     config: AppRuntimeConfig,
     active_query: &str,
+    pre_match: Option<JobSemanticMatch>,
 ) -> Result<bool, anyhow::Error> {
     if is_job_task_stop_requested() {
         logger::info("求职任务已结束")?;
@@ -2172,6 +2421,18 @@ async fn handle_send_message_on_chat_page(
                 "跳过 {}，未发送任何内容：{reason}",
                 greet_job.title
             ))?;
+            record_decision_audit(
+                AuditJobRef::from_rpa_job(
+                    &greet_job,
+                    &greet_job.platform_job_id,
+                    config.active_job_profile.as_ref().map(|p| p.id.as_str()),
+                ),
+                "skipped",
+                "greet_skip",
+                reason,
+                None,
+                pre_match.as_ref().map(|m| m.score),
+            );
             return Ok(false);
         }
         SendVerdict::Send(resources) => {
@@ -2187,6 +2448,7 @@ async fn handle_send_message_on_chat_page(
         &greet_job,
         &config,
         Some(active_query),
+        pre_match.as_ref(),
     );
     auto_analysis::schedule(&saved, AnalysisTrigger::GreetSent, &config);
 
@@ -3050,9 +3312,26 @@ mod tests {
             detail_url: "https://www.zhipin.com/job_detail/job-xyz.html".to_string(),
         };
 
-        let detail = build_job_detail("job-xyz", &job, &config, Some("Rust 工程师"));
+        let pre_match = JobSemanticMatch {
+            matched: true,
+            score: 88,
+            reason: "Rust 分布式系统经验高度契合".to_string(),
+        };
+        let detail = build_job_detail(
+            "job-xyz",
+            &job,
+            &config,
+            Some("Rust 工程师"),
+            Some(&pre_match),
+        );
         assert_eq!(detail.search_query.as_deref(), Some("Rust 工程师"));
         assert_eq!(detail.greet_mode.as_deref(), Some("static"));
+        assert_eq!(detail.recruiter_active_time.as_deref(), Some("刚刚活跃"));
+        assert_eq!(detail.pre_match_score, Some(88));
+        assert_eq!(
+            detail.pre_match_reason.as_deref(),
+            Some("Rust 分布式系统经验高度契合")
+        );
 
         // 即使启用 enable_llm 且配置了模型，只要缺少提示词或未启用 LLM 槽位，仍应归因为 static
         config.llm_config = Some(crate::config::LlmConfig {
@@ -3060,6 +3339,8 @@ mod tests {
             base_url: "https://api.deepseek.com".to_string(),
             model: "deepseek-chat".to_string(),
             insecure: false,
+            daily_budget_cny: None,
+            model_pricing: Vec::new(),
         });
         config.greet_config.enable_llm = true;
         config.greet_config.reply_prompt = Some("生成开场白".to_string());

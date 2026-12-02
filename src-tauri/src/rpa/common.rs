@@ -1,11 +1,82 @@
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::anyhow;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use rust_drission::Page;
 use serde::{Deserialize, Serialize};
 
-use super::run_flow::PlatformKind;
+use super::run_flow::{current_job_task_id, PlatformKind};
+
+static AUDIT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) struct AuditJobRef<'a> {
+    pub job_id: &'a str,
+    pub platform: &'a str,
+    pub title: &'a str,
+    pub company_name: &'a str,
+    pub salary: &'a str,
+    pub location: Option<&'a str>,
+    pub source_url: Option<&'a str>,
+    pub profile_id: Option<&'a str>,
+}
+
+impl<'a> AuditJobRef<'a> {
+    pub fn from_rpa_job(job: &'a RpaJob, job_id: &'a str, profile_id: Option<&'a str>) -> Self {
+        Self {
+            job_id,
+            platform: job.platform.as_str(),
+            title: &job.title,
+            company_name: &job.company_name,
+            salary: &job.salary,
+            location: job.location.as_deref(),
+            source_url: (!job.detail_url.trim().is_empty()).then_some(job.detail_url.as_str()),
+            profile_id,
+        }
+    }
+}
+
+pub(crate) fn record_decision_audit(
+    job: AuditJobRef<'_>,
+    outcome: &str,
+    category: &str,
+    reason: impl Into<String>,
+    matched_rule: Option<String>,
+    ai_score: Option<u8>,
+) {
+    let created_at = chrono::Utc::now().timestamp_millis();
+    let seq = AUDIT_SEQ.fetch_add(1, Ordering::Relaxed);
+    crate::dao::decision_audit_dao::record(crate::dao::decision_audit_dao::DecisionAuditRecord {
+        id: format!("da-{created_at}-{seq}"),
+        job_id: job.job_id.trim().to_string(),
+        platform: job.platform.trim().to_string(),
+        title: job.title.trim().to_string(),
+        company_name: job.company_name.trim().to_string(),
+        salary: job.salary.trim().to_string(),
+        location: job
+            .location
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        source_url: job
+            .source_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        profile_id: job
+            .profile_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        task_id: current_job_task_id(),
+        outcome: outcome.to_string(),
+        category: category.to_string(),
+        reason: reason.into(),
+        matched_rule,
+        ai_score,
+        created_at,
+    });
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RpaJob {

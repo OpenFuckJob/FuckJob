@@ -147,6 +147,18 @@ pub struct JobDetail {
     #[serde(default)]
     pub interview_at: Option<String>,
 
+    /// 招聘者活跃度文本（例如：刚刚活跃 / 本周活跃 / 2天前在线）
+    #[serde(default)]
+    pub recruiter_active_time: Option<String>,
+
+    /// 投递前 AI 语义复核评分（0~100），未开启语义复核时为空
+    #[serde(default)]
+    pub pre_match_score: Option<u8>,
+
+    /// 投递前 AI 语义复核理由，未开启语义复核时为空
+    #[serde(default)]
+    pub pre_match_reason: Option<String>,
+
     /// 创建时间（收藏或导入岗位时间）
     pub created_at: String,
 
@@ -462,5 +474,8 @@ mod tests {
 
         assert!(detail.search_query.is_none());
         assert!(detail.greet_mode.is_none());
+        assert!(detail.recruiter_active_time.is_none());
+        assert!(detail.pre_match_score.is_none());
+        assert!(detail.pre_match_reason.is_none());
     }
 }

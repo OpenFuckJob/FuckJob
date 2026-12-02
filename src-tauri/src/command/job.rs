@@ -62,6 +62,24 @@ pub enum CommunicationStatus {
     NoReply,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct CrossPlatformSibling {
+    pub id: String,
+    pub platform: String,
+    pub title: String,
+    pub stage: JobPipelineStage,
+    pub is_rejected: bool,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct CompanyReplyStats {
+    pub total_jobs: usize,
+    pub replied_jobs: usize,
+    pub rejected_jobs: usize,
+    pub reply_rate: f64,
+}
+
 #[derive(Debug, Serialize)]
 pub struct JobListItem {
     #[serde(flatten)]
@@ -76,6 +94,12 @@ pub struct JobListItem {
     pub latest_message: Option<String>,
     pub latest_message_at: Option<i64>,
     pub latest_message_received: Option<bool>,
+    /// 标准化后的法定实体公司名（用于跨平台聚合关联）
+    pub canonical_company: String,
+    /// 同法定实体公司在列表中的其他岗位
+    pub cross_platform_siblings: Vec<CrossPlatformSibling>,
+    /// 同法定实体公司的回复统计（>=2 个岗位时零成本生成）
+    pub company_reply_stats: Option<CompanyReplyStats>,
 }
 
 pub(crate) fn is_explicit_rejection(text: &str) -> bool {
@@ -293,7 +317,7 @@ fn build_job_list_items_with_signals(
         }
     }
 
-    jobs.into_iter()
+    let mut items = jobs.into_iter()
         .map(|job| {
             let signal = signals.get(&job.id);
             let unread_count = signal.map(|s| s.unread_count).unwrap_or(0);
@@ -378,6 +402,7 @@ fn build_job_list_items_with_signals(
                 };
 
             let platform_status_tag = signal.and_then(|s| s.platform_status_tag.clone());
+            let canonical_company = crate::verify::normalize_company_name(&job.company_name);
 
             JobListItem {
                 job,
@@ -388,9 +413,100 @@ fn build_job_list_items_with_signals(
                 latest_message,
                 latest_message_at,
                 latest_message_received,
+                canonical_company,
+                cross_platform_siblings: Vec::new(),
+                company_reply_stats: None,
             }
         })
-        .collect()
+        .collect::<Vec<_>>();
+
+    enrich_company_siblings_and_stats(&mut items);
+    items
+}
+
+fn normalized_job_platform(job: &JobDetail) -> &'static str {
+    if job.platform.eq_ignore_ascii_case("51job") || job.id.starts_with("51job:") {
+        "51job"
+    } else if job.platform.eq_ignore_ascii_case("liepin") || job.id.starts_with("liepin:") {
+        "liepin"
+    } else {
+        "boss"
+    }
+}
+
+fn enrich_company_siblings_and_stats(items: &mut [JobListItem]) {
+    let mut by_company: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, item) in items.iter().enumerate() {
+        if !item.canonical_company.is_empty() {
+            by_company
+                .entry(item.canonical_company.clone())
+                .or_default()
+                .push(idx);
+        }
+    }
+
+    for indices in by_company.values() {
+        if indices.len() < 2 {
+            continue;
+        }
+        let total_jobs = indices.len();
+        let mut replied_jobs = 0usize;
+        let mut rejected_jobs = 0usize;
+        let mut entries: Vec<(usize, CrossPlatformSibling)> = Vec::with_capacity(total_jobs);
+
+        for &idx in indices {
+            let item = &items[idx];
+            let is_replied = item.job.is_reply
+                || item.communication_status != CommunicationStatus::NoReply
+                || item.unread_count > 0
+                || is_interview_stage(item.effective_stage);
+            let is_rejected = item.effective_stage == JobPipelineStage::Rejected
+                || item.communication_status == CommunicationStatus::Rejected;
+            if is_replied {
+                replied_jobs += 1;
+            }
+            if is_rejected {
+                rejected_jobs += 1;
+            }
+            let created_at = parse_local_datetime(&item.job.created_at)
+                .map(|dt| dt.timestamp_millis())
+                .unwrap_or(0);
+            entries.push((
+                idx,
+                CrossPlatformSibling {
+                    id: item.job.id.clone(),
+                    platform: normalized_job_platform(&item.job).to_string(),
+                    title: item.job.title.clone(),
+                    stage: item.effective_stage,
+                    is_rejected,
+                    created_at,
+                },
+            ));
+        }
+
+        let stats = CompanyReplyStats {
+            total_jobs,
+            replied_jobs,
+            rejected_jobs,
+            reply_rate: replied_jobs as f64 * 100.0 / total_jobs as f64,
+        };
+
+        for &idx in indices {
+            let mut siblings: Vec<CrossPlatformSibling> = entries
+                .iter()
+                .filter(|(other_idx, _)| *other_idx != idx)
+                .map(|(_, sibling)| sibling.clone())
+                .collect();
+            siblings.sort_by(|left, right| {
+                right
+                    .created_at
+                    .cmp(&left.created_at)
+                    .then_with(|| left.id.cmp(&right.id))
+            });
+            items[idx].cross_platform_siblings = siblings;
+            items[idx].company_reply_stats = Some(stats.clone());
+        }
+    }
 }
 
 #[tauri::command]
@@ -453,6 +569,9 @@ mod communication_status_tests {
             pipeline_stage: None,
             notes: None,
             interview_at: None,
+            recruiter_active_time: None,
+            pre_match_score: None,
+            pre_match_reason: None,
         }
     }
 
@@ -1298,6 +1417,67 @@ mod communication_status_tests {
             .map(|r| r.id)
             .collect();
         assert_eq!(remaining_processed, vec!["keep-1".to_string()]);
+    }
+
+    #[test]
+    fn enriches_cross_platform_siblings_and_company_reply_stats_across_legal_entities() {
+        let mut boss_bd = job("boss-bd-1");
+        boss_bd.platform = "boss".into();
+        boss_bd.company_name = "字节跳动".into();
+        boss_bd.title = "Rust 开发工程师".into();
+        boss_bd.created_at = "2026-12-01 10:00:00".into();
+
+        let mut job51_bd = job("51job:20001");
+        job51_bd.platform = "51job".into();
+        job51_bd.company_name = "北京字节跳动科技有限公司".into();
+        job51_bd.title = "后端研发工程师".into();
+        job51_bd.pipeline_stage = Some(super::JobPipelineStage::Rejected);
+        job51_bd.created_at = "2026-12-02 10:00:00".into();
+
+        let mut liepin_bd = job("liepin:30001");
+        liepin_bd.platform = "liepin".into();
+        liepin_bd.company_name = "字节跳动(上海)".into();
+        liepin_bd.title = "基础架构开发".into();
+        liepin_bd.created_at = "2026-11-30 10:00:00".into();
+
+        let mut single_tencent = job("boss-tx-1");
+        single_tencent.platform = "boss".into();
+        single_tencent.company_name = "腾讯科技（深圳）有限公司".into();
+        single_tencent.title = "Go 开发".into();
+
+        let items = build_job_list_items(
+            vec![boss_bd, job51_bd, liepin_bd, single_tencent],
+            vec![message("boss-bd-1", 1, true, "您好，可以发一份简历看看吗？", 1_000)],
+        );
+
+        let boss_item = items.iter().find(|i| i.job.id == "boss-bd-1").unwrap();
+        assert_eq!(boss_item.canonical_company, "字节跳动");
+        assert_eq!(boss_item.cross_platform_siblings.len(), 2);
+        assert_eq!(boss_item.cross_platform_siblings[0].id, "51job:20001");
+        assert_eq!(boss_item.cross_platform_siblings[0].platform, "51job");
+        assert!(boss_item.cross_platform_siblings[0].is_rejected);
+        assert_eq!(
+            boss_item.cross_platform_siblings[0].stage,
+            super::JobPipelineStage::Rejected
+        );
+        assert!(boss_item.cross_platform_siblings[0].created_at > 0);
+        assert_eq!(boss_item.cross_platform_siblings[1].id, "liepin:30001");
+        assert_eq!(boss_item.cross_platform_siblings[1].platform, "liepin");
+        assert!(!boss_item.cross_platform_siblings[1].is_rejected);
+
+        let stats = boss_item
+            .company_reply_stats
+            .as_ref()
+            .expect("3 tracked jobs must populate company_reply_stats");
+        assert_eq!(stats.total_jobs, 3);
+        assert_eq!(stats.replied_jobs, 1);
+        assert_eq!(stats.rejected_jobs, 1);
+        assert!((stats.reply_rate - (100.0 / 3.0)).abs() < 0.01);
+
+        let tencent_item = items.iter().find(|i| i.job.id == "boss-tx-1").unwrap();
+        assert_eq!(tencent_item.canonical_company, "腾讯");
+        assert!(tencent_item.cross_platform_siblings.is_empty());
+        assert!(tencent_item.company_reply_stats.is_none());
     }
 }
 
@@ -2427,8 +2607,26 @@ fn parse_local_datetime(value: &str) -> Option<chrono::DateTime<Local>> {
 #[tauri::command]
 pub fn job_update(id: String, mut job: JobDetail) -> CommandResult<()> {
     job.updated_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let mark_rejected_payload = (job.pipeline_stage == Some(JobPipelineStage::Rejected)).then(|| {
+        (
+            job.company_name.clone(),
+            normalized_job_platform(&job).to_string(),
+            job.title.clone(),
+        )
+    });
     match job_detail_dao::update(&id, job) {
-        Ok(true) => CommandResult::ok(()),
+        Ok(true) => {
+            if let Some((company_name, platform, title)) = mark_rejected_payload {
+                let _ = crate::dao::company_history_dao::mark_rejected(
+                    &id,
+                    &company_name,
+                    &platform,
+                    &title,
+                    chrono::Utc::now().timestamp_millis(),
+                );
+            }
+            CommandResult::ok(())
+        }
         Ok(false) => CommandResult::err(format!("岗位不存在: {}", id)),
         Err(e) => CommandResult::err(e.to_string()),
     }

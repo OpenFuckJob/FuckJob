@@ -548,6 +548,30 @@ function MainShell({
     }
     return { ok: true };
   };
+  const addExcludeKeyword = (keyword: string): { ok: boolean; warning?: string } => {
+    const trimmed = keyword.trim();
+    if (!trimmed) return { ok: false };
+    const blocked = status === "error";
+    updateActiveProfile((profile) => ({
+      ...profile,
+      job_filter_config: {
+        ...profile.job_filter_config,
+        exclude_keywords: mergeUniqueKeywords(
+          profile.job_filter_config.exclude_keywords,
+          [trimmed],
+        ),
+      },
+    }));
+    if (blocked) {
+      return {
+        ok: false,
+        warning: message
+          ? `已添加到待保存列表，但配置自动保存受阻：${message}，请前往「求职设置」修正后保存`
+          : "当前配置自动保存受阻，请先前往「求职设置」修正配置",
+      };
+    }
+    return { ok: true };
+  };
   const updateProfiles = (nextProfiles: JobProfile[], defaultId = config.default_job_profile_id) =>
     update((c) => ({
       ...c,
@@ -784,6 +808,8 @@ function MainShell({
         onOpenConversation={openConversation}
         pendingReviewCount={manualReview.records.length}
         onOpenManualReview={openReviewDrawer}
+        onBlacklistCompany={blacklistCompany}
+        onAddExcludeKeyword={addExcludeKeyword}
         externalTasks={tasks}
         onRefreshExternalTasks={refreshTasks}
       />

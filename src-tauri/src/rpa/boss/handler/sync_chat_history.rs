@@ -800,6 +800,9 @@ pub(super) fn live_job_context(job_id: &str, body: &str) -> Option<JobDetail> {
         pipeline_stage: None,
         notes: None,
         interview_at: None,
+        recruiter_active_time: None,
+        pre_match_score: None,
+        pre_match_reason: None,
         search_query: None,
         greet_mode: None,
         created_at: String::new(),
@@ -1011,6 +1014,9 @@ fn apply_boss_list_entry(
         pipeline_stage: None,
         notes: None,
         interview_at: None,
+        recruiter_active_time: None,
+        pre_match_score: None,
+        pre_match_reason: None,
         search_query: None,
         greet_mode: None,
         created_at: created_at.clone(),
@@ -1361,6 +1367,35 @@ pub async fn sync_chat_history_on_page(
             result.conversations += 1;
             if entry.interview_invited {
                 result.interview_detected += 1;
+            }
+            if entry.rejected {
+                let local = local_jobs.iter().find(|j| j.id == job_id);
+                let company = entry
+                    .company_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| local.map(|j| j.company_name.as_str()))
+                    .unwrap_or_default();
+                let title = entry
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| local.map(|j| j.title.as_str()))
+                    .unwrap_or_default();
+                let rejected_ts = if entry.last_message_at > 0 {
+                    entry.last_message_at
+                } else {
+                    chrono::Utc::now().timestamp_millis()
+                };
+                let _ = crate::dao::company_history_dao::mark_rejected(
+                    &job_id,
+                    company,
+                    PLATFORM,
+                    title,
+                    rejected_ts,
+                );
             }
             signals_to_save.push(SyncedJobSignal {
                 job_id,
@@ -1776,6 +1811,9 @@ mod tests {
             pipeline_stage: None,
             notes: None,
             interview_at: None,
+            recruiter_active_time: None,
+            pre_match_score: None,
+            pre_match_reason: None,
             search_query: None,
             greet_mode: None,
             created_at: String::new(),

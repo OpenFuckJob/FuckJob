@@ -46,7 +46,19 @@ export interface JobFilterConfig {
   exclude_negotiable?: boolean;
   /** 同一公司最多建联几个岗位，0 表示不限制 */
   max_greets_per_company?: number;
+  /** 同公司冷却天数，0 表示不限 */
+  company_cooldown_days?: number;
+  /** 曾婉拒公司冷却天数，0 表示不限 */
+  rejected_company_cooldown_days?: number;
+  /** 是否开启跨平台同岗去重，默认 true */
+  enable_cross_platform_dedup?: boolean;
+  /** AI 语义初筛通过分，范围 1..100，默认 75 */
+  semantic_match_threshold?: number;
 }
+
+export const DEFAULT_SEMANTIC_MATCH_THRESHOLD = 75;
+export const MIN_SEMANTIC_MATCH_THRESHOLD = 1;
+export const MAX_SEMANTIC_MATCH_THRESHOLD = 100;
 
 export interface LiepinFilterConfig {
   dq: string | null;
@@ -123,12 +135,20 @@ export type LlmProviderPreset =
   | "xiaomi_mimo"
   | "zai";
 
+export interface ModelPricingEntry {
+  model_pattern: string;
+  input_per_million_cny: number;
+  output_per_million_cny: number;
+}
+
 export interface LlmConfig {
   provider: LlmProviderPreset;
   base_url: string;
   model: string;
   /** 是否跳过 TLS 证书校验。仅用于自签证书的内网/自建服务，默认关闭 */
   insecure: boolean;
+  daily_budget_cny?: number | null;
+  model_pricing?: ModelPricingEntry[];
 }
 
 /** 主用服务在降级链中的保留标识，其 API Key 沿用旧的存储条目 */

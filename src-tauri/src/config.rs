@@ -58,6 +58,10 @@ fn default_job_filter_config() -> JobFilterConfig {
         max_salary_span_ratio: None,
         exclude_negotiable: false,
         max_greets_per_company: 0,
+        company_cooldown_days: 0,
+        rejected_company_cooldown_days: 0,
+        enable_cross_platform_dedup: default_enable_cross_platform_dedup(),
+        semantic_match_threshold: default_semantic_match_threshold(),
         enable_semantic_filter: false,
         semantic_filter_intent: None,
         regex_rules: Vec::new(),
@@ -373,6 +377,10 @@ struct RawLlmConfig {
     model: Option<String>,
     #[serde(default)]
     insecure: Option<bool>,
+    #[serde(default)]
+    daily_budget_cny: Option<f64>,
+    #[serde(default)]
+    model_pricing: Vec<ModelPricingRule>,
 }
 
 fn parse_llm_config(
@@ -403,6 +411,8 @@ fn parse_llm_config(
         base_url,
         model,
         insecure: raw.insecure.unwrap_or(false),
+        daily_budget_cny: raw.daily_budget_cny,
+        model_pricing: raw.model_pricing,
     };
     normalize_llm_config(&mut config);
     Ok(Some(config))
@@ -478,6 +488,21 @@ pub(crate) fn normalize_loaded_config(config: &mut AppRuntimeConfig) -> Result<(
 fn normalize_llm_config(config: &mut LlmConfig) {
     config.base_url = config.base_url.trim().trim_end_matches('/').to_string();
     config.model = config.model.trim().to_string();
+    config.daily_budget_cny = config
+        .daily_budget_cny
+        .filter(|value| value.is_finite() && *value > 0.0);
+    for rule in &mut config.model_pricing {
+        rule.model_pattern = rule.model_pattern.trim().to_string();
+        if !rule.input_per_million_cny.is_finite() || rule.input_per_million_cny < 0.0 {
+            rule.input_per_million_cny = 0.0;
+        }
+        if !rule.output_per_million_cny.is_finite() || rule.output_per_million_cny < 0.0 {
+            rule.output_per_million_cny = 0.0;
+        }
+    }
+    config
+        .model_pricing
+        .retain(|rule| !rule.model_pattern.is_empty());
 }
 
 /// 所有最终落盘路径的 LLM 完整性校验。
@@ -893,6 +918,15 @@ pub enum LlmProviderPreset {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct ModelPricingRule {
+    pub model_pattern: String,
+    #[serde(default)]
+    pub input_per_million_cny: f64,
+    #[serde(default)]
+    pub output_per_million_cny: f64,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct LlmConfig {
     pub provider: LlmProviderPreset,
     pub base_url: String,
@@ -901,6 +935,12 @@ pub struct LlmConfig {
     /// 开启后中间人可窃取传输内容（含 API Key），切勿对公网服务开启。
     #[serde(default)]
     pub insecure: bool,
+    /// 每日 AI 费用软预算上限（元 CNY），None 表示不限
+    #[serde(default)]
+    pub daily_budget_cny: Option<f64>,
+    /// 自定义模型单价规则（按每百万 Token 人民币计费）
+    #[serde(default)]
+    pub model_pricing: Vec<ModelPricingRule>,
 }
 
 /// 一个大模型服务是否填写完整、可以真正发起调用。
@@ -1258,6 +1298,22 @@ pub struct JobFilterConfig {
     #[serde(default)]
     pub max_greets_per_company: u32,
 
+    /// 同一公司冷却天数（0 表示不限），冷却期内跳过该法人的其他岗位
+    #[serde(default)]
+    pub company_cooldown_days: u32,
+
+    /// 曾明确婉拒公司的冷却天数（0 表示不限），跨岗位删除后仍持久生效
+    #[serde(default)]
+    pub rejected_company_cooldown_days: u32,
+
+    /// 是否开启跨平台同公司同岗位自动去重（默认开启）
+    #[serde(default = "default_enable_cross_platform_dedup")]
+    pub enable_cross_platform_dedup: bool,
+
+    /// AI 语义初筛通过阈值（1..=100，默认 75）
+    #[serde(default = "default_semantic_match_threshold")]
+    pub semantic_match_threshold: u8,
+
     /// 是否在确定性规则通过后使用大模型复核岗位意图
     #[serde(default)]
     pub enable_semantic_filter: bool,
@@ -1268,6 +1324,18 @@ pub struct JobFilterConfig {
 
     /// 正则筛选规则
     pub regex_rules: Vec<RegexRule>,
+}
+
+pub const DEFAULT_SEMANTIC_MATCH_THRESHOLD: u8 = 75;
+pub const MIN_SEMANTIC_MATCH_THRESHOLD: u8 = 1;
+pub const MAX_SEMANTIC_MATCH_THRESHOLD: u8 = 100;
+
+fn default_enable_cross_platform_dedup() -> bool {
+    true
+}
+
+fn default_semantic_match_threshold() -> u8 {
+    DEFAULT_SEMANTIC_MATCH_THRESHOLD
 }
 
 impl JobFilterConfig {
@@ -2065,6 +2133,10 @@ fn normalize_job_profiles(config: &mut AppRuntimeConfig) -> Result<(), String> {
             .filter(|description| !description.is_empty());
 
         normalize_analysis_config(&mut profile.analysis_config);
+        profile.job_filter_config.semantic_match_threshold = profile
+            .job_filter_config
+            .semantic_match_threshold
+            .clamp(MIN_SEMANTIC_MATCH_THRESHOLD, MAX_SEMANTIC_MATCH_THRESHOLD);
         crate::rpa::job51::filters::validate(&profile.platform_filter_config.job51)
             .map_err(|error| format!("求职方案「{}」的51job筛选无效：{error}", profile.name))?;
 
@@ -2182,6 +2254,10 @@ mod tests {
         config.job_profiles[0].job_filter_config.max_salary_span_ratio = Some(2.0);
         config.job_profiles[0].job_filter_config.exclude_negotiable = true;
         config.job_profiles[0].job_filter_config.max_greets_per_company = 2;
+        config.job_profiles[0].job_filter_config.company_cooldown_days = 14;
+        config.job_profiles[0].job_filter_config.rejected_company_cooldown_days = 30;
+        config.job_profiles[0].job_filter_config.enable_cross_platform_dedup = false;
+        config.job_profiles[0].job_filter_config.semantic_match_threshold = 82;
         config.job_filter_config.query = Some("Rust 后端".to_string());
         config.greet_config.enable_llm = true;
         config.greet_config.reply_prompt = Some("打招呼提示词".to_string());
@@ -2279,6 +2355,8 @@ mod tests {
             base_url: "  http://127.0.0.1:11434/v1///  ".to_string(),
             model: "  qwen3  ".to_string(),
             insecure: false,
+            daily_budget_cny: None,
+            model_pricing: Vec::new(),
         }
     }
 
@@ -2319,6 +2397,8 @@ mod tests {
                 base_url: base_url.to_string(),
                 model: model.to_string(),
                 insecure: false,
+                daily_budget_cny: None,
+                model_pricing: Vec::new(),
             });
 
             let yaml = serde_yaml::to_string(&config).unwrap();
@@ -3273,6 +3353,8 @@ job_profiles: []
             base_url: "https://api.deepseek.com".to_string(),
             model: "deepseek-chat".to_string(),
             insecure: false,
+            daily_budget_cny: None,
+            model_pricing: Vec::new(),
         });
         let mut disabled = fallback_entry("backup-b", "gpt-4o-mini");
         disabled.enabled = false;
@@ -3303,6 +3385,8 @@ job_profiles: []
             base_url: "https://api.deepseek.com".to_string(),
             model: "deepseek-chat".to_string(),
             insecure: false,
+            daily_budget_cny: None,
+            model_pricing: Vec::new(),
         });
         config.llm_enabled = Some(false);
 
@@ -3318,6 +3402,8 @@ job_profiles: []
             base_url: "https://llm.example.test/v1".to_string(),
             model: "primary-model".to_string(),
             insecure: false,
+            daily_budget_cny: None,
+            model_pricing: Vec::new(),
         });
         let mut labeled = fallback_entry("backup-a", "qwen-max");
         labeled.label = Some("阿里备用".to_string());
@@ -3390,6 +3476,8 @@ job_profiles: []
             base_url: "https://api.openai.com/v1".to_string(),
             model: "gpt-4o".to_string(),
             insecure: false,
+            daily_budget_cny: None,
+            model_pricing: Vec::new(),
         });
         let mut blank = fallback_entry("backup-blank", "");
         blank.base_url = "   ".to_string();
@@ -3560,5 +3648,87 @@ job_profiles:
             resolved.config.global_company_blacklist,
             vec!["某外包".to_string(), "BlacklistCorp".to_string()]
         );
+    }
+
+    #[test]
+    fn v040_dedup_cooldown_and_llm_budget_fields_deserialize_with_defaults_and_roundtrip() {
+        let legacy_yaml = r#"
+schema_version: 3
+llm_config:
+  provider: deepseek
+  base_url: https://api.deepseek.com
+  model: deepseek-chat
+default_job_profile_id: default
+job_profiles:
+  - id: default
+    name: 默认求职方案
+    job_filter_config:
+      query: Rust
+      city: null
+      job_type: 0
+      salary: 0
+      experience: []
+      dgree: []
+      industry: []
+      scale: []
+      stage: []
+      keywords: []
+      exclude_keywords: []
+      company_keywords: []
+      company_exclude_keywords: []
+      regex_rules: []
+    resume_config:
+      resume_path: null
+      resume_content: null
+    greet_config:
+      enable_llm: false
+      reply_prompt: null
+      default_template: []
+    replay_config:
+      enable_template_reply: false
+      templates: []
+      enable_llm: false
+      reply_prompt: null
+"#;
+        let parsed = parse_config_content(legacy_yaml).expect("旧配置缺 v0.4.0 新字段应正常反序列化");
+        assert_eq!(parsed.job_filter_config.company_cooldown_days, 0);
+        assert_eq!(parsed.job_filter_config.rejected_company_cooldown_days, 0);
+        assert!(parsed.job_filter_config.enable_cross_platform_dedup);
+        assert_eq!(parsed.job_filter_config.semantic_match_threshold, 75);
+        let llm = parsed.llm_config.as_ref().expect("llm_config 存在");
+        assert_eq!(llm.daily_budget_cny, None);
+        assert!(llm.model_pricing.is_empty());
+
+        let mut updated = parsed;
+        updated.job_profiles[0].job_filter_config.company_cooldown_days = 7;
+        updated.job_profiles[0].job_filter_config.rejected_company_cooldown_days = 30;
+        updated.job_profiles[0].job_filter_config.enable_cross_platform_dedup = false;
+        updated.job_profiles[0].job_filter_config.semantic_match_threshold = 120;
+        let llm_mut = updated.llm_config.as_mut().unwrap();
+        llm_mut.daily_budget_cny = Some(12.5);
+        llm_mut.model_pricing = vec![
+            ModelPricingRule {
+                model_pattern: " deepseek-chat ".to_string(),
+                input_per_million_cny: 2.0,
+                output_per_million_cny: 8.0,
+            },
+            ModelPricingRule {
+                model_pattern: "   ".to_string(),
+                input_per_million_cny: 1.0,
+                output_per_million_cny: 1.0,
+            },
+        ];
+
+        validate_and_normalize(&mut updated).unwrap();
+        assert_eq!(updated.job_filter_config.semantic_match_threshold, 100);
+        let yaml = serde_yaml::to_string(&updated).unwrap();
+        let roundtripped = parse_config_content(&yaml).unwrap();
+        assert_eq!(roundtripped, updated);
+        let rt_llm = roundtripped.llm_config.unwrap();
+        assert_eq!(rt_llm.daily_budget_cny, Some(12.5));
+        assert_eq!(rt_llm.model_pricing.len(), 1);
+        assert_eq!(rt_llm.model_pricing[0].model_pattern, "deepseek-chat");
+        assert_eq!(rt_llm.model_pricing[0].input_per_million_cny, 2.0);
+        assert_eq!(rt_llm.model_pricing[0].output_per_million_cny, 8.0);
     }
 }

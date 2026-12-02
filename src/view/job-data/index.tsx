@@ -44,6 +44,8 @@ import type { CommandResult } from "../../types/command";
 import { commandErrorMessage } from "../../types/command";
 import type {
   CommunicationStatus,
+  CompanyReplyStats,
+  CrossPlatformSibling,
   JobDetail,
   JobListItem,
   JobPipelineStage,
@@ -108,17 +110,79 @@ const matchScoreColor = (score: number): string =>
   score >= 80 ? "green" : score >= 60 ? "gold" : "red";
 
 /** 列表和看板共用的匹配度展示 */
-function MatchScoreTag({ analysis }: { analysis?: InterviewJobAnalysis }) {
-  if (!analysis) {
-    return <Tag className="match-tag is-empty">未分析</Tag>;
+function MatchScoreTag({
+  analysis,
+  preMatchScore,
+  preMatchReason,
+}: {
+  analysis?: InterviewJobAnalysis;
+  preMatchScore?: number | null;
+  preMatchReason?: string | null;
+}) {
+  if (analysis) {
+    if (analysis.parse_error) {
+      return <Tag color="orange">解析失败</Tag>;
+    }
+    return (
+      <Tag color={matchScoreColor(analysis.match_score)} className="match-tag">
+        {analysis.match_score} 分
+      </Tag>
+    );
   }
-  if (analysis.parse_error) {
-    return <Tag color="orange">解析失败</Tag>;
+  if (preMatchScore != null) {
+    return (
+      <Tag
+        color={matchScoreColor(preMatchScore)}
+        className="match-tag is-pre-match"
+        title={preMatchReason?.trim() || undefined}
+      >
+        初筛 {preMatchScore}
+      </Tag>
+    );
   }
+  return <Tag className="match-tag is-empty">未分析</Tag>;
+}
+
+const formatShortPlatform = (platform: string): string =>
+  platform === "51job" || platform === "job51"
+    ? "51job"
+    : platform === "liepin"
+      ? "猎聘"
+      : "BOSS";
+
+function CrossPlatformSiblingPill({
+  siblings,
+}: {
+  siblings?: CrossPlatformSibling[];
+}) {
+  if (!siblings || siblings.length === 0) return null;
+  const hasRejected = siblings.some((item) => item.is_rejected);
+  const tooltip = siblings
+    .map(
+      (item) =>
+        `${formatShortPlatform(item.platform)} · ${item.title}${item.is_rejected ? " · 曾婉拒" : ""}`,
+    )
+    .join("\n");
   return (
-    <Tag color={matchScoreColor(analysis.match_score)} className="match-tag">
-      {analysis.match_score} 分
-    </Tag>
+    <span
+      className={`job-card-sibling${hasRejected ? " is-rejected" : ""}`}
+      title={tooltip}
+    >
+      {hasRejected ? "曾婉拒" : `跨平台 · ${siblings.length}`}
+    </span>
+  );
+}
+
+function CompanyLowReplyBadge({
+  stats,
+}: {
+  stats?: CompanyReplyStats | null;
+}) {
+  if (!stats || stats.total_jobs < 2 || stats.replied_jobs !== 0) return null;
+  return (
+    <span className="job-card-low-reply">
+      该公司 {stats.total_jobs} 岗 0 回复
+    </span>
   );
 }
 
@@ -416,7 +480,11 @@ function JobKanbanCard({
         {(job.unread_count ?? 0) > 0 && (
           <span className="job-card-unread">未读 {job.unread_count}</span>
         )}
-        <MatchScoreTag analysis={analysis} />
+        <MatchScoreTag
+          analysis={analysis}
+          preMatchScore={job.pre_match_score}
+          preMatchReason={job.pre_match_reason}
+        />
       </div>
 
       <div className="job-card-company">
@@ -427,6 +495,11 @@ function JobKanbanCard({
       <div className="job-card-tags">
         {job.salary && <span className="job-card-chip salary">{job.salary}</span>}
         {job.location && <span className="job-card-chip">{job.location}</span>}
+        {job.recruiter_active_time?.trim() && (
+          <span className="job-card-chip">{job.recruiter_active_time.trim()}</span>
+        )}
+        <CrossPlatformSiblingPill siblings={job.cross_platform_siblings} />
+        <CompanyLowReplyBadge stats={job.company_reply_stats} />
         {job.communication_status === "interview_invited" && (
           <span className="job-card-invite">收到约面</span>
         )}
@@ -1010,6 +1083,9 @@ const JobDataPage = ({
         latest_message: _lm,
         latest_message_at: _lma,
         latest_message_received: _lmr,
+        canonical_company: _cc,
+        cross_platform_siblings: _cps,
+        company_reply_stats: _crs,
         ...detail
       } = job;
       const updated: JobDetail = { ...detail, pipeline_stage: nextStage };
@@ -1322,13 +1398,14 @@ const JobDataPage = ({
       dataIndex: "title",
       key: "title",
       ellipsis: true,
-      width: 210,
+      width: 240,
       render: (title: string, record: JobListItem) => (
-        <Space size={6}>
+        <Space size={6} wrap>
           <span>{title}</span>
           {(record.unread_count ?? 0) > 0 && (
             <span className="job-card-unread">未读 {record.unread_count}</span>
           )}
+          <CrossPlatformSiblingPill siblings={record.cross_platform_siblings} />
           {record.notes && (
             <FileTextOutlined style={{ color: "var(--of-accent)" }} title={record.notes} />
           )}
@@ -1340,7 +1417,25 @@ const JobDataPage = ({
       dataIndex: "company_name",
       key: "company_name",
       ellipsis: true,
-      width: 150,
+      width: 190,
+      render: (companyName: string, record: JobListItem) => (
+        <div className="job-table-company-cell">
+          <span className="job-table-company-name" title={companyName}>
+            {companyName}
+          </span>
+          {(record.recruiter_active_time?.trim() ||
+            (record.company_reply_stats &&
+              record.company_reply_stats.total_jobs >= 2 &&
+              record.company_reply_stats.replied_jobs === 0)) && (
+            <div className="job-table-company-meta">
+              {record.recruiter_active_time?.trim() && (
+                <span className="job-card-chip">{record.recruiter_active_time.trim()}</span>
+              )}
+              <CompanyLowReplyBadge stats={record.company_reply_stats} />
+            </div>
+          )}
+        </div>
+      ),
     },
     {
       title: "推进阶段",
@@ -1361,9 +1456,14 @@ const JobDataPage = ({
       key: "match_score",
       width: 96,
       sorter: (a, b) =>
-        (analyses[a.id]?.match_score ?? -1) - (analyses[b.id]?.match_score ?? -1),
+        (analyses[a.id]?.match_score ?? a.pre_match_score ?? -1) -
+        (analyses[b.id]?.match_score ?? b.pre_match_score ?? -1),
       render: (_: unknown, record: JobListItem) => (
-        <MatchScoreTag analysis={analyses[record.id]} />
+        <MatchScoreTag
+          analysis={analyses[record.id]}
+          preMatchScore={record.pre_match_score}
+          preMatchReason={record.pre_match_reason}
+        />
       ),
     },
     {
@@ -1977,6 +2077,15 @@ const JobDataPage = ({
                     }}
                     onJobUpdated={handleJobBriefUpdated}
                     onBlacklistCompany={onBlacklistCompany}
+                    onSelectJob={(targetId) => {
+                      const target = jobs.find((item) => item.id === targetId);
+                      if (target) {
+                        setInspectorJobId(target.id);
+                        setInspectorTab("detail");
+                      } else {
+                        messageApi.warning("未找到该关联岗位");
+                      }
+                    }}
                   />
                 ),
               },
