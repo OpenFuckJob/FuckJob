@@ -795,4 +795,52 @@ mod tests {
             r#"[{"entry_id":"backup-a","configured":true,"source":"keychain"}]"#
         );
     }
+
+    #[tokio::test]
+    async fn test_connection_against_closed_port_never_leaks_api_secret() {
+        // T2-CF22-01
+        struct StaticBackend(&'static str);
+        impl crate::credential::CredentialBackend for StaticBackend {
+            fn get(&self) -> Result<Option<String>, AppError> {
+                Ok(Some(self.0.to_string()))
+            }
+            fn set(&self, _secret: &str) -> Result<(), AppError> {
+                Ok(())
+            }
+            fn delete(&self) -> Result<(), AppError> {
+                Ok(())
+            }
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let link = LlmChainLink {
+            id: "test-closed".to_string(),
+            label: None,
+            provider: LlmProviderPreset::OpenAi,
+            base_url: format!("http://127.0.0.1:{closed_port}/v1"),
+            model: "gpt-4o-mini".to_string(),
+            insecure: false,
+        };
+        let cred =
+            crate::credential::resolve_with_environment(&StaticBackend("sk-secret-xyz"), None)
+                .unwrap();
+        assert_eq!(cred.secret(), Some("sk-secret-xyz"));
+
+        let service = LlmService::from_chain_link(&link, &cred).unwrap();
+        let err = service.test_connection().await.unwrap_err();
+        assert!(
+            !err.message.contains("sk-secret-xyz"),
+            "error message leaked secret: {}",
+            err.message
+        );
+        if let Some(detail) = err.detail.as_deref() {
+            assert!(
+                !detail.contains("sk-secret-xyz"),
+                "error detail leaked secret: {detail}"
+            );
+        }
+    }
 }

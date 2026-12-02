@@ -47,6 +47,16 @@ describe("safety presets", () => {
     expect(detectSafetyPreset(custom)).toBe("custom");
     expect(describeSafetySummary(custom)).toBe("自定义节奏 · 55/天");
 
+    const custom35 = {
+      ...custom,
+      periodic_delivery_config: {
+        ...custom.periodic_delivery_config,
+        max_greets_per_day: 35,
+      },
+    };
+    expect(detectSafetyPreset(custom35)).toBe("custom");
+    expect(describeSafetySummary(custom35)).toBe("自定义节奏 · 35/天");
+
     const unlimitedCustom = {
       ...custom,
       periodic_delivery_config: {

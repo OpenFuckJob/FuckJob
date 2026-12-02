@@ -1,8 +1,7 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { Modal } from "antd";
+import { Modal, message as antdMessage } from "antd";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { invoke } from "@tauri-apps/api/core";
 import type { LlmConfig, LlmProviderEntry, LlmRetryConfig } from "@/types/app-config";
 import {
   DEFAULT_LLM_REQUEST_TIMEOUT_SECONDS,
@@ -14,18 +13,16 @@ import {
   PRIMARY_LLM_ENTRY_ID,
 } from "@/types/app-config";
 
-const invokeMock = vi.hoisted(() => vi.fn((command: string): Promise<unknown> =>
-  Promise.resolve(
-    command === "list_llm_credential_status"
-      ? { success: true, data: [], error: null }
-      : { success: true, data: { configured: false, source: "none" }, error: null },
-  ),
-));
+vi.mock("@tauri-apps/api/core", async () => (await import("@/test/fakeTauriBackend")).tauriCoreMock);
 
-vi.mock("@tauri-apps/api/core", () => ({
-  invoke: invokeMock,
-}));
-
+import { useAppConfig } from "@/hooks/useAppConfig";
+import {
+  bindFakeTauriBackend,
+  createDefaultAppConfig,
+  createFakeTauriBackend,
+  type FakeBackendInit,
+  type FakeTauriBackend,
+} from "@/test/fakeTauriBackend";
 import {
   LLM_PRESETS,
   LlmConfigPanel,
@@ -38,6 +35,10 @@ import {
   moveFallback,
   promoteFallbackToPrimary,
 } from "./LlmConfigPanel";
+
+function setupBackend(init: FakeBackendInit = {}): FakeTauriBackend {
+  return bindFakeTauriBackend(createFakeTauriBackend(init));
+}
 
 describe("LLM presets", () => {
   it("keeps supported provider endpoints and key expectations deterministic", () => {
@@ -246,8 +247,19 @@ const fallbackEntry = (id: string, model: string): LlmProviderEntry => ({
 });
 
 describe("LlmConfigPanel 降级链界面", () => {
-  beforeEach(() => vi.clearAllMocks());
-  afterEach(cleanup);
+  let backend: FakeTauriBackend;
+
+  beforeEach(() => {
+    backend = setupBackend();
+  });
+
+  afterEach(() => {
+    Modal.destroyAll();
+    antdMessage.destroy();
+    cleanup();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
 
   it("只有主用服务时不渲染多余的降级链 UI，只留说明和新增入口", async () => {
     render(<Harness />);
@@ -263,29 +275,18 @@ describe("LlmConfigPanel 降级链界面", () => {
   });
 
   it("首次获取模型时先保存当前输入的 API Key，再请求模型列表", async () => {
-    vi.mocked(invoke).mockImplementation((command: string) => {
-      if (command === "list_llm_credential_status") {
-        return Promise.resolve({ success: true, data: [], error: null });
-      }
-      if (command === "set_llm_api_key") {
-        return Promise.resolve({ success: true, data: { configured: true, source: "keychain" }, error: null });
-      }
-      if (command === "list_llm_models") {
-        return Promise.resolve({ success: true, data: ["gpt-first"], error: null });
-      }
-      return Promise.resolve({ success: true, data: { configured: false, source: "none" }, error: null });
-    });
+    backend.state.availableModelsByProvider.openai = ["gpt-first"];
 
     render(<Harness initialConfig={{ ...primaryConfig, model: "" }} />);
     fireEvent.change(await screen.findByLabelText("primary API Key"), { target: { value: "secret-key" } });
     fireEvent.click(screen.getByRole("button", { name: "刷新primary模型列表" }));
 
     await waitFor(() => expect(screen.getByLabelText("primary 模型")).toHaveValue("gpt-first"));
-    const commands = vi.mocked(invoke).mock.calls.map(([command]) => command);
+    const commands = backend.callLog.map((entry) => entry.command);
     expect(commands.indexOf("set_llm_api_key")).toBeGreaterThanOrEqual(0);
     expect(commands.indexOf("list_llm_models")).toBeGreaterThan(commands.indexOf("set_llm_api_key"));
-    expect(vi.mocked(invoke)).toHaveBeenCalledWith("set_llm_api_key", { apiKey: "secret-key" });
-    expect(vi.mocked(invoke)).toHaveBeenCalledWith("list_llm_models", {
+    expect(backend.commandCalls("set_llm_api_key")[0].args).toEqual({ apiKey: "secret-key" });
+    expect(backend.commandCalls("list_llm_models")[0].args).toEqual({
       provider: "openai",
       baseUrl: "https://api.openai.com/v1",
       insecure: false,
@@ -293,36 +294,19 @@ describe("LlmConfigPanel 降级链界面", () => {
   });
 
   it("验证连接时若输入框有未保存的 API Key，先落盘凭据再发起测试", async () => {
-    vi.mocked(invoke).mockImplementation((command: string) => {
-      if (command === "list_llm_credential_status") {
-        return Promise.resolve({ success: true, data: [], error: null });
-      }
-      if (command === "set_llm_api_key") {
-        return Promise.resolve({ success: true, data: { configured: true, source: "keychain" }, error: null });
-      }
-      if (command === "test_llm_connection") {
-        return Promise.resolve({
-          success: true,
-          data: { model: "gpt-test", latency_ms: 42, response: "pong" },
-          error: null,
-        });
-      }
-      return Promise.resolve({ success: true, data: { configured: false, source: "none" }, error: null });
-    });
-
     render(<Harness />);
     fireEvent.change(await screen.findByLabelText("primary API Key"), { target: { value: "fresh-key" } });
     fireEvent.click(screen.getByRole("button", { name: "验证连接" }));
 
     await waitFor(() =>
-      expect(vi.mocked(invoke)).toHaveBeenCalledWith("test_llm_connection"),
+      expect(backend.commandCalls("test_llm_connection")).toHaveLength(1),
     );
-    const commands = vi.mocked(invoke).mock.calls.map(([command]) => command);
+    const commands = backend.callLog.map((entry) => entry.command);
     expect(commands.indexOf("set_llm_api_key")).toBeGreaterThanOrEqual(0);
     expect(commands.indexOf("test_llm_connection")).toBeGreaterThan(
       commands.indexOf("set_llm_api_key"),
     );
-    expect(vi.mocked(invoke)).toHaveBeenCalledWith("set_llm_api_key", { apiKey: "fresh-key" });
+    expect(backend.commandCalls("set_llm_api_key")[0].args).toEqual({ apiKey: "fresh-key" });
   });
 
   it("编辑模型名不触发任何模型列表请求", async () => {
@@ -337,27 +321,16 @@ describe("LlmConfigPanel 降级链界面", () => {
     }
 
     expect(model).toHaveValue("my-own-model");
-    expect(vi.mocked(invoke).mock.calls.map(([command]) => command)).not.toContain("list_llm_models");
+    expect(backend.commandCalls("list_llm_models")).toHaveLength(0);
     expect(screen.queryByText(/请先填写 API Key/)).not.toBeInTheDocument();
   });
 
   it("尚未保存的备用服务按界面草稿取模型列表，不再要求先保存配置", async () => {
-    vi.mocked(invoke).mockImplementation((command: string) => {
-      if (command === "list_llm_credential_status") {
-        return Promise.resolve({
-          success: true,
-          data: [
-            { entry_id: PRIMARY_LLM_ENTRY_ID, configured: true, source: "keychain" },
-            { entry_id: "backup-a", configured: true, source: "keychain" },
-          ],
-          error: null,
-        });
-      }
-      if (command === "list_llm_models_for") {
-        return Promise.resolve({ success: true, data: ["deepseek-chat"], error: null });
-      }
-      return Promise.resolve({ success: true, data: { configured: true, source: "keychain" }, error: null });
-    });
+    backend.state.credentials = {
+      [PRIMARY_LLM_ENTRY_ID]: { configured: true, source: "keychain" },
+      "backup-a": { configured: true, source: "keychain" },
+    };
+    backend.state.availableModelsByProvider.deepseek = ["deepseek-chat"];
 
     // dirty 表示整份配置还没落盘：备用服务模型名为空时它根本保存不了，
     // 这正是「取模型要先保存、保存要先有模型」死锁发生的场景
@@ -369,7 +342,7 @@ describe("LlmConfigPanel 降级链界面", () => {
     fireEvent.click(await screen.findByRole("button", { name: "刷新backup-a模型列表" }));
 
     await waitFor(() => expect(screen.getByLabelText("backup-a 模型")).toHaveValue("deepseek-chat"));
-    expect(vi.mocked(invoke)).toHaveBeenCalledWith("list_llm_models_for", {
+    expect(backend.commandCalls("list_llm_models_for")[0].args).toEqual({
       entryId: "backup-a",
       provider: "deepseek",
       baseUrl: "https://api.deepseek.com",
@@ -405,8 +378,8 @@ describe("LlmConfigPanel 降级链界面", () => {
 
     expect(onFallbacks).toHaveBeenLastCalledWith([]);
     expect(screen.getByText("选择服务后开始配置")).toBeInTheDocument();
-    expect(vi.mocked(invoke).mock.calls.map(([command]) => command)).not.toContain("clear_llm_api_key");
-    expect(vi.mocked(invoke).mock.calls.map(([command]) => command)).not.toContain("clear_llm_api_key_for");
+    expect(backend.commandCalls("clear_llm_api_key")).toHaveLength(0);
+    expect(backend.commandCalls("clear_llm_api_key_for")).toHaveLength(0);
     confirm.mockRestore();
   });
 
@@ -421,7 +394,7 @@ describe("LlmConfigPanel 降级链界面", () => {
       await options?.onOk?.();
     });
 
-    expect(vi.mocked(invoke).mock.calls.map(([command]) => command)).not.toContain("swap_llm_credentials");
+    expect(backend.commandCalls("swap_llm_credentials")).toHaveLength(0);
     confirm.mockRestore();
   });
 
@@ -438,7 +411,7 @@ describe("LlmConfigPanel 降级链界面", () => {
     });
 
     expect(onFallbacks).toHaveBeenLastCalledWith([]);
-    expect(vi.mocked(invoke).mock.calls.map(([command]) => command)).not.toContain("clear_llm_api_key_for");
+    expect(backend.commandCalls("clear_llm_api_key_for")).toHaveLength(0);
     confirm.mockRestore();
   });
 
@@ -454,7 +427,7 @@ describe("LlmConfigPanel 降级链界面", () => {
     });
 
     expect(onPersistAll).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(invoke).mock.calls.map(([command]) => command)).not.toContain("swap_llm_credentials");
+    expect(backend.commandCalls("swap_llm_credentials")).toHaveLength(0);
     confirm.mockRestore();
   });
 
@@ -514,23 +487,12 @@ describe("LlmConfigPanel 降级链界面", () => {
   });
 
   it("模型列表自动填入第一个模型后再次展开仍展示完整候选", async () => {
-    invokeMock.mockImplementation((command: string) => {
-      if (command === "list_llm_credential_status") {
-        return Promise.resolve({
-          success: true,
-          data: [{ entry_id: PRIMARY_LLM_ENTRY_ID, configured: true, source: "keychain" }],
-          error: null,
-        });
-      }
-      if (command === "list_llm_models") {
-        return Promise.resolve({
-          success: true,
-          data: ["deepseek-chat", "deepseek-coder", "deepseek-reasoner"],
-          error: null,
-        });
-      }
-      return Promise.resolve({ success: true, data: { configured: false, source: "none" }, error: null });
-    });
+    backend.state.credentials[PRIMARY_LLM_ENTRY_ID] = { configured: true, source: "keychain" };
+    backend.state.availableModelsByProvider.deepseek = [
+      "deepseek-chat",
+      "deepseek-coder",
+      "deepseek-reasoner",
+    ];
     render(<Harness initialConfig={{ provider: "deepseek", base_url: "https://api.deepseek.com", model: "", insecure: false }} />);
 
     const modelInput = await screen.findByLabelText(`${PRIMARY_LLM_ENTRY_ID} 模型`);
@@ -577,5 +539,170 @@ describe("LlmConfigPanel 降级链界面", () => {
     fireEvent.change(timeout, { target: { value: "240" } });
     await waitFor(() => expect(onRetry).toHaveBeenCalled());
     expect(lastCallArg(onRetry).request_timeout_seconds).toBe(240);
+  });
+
+  it("T1-CF22-03: tests connection & fetches models on both primary and fallback entries", async () => {
+    backend.state.credentials = {
+      [PRIMARY_LLM_ENTRY_ID]: { configured: true, source: "keychain" },
+      "backup-a": { configured: true, source: "keychain" },
+    };
+    backend.state.availableModelsByProvider.openai = ["gpt-4o", "gpt-4o-mini"];
+    backend.state.availableModelsByProvider.deepseek = ["deepseek-chat", "deepseek-reasoner"];
+
+    render(<Harness initialFallbacks={[fallbackEntry("backup-a", "deepseek-chat")]} />);
+
+    // Primary: 验证连接 + 获取模型
+    fireEvent.click(await screen.findByRole("button", { name: "刷新primary模型列表" }));
+    await waitFor(() => expect(backend.commandCalls("list_llm_models")).toHaveLength(1));
+    expect((await screen.findAllByText("模型列表已更新")).length).toBeGreaterThanOrEqual(1);
+    {
+      const btns = screen.getAllByRole("button", { name: "知道了" });
+      fireEvent.click(btns[btns.length - 1]);
+    }
+
+    const verifyBtns = screen.getAllByRole("button", { name: /验证连接/ });
+    fireEvent.click(verifyBtns[0]);
+    await waitFor(() => expect(backend.commandCalls("test_llm_connection")).toHaveLength(1));
+    expect((await screen.findAllByText("短连接测试成功")).length).toBeGreaterThanOrEqual(1);
+    {
+      const btns = screen.getAllByRole("button", { name: "知道了" });
+      fireEvent.click(btns[btns.length - 1]);
+    }
+
+    // Fallback: expand 备用 1 -> 获取模型 (list_llm_models_for) + 验证连接 (test_llm_entry_connection)
+    const [title] = screen.getAllByText("备用 1");
+    fireEvent.click(title.closest(".ant-collapse-header") as HTMLElement);
+
+    fireEvent.click(await screen.findByRole("button", { name: "刷新backup-a模型列表" }));
+    await waitFor(() => expect(backend.commandCalls("list_llm_models_for")).toHaveLength(1));
+    expect(backend.commandCalls("list_llm_models_for")[0].args).toEqual({
+      entryId: "backup-a",
+      provider: "deepseek",
+      baseUrl: "https://api.deepseek.com",
+      insecure: false,
+    });
+    expect((await screen.findAllByText("模型列表已更新")).length).toBeGreaterThanOrEqual(1);
+    {
+      const btns = screen.getAllByRole("button", { name: "知道了" });
+      fireEvent.click(btns[btns.length - 1]);
+    }
+
+    const allVerifyBtns = screen.getAllByRole("button", { name: /验证连接/ });
+    fireEvent.click(allVerifyBtns[1]);
+    await waitFor(() =>
+      expect(backend.commandCalls("test_llm_entry_connection")).toHaveLength(1),
+    );
+    expect(backend.commandCalls("test_llm_entry_connection")[0].args).toEqual({
+      entryId: "backup-a",
+    });
+    expect((await screen.findAllByText("短连接测试成功")).length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("T2-CF20-04: clearing model blocks debounced save_app_config after 700ms and shows inline validation error", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    backend = setupBackend({
+      config: createDefaultAppConfig({ llm_config: { ...primaryConfig } }),
+    });
+
+    function DebouncedConfigHarness() {
+      const { config, status, message, dirty, save, updateConfig } = useAppConfig();
+
+      useEffect(() => {
+        if (!dirty || status === "loading" || status === "error") return;
+        const timer = window.setTimeout(() => {
+          void save();
+        }, 700);
+        return () => window.clearTimeout(timer);
+      }, [dirty, save, status]);
+
+      if (!config) return null;
+      return (
+        <div>
+          <div data-testid="save-status">{status}</div>
+          <div data-testid="save-message">{message}</div>
+          <LlmConfigPanel
+            config={config.llm_config}
+            enabled={config.llm_enabled !== false}
+            onChange={(llm_config) => updateConfig((c) => ({ ...c, llm_config }))}
+            onEnabledChange={(en) =>
+              updateConfig((c) => ({ ...c, llm_enabled: en ? undefined : false }))
+            }
+            fallbacks={config.llm_fallbacks}
+            onFallbacksChange={(llm_fallbacks) =>
+              updateConfig((c) => ({ ...c, llm_fallbacks }))
+            }
+            retryConfig={config.llm_retry_config}
+            onRetryConfigChange={(llm_retry_config) =>
+              updateConfig((c) => ({ ...c, llm_retry_config }))
+            }
+            dirty={dirty}
+          />
+        </div>
+      );
+    }
+
+    render(<DebouncedConfigHarness />);
+    const modelInput = await screen.findByLabelText(`${PRIMARY_LLM_ENTRY_ID} 模型`);
+    backend.clearCallLog();
+
+    // Clear model -> triggers validation error and blocks save_app_config across 700ms debounce
+    fireEvent.change(modelInput, { target: { value: "" } });
+    expect(screen.getByTestId("save-status")).toHaveTextContent("error");
+    expect(screen.getByTestId("save-message")).toHaveTextContent("主用模型的模型名称不能为空");
+    expect(screen.getByText("补齐服务地址和模型后，大模型才会启用")).toBeInTheDocument();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+    expect(backend.commandCalls("save_app_config")).toHaveLength(0);
+
+    // Restore valid model -> debounced save_app_config succeeds after 700ms
+    fireEvent.change(modelInput, { target: { value: "gpt-4o" } });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(750);
+    });
+    await waitFor(() => expect(backend.commandCalls("save_app_config")).toHaveLength(1));
+    expect(backend.state.config.llm_config?.model).toBe("gpt-4o");
+  });
+
+  it("T2-CF22-04: shows readable notice when list_llm_models_for returns empty list or HTTP 500 while keeping manual model input editable", async () => {
+    backend.state.credentials = {
+      [PRIMARY_LLM_ENTRY_ID]: { configured: true, source: "keychain" },
+      "backup-a": { configured: true, source: "keychain" },
+    };
+    backend.state.availableModelsByProvider.deepseek = [];
+
+    render(<Harness initialFallbacks={[fallbackEntry("backup-a", "")]} />);
+
+    const [title] = await screen.findAllByText("备用 1");
+    fireEvent.click(title.closest(".ant-collapse-header") as HTMLElement);
+
+    // Empty model list -> readable notice + manual input still editable
+    fireEvent.click(await screen.findByRole("button", { name: "刷新backup-a模型列表" }));
+    expect((await screen.findAllByText("模型列表已更新")).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText("已获取 0 个模型")).toBeInTheDocument();
+    {
+      const btns = screen.getAllByRole("button", { name: "知道了" });
+      fireEvent.click(btns[btns.length - 1]);
+    }
+
+    // HTTP 500 error -> readable error notice + manual input still editable
+    backend.failNextCommand("list_llm_models_for", "HTTP 500 Internal Server Error");
+    fireEvent.click(screen.getByRole("button", { name: "刷新backup-a模型列表" }));
+    expect((await screen.findAllByText("获取模型列表失败")).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText(/HTTP 500 Internal Server Error/)).toBeInTheDocument();
+    {
+      const btns = screen.getAllByRole("button", { name: "知道了" });
+      fireEvent.click(btns[btns.length - 1]);
+    }
+
+    const backupModelInput = screen.getByLabelText("backup-a 模型");
+    expect(backupModelInput).not.toBeDisabled();
+    fireEvent.mouseDown(backupModelInput);
+    fireEvent.focus(backupModelInput);
+    fireEvent.change(backupModelInput, { target: { value: "manual-deepseek-v3" } });
+    await waitFor(() =>
+      expect(screen.getByLabelText("backup-a 模型")).toHaveValue("manual-deepseek-v3"),
+    );
   });
 });

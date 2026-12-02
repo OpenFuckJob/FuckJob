@@ -1,15 +1,56 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(), isTauri: () => false }));
+vi.mock("@tauri-apps/api/core", async () => {
+  const { tauriCoreMock } = await import("@/test/fakeTauriBackend");
+  return {
+    invoke: vi.fn((cmd: string, args?: unknown) =>
+      tauriCoreMock.invoke(cmd, args as Record<string, unknown>),
+    ),
+    isTauri: () => tauriCoreMock.isTauri(),
+  };
+});
+
+vi.mock("@tauri-apps/plugin-dialog", async () => {
+  const { tauriDialogMock } = await import("@/test/fakeTauriBackend");
+  return tauriDialogMock;
+});
 
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { Modal, message as antdMessage } from "antd";
 import { invoke } from "@tauri-apps/api/core";
+import {
+  bindFakeTauriBackend,
+  createFakeTauriBackend,
+  tauriCoreMock,
+  type FakeBackendInit,
+  type FakeTauriBackend,
+} from "@/test/fakeTauriBackend";
 import JobBrief from "./JobBrief";
-import type { JobDetail, ParsedJobDescription } from "../../types/job-detail";
+import type { JobDetail, JobListItem, ParsedJobDescription } from "../../types/job-detail";
+
+let backend: FakeTauriBackend;
+
+function setupBackend(init: FakeBackendInit = {}): FakeTauriBackend {
+  backend = bindFakeTauriBackend(createFakeTauriBackend(init));
+  vi.mocked(invoke).mockImplementation((cmd, args) =>
+    tauriCoreMock.invoke(cmd, args as Record<string, unknown>),
+  );
+  return backend;
+}
+
+beforeEach(() => {
+  setupBackend();
+});
 
 // vitest 没开 globals，testing-library 的自动清理不会注册，
 // 上一个用例的 DOM 会留到下一个用例里造成重复匹配
-afterEach(cleanup);
+afterEach(() => {
+  Modal.destroyAll();
+  antdMessage.destroy();
+  cleanup();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
 
 const baseJob: JobDetail = {
   id: "demo",
@@ -446,6 +487,7 @@ describe("JobBrief", () => {
   });
 
   it("支持多轮面试记录新增、编辑、导出本轮日程 .ics、打开会议链接与删除并通过 job_update_crm 保存（清空发 []）", async () => {
+    backend.setIsTauri(false);
     vi.mocked(invoke).mockClear();
     const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
     const createObjectURL = vi.fn(() => "blob:round-ics");
@@ -589,5 +631,366 @@ describe("JobBrief", () => {
         },
       }),
     );
+  });
+
+  it("T1-CF09-04: 51job 投递待确认点击「确认已投递」调用 job51_resolve_delivery({ delivered: true }) 并清除待确认状态", async () => {
+    const pendingJob: JobListItem = {
+      ...baseJob,
+      id: "51job:173034900",
+      platform: "51job",
+      is_send_resume: false,
+      resume_delivery_pending: true,
+      communication_status: "no_reply",
+      effective_stage: "pending",
+    };
+    setupBackend({ jobs: [pendingJob] });
+    const onDeliveryResolved = vi.fn();
+
+    render(<JobBrief job={pendingJob} onDeliveryResolved={onDeliveryResolved} />);
+    expect(screen.getByText("投递待确认")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "确认已投递" }));
+    await waitFor(() => expect(screen.getByText("已在51job核实投递成功？")).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: "OK" }));
+
+    await waitFor(() =>
+      expect(backend.commandCalls("job51_resolve_delivery")).toHaveLength(1),
+    );
+    expect(backend.commandCalls("job51_resolve_delivery")[0]?.args).toEqual({
+      id: pendingJob.id,
+      delivered: true,
+    });
+    await waitFor(() =>
+      expect(onDeliveryResolved).toHaveBeenCalledWith(
+        expect.objectContaining({
+          id: pendingJob.id,
+          resume_delivery_pending: false,
+          is_send_resume: true,
+        }),
+      ),
+    );
+  });
+
+  it("T1-CF13-01: 完整渲染 job_description_view 的 sections、highlights、workplace、recruiter 与跨平台关联岗位", async () => {
+    const richJob: JobListItem = {
+      ...baseJob,
+      id: "boss:rich-1",
+      communication_status: "replied",
+      effective_stage: "replied",
+      cross_platform_siblings: [
+        {
+          id: "liepin:rich-2",
+          platform: "liepin",
+          title: "AI 平台负责人",
+          stage: "applied",
+          is_rejected: false,
+          created_at: Date.now() - 3_600_000,
+        },
+      ],
+    };
+    setupBackend({
+      jobs: [richJob],
+      jobDescriptions: {
+        [richJob.id]: described({
+          empty: false,
+          clean_text: "岗位职责\n主导大模型工程化\n岗位要求\n精通 Rust",
+          sections: [
+            { title: "岗位职责", items: ["主导大模型工程化"] },
+            { title: "岗位要求", items: ["精通 Rust"] },
+          ],
+          highlights: ["带团队", "高并发"],
+          workplace: "上海徐汇区漕河泾园区",
+          recruiter: { name: "王敏", role: "技术招聘", status: "今日活跃", company: "示例科技" },
+        }),
+      },
+    });
+
+    render(<JobBrief job={richJob} />);
+
+    await waitFor(() => expect(screen.getByText("岗位职责")).toBeInTheDocument());
+    expect(screen.getByText("主导大模型工程化")).toBeInTheDocument();
+    expect(screen.getByText("岗位要求")).toBeInTheDocument();
+    expect(screen.getByText("精通 Rust")).toBeInTheDocument();
+    expect(screen.getByText("带团队")).toBeInTheDocument();
+    expect(screen.getByText("高并发")).toBeInTheDocument();
+    expect(screen.getByText("上海徐汇区漕河泾园区")).toBeInTheDocument();
+    expect(screen.getByText(/王敏/)).toBeInTheDocument();
+    expect(screen.getByText("同公司关联记录 · 1")).toBeInTheDocument();
+    expect(screen.getByText("AI 平台负责人")).toBeInTheDocument();
+  });
+
+  it("T1-CF13-02: 编辑 notes/pipeline_stage/interview_rounds/offer_package 仅调用 job_update_crm 且后端保留 is_reply 与 is_send_resume", async () => {
+    const trackedJob: JobListItem = {
+      ...baseJob,
+      id: "boss:crm-preserve",
+      is_reply: true,
+      is_send_resume: true,
+      resume_sent_at: "2026-12-01 09:05:00",
+      communication_status: "replied",
+      effective_stage: "replied",
+      pipeline_stage: "replied",
+    };
+    setupBackend({ jobs: [trackedJob] });
+
+    render(<JobBrief job={trackedJob} />);
+
+    const stageCombobox = screen.getByRole("combobox");
+    fireEvent.mouseDown(stageCombobox);
+    fireEvent.click(await screen.findByText("已拿 Offer"));
+
+    fireEvent.change(
+      screen.getByPlaceholderText("记录一面/二面复盘、面试官关注点、薪资期望或薪资包对比..."),
+      { target: { value: "谈薪关键点：看重期权归属" } },
+    );
+    fireEvent.click(screen.getByRole("button", { name: /添加面试轮次/ }));
+    fireEvent.change(screen.getByLabelText("轮次时间"), {
+      target: { value: "2026-12-12 14:00" },
+    });
+    fireEvent.change(screen.getByLabelText("月薪"), { target: { value: "42" } });
+    fireEvent.change(screen.getByLabelText("薪资月数"), { target: { value: "16" } });
+
+    fireEvent.click(screen.getByRole("button", { name: /保存进度/ }));
+
+    await waitFor(() => expect(backend.commandCalls("job_update_crm")).toHaveLength(1));
+    expect(backend.commandCalls("job_update")).toHaveLength(0);
+    const saved = backend.state.jobs.find((j) => j.id === trackedJob.id)!;
+    expect(saved.pipeline_stage).toBe("offer");
+    expect(saved.notes).toBe("谈薪关键点：看重期权归属");
+    expect(saved.interview_rounds).toHaveLength(1);
+    expect(saved.offer_package).toMatchObject({ base_monthly_k: 42, months: 16 });
+    expect(saved.is_reply).toBe(true);
+    expect(saved.is_send_resume).toBe(true);
+  });
+
+  it("T1-CF13-03: applied 阶段岗位点击「填入面试时间」设置 interview_at、追加一面并推进到 interview_scheduled", async () => {
+    const appliedJob: JobListItem = {
+      ...baseJob,
+      id: "boss:hint-time",
+      is_send_resume: true,
+      communication_status: "no_reply",
+      effective_stage: "applied",
+      pipeline_stage: "applied",
+      interview_at: null,
+      extracted_interview_hint: {
+        suggested_time: "明天 14:30",
+        meeting_link: "https://meeting.tencent.com/j/1",
+        source_excerpt: "约明天 14:30 腾讯会议一面",
+      },
+    };
+    setupBackend({ jobs: [appliedJob] });
+    const onJobUpdated = vi.fn();
+
+    render(<JobBrief job={appliedJob} onJobUpdated={onJobUpdated} />);
+
+    expect(screen.getByText("识别到约面 · 明天 14:30")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "填入面试时间" }));
+
+    await waitFor(() => expect(backend.commandCalls("job_update_crm")).toHaveLength(1));
+    const saved = backend.state.jobs.find((j) => j.id === appliedJob.id)!;
+    expect(saved.pipeline_stage).toBe("interview_scheduled");
+    expect(saved.interview_at).toBeTruthy();
+    expect(saved.interview_rounds).toEqual([
+      expect.objectContaining({
+        round_name: "一面",
+        meeting_link: "https://meeting.tencent.com/j/1",
+      }),
+    ]);
+    expect(onJobUpdated).toHaveBeenCalled();
+  });
+
+  it("T1-CF13-05: Tauri 环境下点击轮次「进入会议」调用 open_external_url 并记录到 openedExternalUrls", async () => {
+    const roundJob: JobListItem = {
+      ...baseJob,
+      id: "boss:zoom-1",
+      pipeline_stage: "interview_scheduled",
+      effective_stage: "interview_scheduled",
+      communication_status: "interview_invited",
+      interview_rounds: [
+        {
+          id: "r-zoom",
+          round_name: "一面",
+          scheduled_at: "2026-12-15 15:00",
+          meeting_link: "https://zoom.us/j/123456",
+          outcome: "scheduled",
+        },
+      ],
+    };
+    setupBackend({ isTauri: true, jobs: [roundJob] });
+
+    render(<JobBrief job={roundJob} />);
+
+    fireEvent.click(screen.getByRole("button", { name: /进入会议/ }));
+
+    await waitFor(() =>
+      expect(backend.commandCalls("open_external_url")).toHaveLength(1),
+    );
+    expect(backend.commandCalls("open_external_url")[0]?.args).toEqual({
+      url: "https://zoom.us/j/123456",
+    });
+    expect(backend.state.openedExternalUrls).toEqual(["https://zoom.us/j/123456"]);
+  });
+
+  it("T2-CF13-01: extracted_interview_hint 仅含会议链接时 applied 阶段点击「填入会议链接」写入一面并推进到 interview_scheduled", async () => {
+    const linkOnlyApplied: JobListItem = {
+      ...baseJob,
+      id: "boss:link-only-applied",
+      is_send_resume: true,
+      communication_status: "no_reply",
+      pipeline_stage: "applied",
+      effective_stage: "applied",
+      extracted_interview_hint: {
+        suggested_time: "",
+        meeting_link: "https://meeting.tencent.com/j/999",
+        source_excerpt: "腾讯会议链接 https://meeting.tencent.com/j/999",
+      },
+    };
+    setupBackend({ jobs: [linkOnlyApplied] });
+
+    render(<JobBrief job={linkOnlyApplied} />);
+
+    expect(screen.getByText("识别到会议链接")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "填入会议链接" }));
+
+    await waitFor(() => expect(backend.commandCalls("job_update_crm")).toHaveLength(1));
+    const saved = backend.state.jobs.find((j) => j.id === linkOnlyApplied.id)!;
+    expect(saved.pipeline_stage).toBe("interview_scheduled");
+    expect(saved.interview_rounds).toEqual([
+      expect.objectContaining({
+        round_name: "一面",
+        meeting_link: "https://meeting.tencent.com/j/999",
+      }),
+    ]);
+  });
+
+  it("T2-CF13-03: 0/null/负值/NaN OfferPackage 不渲染 NaN 万或 0.0 万，清空既有 Offer 后持久化 offer_package: null", async () => {
+    const badOffers: Array<JobListItem["offer_package"]> = [
+      { base_monthly_k: 0, months: null },
+      { base_monthly_k: -10, months: Number.NaN },
+    ];
+
+    for (const pkg of badOffers) {
+      const badJob: JobListItem = {
+        ...baseJob,
+        id: "boss:bad-offer",
+        pipeline_stage: "offer",
+        effective_stage: "offer",
+        communication_status: "replied",
+        offer_package: pkg,
+      };
+      setupBackend({ jobs: [badJob] });
+      const { unmount } = render(<JobBrief job={badJob} />);
+      expect(screen.queryByText(/预估年包/)).not.toBeInTheDocument();
+      expect(document.body.textContent).not.toContain("NaN");
+      expect(document.body.textContent).not.toContain("0.0 万");
+      unmount();
+    }
+
+    const existingOfferJob: JobListItem = {
+      ...baseJob,
+      id: "boss:clear-offer",
+      pipeline_stage: "offer",
+      effective_stage: "offer",
+      communication_status: "replied",
+      offer_package: { base_monthly_k: 30, months: 16 },
+    };
+    setupBackend({ jobs: [existingOfferJob] });
+    render(<JobBrief job={existingOfferJob} />);
+
+    expect(screen.getByText("预估年包 48.0 万")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("月薪"), { target: { value: "" } });
+    fireEvent.change(screen.getByLabelText("薪资月数"), { target: { value: "" } });
+
+    expect(screen.queryByText(/预估年包/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /保存进度/ }));
+
+    await waitFor(() => expect(backend.commandCalls("job_update_crm")).toHaveLength(1));
+    expect(backend.commandCalls("job_update_crm")[0]?.args).toEqual({
+      id: existingOfferJob.id,
+      patch: { offer_package: null },
+    });
+    expect(backend.state.jobs[0]?.offer_package).toBeNull();
+  });
+
+  it("T2-CF13-04: javascript:alert(1) 与 ftp://bad.host 会议链接隐藏「进入会议」按钮且不打开外链", () => {
+    const unsafeJob: JobListItem = {
+      ...baseJob,
+      id: "boss:unsafe-links",
+      pipeline_stage: "interviewing",
+      effective_stage: "interviewing",
+      communication_status: "interview_invited",
+      interview_rounds: [
+        {
+          id: "r-js",
+          round_name: "一面",
+          scheduled_at: "2026-12-10 14:00",
+          meeting_link: "javascript:alert(1)",
+          outcome: "scheduled",
+        },
+        {
+          id: "r-ftp",
+          round_name: "二面",
+          scheduled_at: "2026-12-11 14:00",
+          meeting_link: "ftp://bad.host/room",
+          outcome: "scheduled",
+        },
+      ],
+    };
+    setupBackend({ isTauri: true, jobs: [unsafeJob] });
+
+    render(<JobBrief job={unsafeJob} />);
+
+    expect(screen.queryByRole("button", { name: /进入会议/ })).not.toBeInTheDocument();
+    expect(backend.state.openedExternalUrls).toEqual([]);
+  });
+
+  it("T2-CF13-05: 配合假定时器在 600ms 防抖窗口内切换岗位与卸载均立即 flush 上个岗位的笔记", () => {
+    vi.useFakeTimers();
+    const jobA: JobListItem = {
+      ...baseJob,
+      id: "boss:flush-a",
+      notes: "A 初始笔记",
+      communication_status: "no_reply",
+      effective_stage: "applied",
+    };
+    const jobB: JobListItem = {
+      ...baseJob,
+      id: "boss:flush-b",
+      notes: "B 初始笔记",
+      communication_status: "no_reply",
+      effective_stage: "applied",
+    };
+    setupBackend({ jobs: [jobA, jobB] });
+
+    const { rerender, unmount } = render(<JobBrief job={jobA} />);
+    const textarea = screen.getByPlaceholderText(
+      "记录一面/二面复盘、面试官关注点、薪资期望或薪资包对比...",
+    );
+
+    fireEvent.change(textarea, { target: { value: "A 切换前未满600ms的笔记" } });
+    vi.advanceTimersByTime(300);
+    expect(backend.commandCalls("job_update_crm")).toHaveLength(0);
+
+    // 切换岗位立即 flush jobA
+    rerender(<JobBrief job={jobB} />);
+    expect(backend.commandCalls("job_update_crm")).toHaveLength(1);
+    expect(backend.commandCalls("job_update_crm")[0]?.args).toEqual({
+      id: "boss:flush-a",
+      patch: { notes: "A 切换前未满600ms的笔记" },
+    });
+
+    // 修改 jobB 后在 600ms 内卸载，立即 flush jobB
+    fireEvent.change(
+      screen.getByPlaceholderText("记录一面/二面复盘、面试官关注点、薪资期望或薪资包对比..."),
+      { target: { value: "B 卸载前未满600ms的笔记" } },
+    );
+    vi.advanceTimersByTime(200);
+    expect(backend.commandCalls("job_update_crm")).toHaveLength(1);
+
+    unmount();
+    expect(backend.commandCalls("job_update_crm")).toHaveLength(2);
+    expect(backend.commandCalls("job_update_crm")[1]?.args).toEqual({
+      id: "boss:flush-b",
+      patch: { notes: "B 卸载前未满600ms的笔记" },
+    });
   });
 });

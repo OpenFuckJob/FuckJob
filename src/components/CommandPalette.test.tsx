@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import CommandPalette, { fuzzyScore, type CommandPaletteProps } from "./CommandPalette";
 import type { JobProfile } from "@/types/app-config";
 import type { JobListItem } from "@/types/job-detail";
@@ -304,5 +304,93 @@ describe("CommandPalette", () => {
     rerender(<CommandPalette {...props} open={false} />);
     expect(document.activeElement).toBe(trigger);
     trigger.remove();
+  });
+
+  it("auto-focuses search input on open and filters sequentially across silent/offer/company queries (T1-CF03-01, T1-CF03-02)", async () => {
+    const props = createProps();
+    render(<CommandPalette {...props} />);
+
+    const input = screen.getByRole("textbox", { name: "搜索命令或岗位" });
+    await waitFor(() => expect(input).toHaveFocus());
+
+    fireEvent.change(input, { target: { value: "沉默" } });
+    expect(screen.getByText("筛选沉默待跟进")).toBeInTheDocument();
+    expect(screen.queryByText("打开 Offer 对比")).not.toBeInTheDocument();
+
+    fireEvent.change(input, { target: { value: "offer" } });
+    expect(screen.getByText("打开 Offer 对比")).toBeInTheDocument();
+    expect(screen.queryByText("筛选沉默待跟进")).not.toBeInTheDocument();
+
+    fireEvent.change(input, { target: { value: "字节" } });
+    expect(screen.getByText("前端架构师")).toBeInTheDocument();
+    expect(screen.queryByText("AI 应用工程师")).not.toBeInTheDocument();
+  });
+
+  it("ignores Enter safely when query matches nothing and wraps ArrowUp/ArrowDown modulo flatItems (T2-CF03-01, T2-CF03-04)", () => {
+    const props = createProps();
+    render(<CommandPalette {...props} />);
+
+    const dialog = screen.getByRole("dialog", { name: "命令面板" });
+    const input = screen.getByRole("textbox", { name: "搜索命令或岗位" });
+    const options = screen.getAllByRole("option");
+    expect(options.length).toBeGreaterThan(2);
+
+    // ArrowUp at index 0 wraps to last option
+    fireEvent.keyDown(dialog, { key: "ArrowUp" });
+    const lastId = options[options.length - 1].id;
+    expect(input).toHaveAttribute("aria-activedescendant", lastId);
+    expect(document.getElementById(lastId)).toBe(options[options.length - 1]);
+
+    // ArrowDown at last option wraps to index 0
+    fireEvent.keyDown(dialog, { key: "ArrowDown" });
+    expect(input).toHaveAttribute("aria-activedescendant", options[0].id);
+    expect(document.getElementById(options[0].id)).toBe(options[0]);
+
+    // Empty query result + Enter is a safe no-op
+    fireEvent.change(input, { target: { value: "zzzz_nonexistent_999" } });
+    expect(screen.getByText("未找到匹配项")).toBeInTheDocument();
+    fireEvent.keyDown(dialog, { key: "Enter" });
+    expect(props.onClose).not.toHaveBeenCalled();
+  });
+
+  it("ranks unread older jobs first and caps job group at 8 across 50 jobs (T2-CF03-03)", () => {
+    const jobs: JobListItem[] = Array.from({ length: 50 }, (_, idx) => {
+      const n = idx + 1;
+      const isOldUnread = n === 3 || n === 7 || n === 11;
+      return makeJob(n, {
+        id: `boss:j-${n}`,
+        title: `工程师-${n}`,
+        company_name: `公司-${n}`,
+        unread_count: isOldUnread ? n : 0,
+        updated_at: isOldUnread
+          ? `2026-11-01T10:${String(n).padStart(2, "0")}:00Z`
+          : `2026-12-01T10:${String(n % 60).padStart(2, "0")}:00Z`,
+      });
+    });
+
+    const props = createProps({ jobs });
+    render(<CommandPalette {...props} />);
+
+    const jobOptions = screen
+      .getAllByRole("option")
+      .filter((el) => /工程师-\d+/.test(el.textContent ?? ""));
+    expect(jobOptions).toHaveLength(8);
+    expect(jobOptions[0]).toHaveTextContent("工程师-11");
+    expect(jobOptions[1]).toHaveTextContent("工程师-7");
+    expect(jobOptions[2]).toHaveTextContent("工程师-3");
+  });
+
+  it("keeps palette open on inner dialog mouseDown and closes on backdrop mouseDown (T2-CF03-05)", () => {
+    const props = createProps();
+    const { container } = render(<CommandPalette {...props} />);
+
+    const dialog = container.querySelector(".of-cmdk-dialog") as HTMLElement;
+    const backdrop = container.querySelector(".of-cmdk-backdrop") as HTMLElement;
+
+    fireEvent.mouseDown(dialog);
+    expect(props.onClose).not.toHaveBeenCalled();
+
+    fireEvent.mouseDown(backdrop);
+    expect(props.onClose).toHaveBeenCalledTimes(1);
   });
 });

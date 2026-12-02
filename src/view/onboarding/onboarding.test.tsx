@@ -1,121 +1,291 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AppRuntimeConfig } from "@/types/app-config";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { Modal, message as antdMessage } from "antd";
+
+vi.mock("@tauri-apps/api/core", async () => (await import("@/test/fakeTauriBackend")).tauriCoreMock);
+vi.mock("@tauri-apps/plugin-dialog", async () => (await import("@/test/fakeTauriBackend")).tauriDialogMock);
+
 import { Onboarding } from ".";
+import {
+  bindFakeTauriBackend,
+  createDefaultAppConfig,
+  createFakeTauriBackend,
+  type FakeBackendInit,
+  type FakeTauriBackend,
+} from "@/test/fakeTauriBackend";
+import type { AppRuntimeConfig } from "@/types/app-config";
 
-vi.mock("@tauri-apps/api/core", () => ({
-  invoke: vi.fn((command: string) =>
-    Promise.resolve(
-      command === "set_llm_api_key"
-        ? { success: true, data: { configured: true, source: "keychain" }, error: null }
-        : {
-            success: true,
-            data: {
-              browser_found: true,
-              browser_name: "Chrome",
-              browser_path: "/Chrome",
-              user_data_dir: "/profile",
-              user_data_dir_ok: true,
-            },
-            error: null,
-          },
-    ),
-  ),
-}));
-vi.mock("@tauri-apps/plugin-dialog", () => ({
-  open: vi.fn().mockResolvedValue(null),
-}));
-vi.mock("@/view/config/LlmConfigPanel", () => ({
-  isValidLlmConfig: (value: AppRuntimeConfig["llm_config"]) =>
-    Boolean(value?.base_url && value.model),
-  LlmConfigPanel: ({
-    onPendingApiKeyChange,
-  }: {
-    onPendingApiKeyChange?: (value: string) => void;
-  }) => (
-    <div>
-      模型配置面板
-      <button onClick={() => onPendingApiKeyChange?.("secret-key")}>输入密钥</button>
-    </div>
-  ),
-}));
+function setupBackend(init: FakeBackendInit = {}): FakeTauriBackend {
+  return bindFakeTauriBackend(createFakeTauriBackend(init));
+}
 
-import { invoke } from "@tauri-apps/api/core";
-
-const baseConfig = {
-  schema_version: 1,
-  onboarding_completed: false,
-  llm_config: null,
-  llm_fallbacks: [],
-  job_filter_config: {
-    query: null,
-    city: null,
-    job_type: 0,
-    salary: 0,
-    experience: [],
-    dgree: [],
-    industry: [],
-    scale: [],
-    stage: [],
-    keywords: [],
-    exclude_keywords: [],
-    company_keywords: [],
-    company_exclude_keywords: [],
-    enable_semantic_filter: false,
-    semantic_filter_intent: null,
-    regex_rules: [],
-  },
-  resume_config: {
-    inject_llm_context: false,
-    resume_path: null,
-    resume_content: null,
-    liepin_attachment_resume_name: null,
-    boss_attachment_resume_name: null,
-  },
-} as unknown as AppRuntimeConfig;
+function makeBaseConfig(overrides: Partial<AppRuntimeConfig> = {}): AppRuntimeConfig {
+  const base = createDefaultAppConfig();
+  return {
+    ...base,
+    onboarding_completed: false,
+    llm_config: null,
+    llm_fallbacks: [],
+    job_profiles: undefined,
+    job_filter_config: {
+      ...base.job_filter_config,
+      query: null,
+      city: null,
+      cities: [],
+      exclude_keywords: [],
+      company_exclude_keywords: [],
+    },
+    resume_config: {
+      inject_llm_context: false,
+      resume_path: null,
+      resume_content: null,
+      liepin_attachment_resume_name: null,
+      boss_attachment_resume_name: null,
+    },
+    ...overrides,
+  };
+}
 
 describe("Onboarding", () => {
-  beforeEach(() => vi.clearAllMocks());
-  afterEach(cleanup);
+  beforeEach(() => {
+    setupBackend();
+  });
 
-  it("guides the user through job intent, browser detection, and safety preset + optional AI", async () => {
+  afterEach(() => {
+    Modal.destroyAll();
+    antdMessage.destroy();
+    cleanup();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("T1-CF05-01, T1-CF05-02, T1-CF05-03 & T1-CF05-05: guides user through resume upload, blacklist toggle, browser & BOSS check, safety presets, and finishes without AI", async () => {
+    const backend = setupBackend({
+      nextOpenPath: "/tmp/candidate-resume.pdf",
+      parsedResumeByPath: {
+        "/tmp/candidate-resume.pdf": "7年 Rust 与分布式系统架构经验",
+      },
+      browserEnv: {
+        browser_found: true,
+        browser_name: "Google Chrome",
+        browser_path: "/Applications/Google Chrome.app",
+        user_data_dir: "/profile",
+        user_data_dir_ok: true,
+      },
+      envCheckByPlatform: {
+        boss: {
+          platform: "boss",
+          current_step: "completed",
+          status: "completed",
+          qr_code_base64: null,
+          message: "BOSS 直聘账号已登录",
+        },
+      },
+    });
     const onFinish = vi.fn().mockResolvedValue(true);
-    render(<Onboarding config={baseConfig} onFinish={onFinish} />);
+    render(<Onboarding config={makeBaseConfig()} onFinish={onFinish} />);
 
+    // Step 1: query, PDF upload, blacklist preset toggle
     expect(screen.getByText("欢迎使用 OfferFlow")).toBeInTheDocument();
     fireEvent.change(screen.getByPlaceholderText(/前端开发/), {
-      target: { value: "前端开发" },
+      target: { value: "Rust" },
     });
+
+    fireEvent.click(screen.getByRole("button", { name: /上传 PDF 简历/ }));
+    await waitFor(() =>
+      expect(backend.commandCalls("parse_resume_pdf")).toHaveLength(1),
+    );
+    expect(backend.commandCalls("parse_resume_pdf")[0].args).toEqual({
+      path: "/tmp/candidate-resume.pdf",
+    });
+    expect(await screen.findByText(/已解析 18 字/)).toBeInTheDocument();
+
+    // Toggle additional blacklist preset "+ 电销 / 保险 / 伪文员词"
+    fireEvent.click(screen.getByRole("button", { name: /\+ 电销 \/ 保险/ }));
+
     fireEvent.click(screen.getByRole("button", { name: "下一步" }));
 
-    await waitFor(() => expect(screen.getByText("已检测到 Chrome")).toBeInTheDocument());
+    // Step 2: browser detection + BOSS login check (T1-CF05-02)
+    await waitFor(() =>
+      expect(screen.getByText("已检测到 Google Chrome")).toBeInTheDocument(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /检查 BOSS 登录/ }));
+    await waitFor(() =>
+      expect(backend.commandCalls("check_env")).toHaveLength(1),
+    );
+    expect(await screen.findByText("BOSS 直聘账号已登录")).toBeInTheDocument();
+
     fireEvent.click(screen.getByRole("button", { name: "下一步" }));
 
-    expect(screen.getByText("保守防封")).toBeInTheDocument();
-    expect(screen.getByText("标准防封")).toBeInTheDocument();
+    // Step 3: click 保守防封 then 标准防封 (T1-CF05-03) and finish without AI (T1-CF05-05)
+    fireEvent.click(screen.getByRole("button", { name: /保守防封/ }));
+    fireEvent.click(screen.getByRole("button", { name: /标准防封/ }));
     fireEvent.click(screen.getByRole("button", { name: "完成并开始使用" }));
 
+    await waitFor(() => expect(onFinish).toHaveBeenCalledTimes(1));
+    expect(backend.commandCalls("set_llm_api_key")).toHaveLength(0);
+    expect(onFinish).toHaveBeenCalledWith(
+      expect.objectContaining({
+        onboarding_completed: true,
+        llm_config: null,
+        job_filter_config: expect.objectContaining({
+          query: "Rust",
+          max_greets_per_company: 2,
+          exclude_keywords: expect.arrayContaining(["外包", "电销"]),
+        }),
+        resume_config: expect.objectContaining({
+          resume_path: "/tmp/candidate-resume.pdf",
+          resume_content: "7年 Rust 与分布式系统架构经验",
+          inject_llm_context: true,
+        }),
+        periodic_delivery_config: expect.objectContaining({
+          max_greets_per_day: 40,
+          max_greets_per_round: 25,
+        }),
+        humanize_config: expect.objectContaining({
+          enabled: true,
+          intensity: "standard",
+        }),
+      }),
+    );
+  });
+
+  it("T1-CF05-04 & T2-CF05-01: validates incomplete LLM draft before enabling Finish and saves API key when completed", async () => {
+    const backend = setupBackend();
+    const onFinish = vi.fn().mockResolvedValue(true);
+    render(<Onboarding config={makeBaseConfig()} onFinish={onFinish} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "下一步" }));
+    await waitFor(() => expect(screen.getByText(/已检测到/)).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: "下一步" }));
+
+    // Expand AI 模型 collapse
+    fireEvent.click(await screen.findByText("AI 模型"));
+    const presetSelect = await screen.findByRole("combobox", { name: "服务预设" });
+    fireEvent.mouseDown(presetSelect);
+    const deepseekOpt = await screen.findByText("DeepSeek");
+    fireEvent.click(deepseekOpt);
+
+    // T2-CF05-01: model is empty -> Finish is disabled and "暂不配 AI，直接进入" appears
+    const modelInput = await screen.findByLabelText("primary 模型");
+    const finishBtn = screen.getByText("完成并开始使用").closest("button") as HTMLButtonElement;
+    expect(finishBtn).toBeDisabled();
+    expect(screen.getByText("暂不配 AI，直接进入").closest("button")).toBeInTheDocument();
+
+    // Fill model and API Key -> Finish re-enables and saves key via set_llm_api_key
+    fireEvent.change(modelInput, {
+      target: { value: "deepseek-chat" },
+    });
+    fireEvent.change(screen.getByLabelText("primary API Key"), {
+      target: { value: "sk-onboarding-test" },
+    });
+    expect(finishBtn).not.toBeDisabled();
+
+    fireEvent.click(finishBtn);
+
+    await waitFor(() =>
+      expect(backend.commandCalls("set_llm_api_key")).toHaveLength(1),
+    );
+    expect(backend.commandCalls("set_llm_api_key")[0].args).toEqual({
+      apiKey: "sk-onboarding-test",
+    });
     await waitFor(() =>
       expect(onFinish).toHaveBeenCalledWith(
         expect.objectContaining({
           onboarding_completed: true,
-          llm_config: null,
-          job_filter_config: expect.objectContaining({
-            query: "前端开发",
-            max_greets_per_company: 2,
-          }),
-          periodic_delivery_config: expect.objectContaining({
-            max_greets_per_day: 40,
-            max_greets_per_round: 25,
+          llm_config: expect.objectContaining({
+            provider: "deepseek",
+            model: "deepseek-chat",
           }),
         }),
       ),
     );
   });
 
+  it("T2-CF05-02: displays warning guidance when check_browser_env reports browser_found=false", async () => {
+    setupBackend({
+      browserEnv: {
+        browser_found: false,
+        browser_name: null,
+        browser_path: null,
+        user_data_dir: "/profile",
+        user_data_dir_ok: true,
+      },
+    });
+
+    render(<Onboarding config={makeBaseConfig()} onFinish={vi.fn().mockResolvedValue(true)} />);
+    fireEvent.click(screen.getByRole("button", { name: "下一步" }));
+
+    expect(await screen.findByText("未自动检测到 Chrome 或 Edge")).toBeInTheDocument();
+    expect(
+      screen.getByText("可稍后在「求职设置 · 高级设置」中手动指定路径"),
+    ).toBeInTheDocument();
+  });
+
+  it("T2-CF05-03: shows inline PDF parse error while preserving entered query and fields", async () => {
+    const backend = setupBackend({ nextOpenPath: "/tmp/corrupt.pdf" });
+    backend.failNextCommand("parse_resume_pdf", "invalid PDF");
+
+    render(<Onboarding config={makeBaseConfig()} onFinish={vi.fn().mockResolvedValue(true)} />);
+
+    const queryInput = screen.getByPlaceholderText(/前端开发/);
+    fireEvent.change(queryInput, { target: { value: "Go 后端" } });
+
+    fireEvent.click(screen.getByRole("button", { name: /上传 PDF 简历/ }));
+    expect(await screen.findByText("invalid PDF")).toBeInTheDocument();
+    expect(queryInput).toHaveValue("Go 后端");
+  });
+
+  it("T2-CF05-04: allows empty query and 0 blacklist presets producing valid minimal AppRuntimeConfig", async () => {
+    const onFinish = vi.fn().mockResolvedValue(true);
+    render(<Onboarding config={makeBaseConfig()} onFinish={onFinish} />);
+
+    // Unselect both default active blacklist presets
+    fireEvent.click(screen.getByRole("button", { name: /✓ 常见 IT 外包公司/ }));
+    fireEvent.click(screen.getByRole("button", { name: /✓ 外包 \/ 驻场/ }));
+
+    fireEvent.click(screen.getByRole("button", { name: "下一步" }));
+    await waitFor(() => expect(screen.getByText(/已检测到/)).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: "下一步" }));
+    fireEvent.click(screen.getByRole("button", { name: "完成并开始使用" }));
+
+    await waitFor(() => expect(onFinish).toHaveBeenCalledTimes(1));
+    const submitted = onFinish.mock.calls[0][0] as AppRuntimeConfig;
+    expect(submitted.job_filter_config.query).toBeNull();
+    expect(submitted.job_filter_config.exclude_keywords).toEqual([]);
+    expect(submitted.job_filter_config.company_exclude_keywords).toEqual([]);
+  });
+
+  it("T2-CF05-05: preserves Step 1 query, parsed PDF, and presets when navigating to Step 3 and back", async () => {
+    setupBackend({
+      nextOpenPath: "/tmp/go-resume.pdf",
+      parsedResumeByPath: { "/tmp/go-resume.pdf": "Go 微服务架构经验" },
+    });
+
+    render(<Onboarding config={makeBaseConfig()} onFinish={vi.fn().mockResolvedValue(true)} />);
+
+    fireEvent.change(screen.getByPlaceholderText(/前端开发/), {
+      target: { value: "Go" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /上传 PDF 简历/ }));
+    expect(await screen.findByText(/已解析 10 字/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "下一步" }));
+    await waitFor(() => expect(screen.getByText(/已检测到/)).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: "下一步" }));
+    expect(screen.getByText("保守防封")).toBeInTheDocument();
+
+    // Navigate back twice to Step 1
+    fireEvent.click(screen.getByRole("button", { name: "上一步" }));
+    fireEvent.click(screen.getByRole("button", { name: "上一步" }));
+
+    expect(screen.getByPlaceholderText(/前端开发/)).toHaveValue("Go");
+    expect(screen.getByText(/已解析 10 字/)).toBeInTheDocument();
+  });
+
   it("can skip directly from step 1 without manufacturing an AI config", async () => {
     const onFinish = vi.fn().mockResolvedValue(true);
-    render(<Onboarding config={baseConfig} onFinish={onFinish} />);
+    render(<Onboarding config={makeBaseConfig()} onFinish={onFinish} />);
     fireEvent.click(screen.getByRole("button", { name: "先跳过，直接进入" }));
 
     await waitFor(() =>
@@ -127,20 +297,19 @@ describe("Onboarding", () => {
 
   it("drops hidden historical fallback drafts when skipping AI", async () => {
     const onFinish = vi.fn().mockResolvedValue(true);
-    const historical = {
-      ...baseConfig,
+    const historical = makeBaseConfig({
       llm_fallbacks: [
         {
           id: "backup-a",
           label: null,
-          provider: "deepseek" as const,
+          provider: "deepseek",
           base_url: "https://api.deepseek.com",
           model: "",
           insecure: false,
           enabled: true,
         },
       ],
-    };
+    });
     render(<Onboarding config={historical} onFinish={onFinish} />);
     fireEvent.click(screen.getByRole("button", { name: "先跳过，直接进入" }));
 
@@ -156,11 +325,11 @@ describe("Onboarding", () => {
   });
 
   it("keeps complete hidden fallbacks and saves pending API key when finishing with AI", async () => {
+    const backend = setupBackend();
     const onFinish = vi.fn().mockResolvedValue(true);
-    const configured = {
-      ...baseConfig,
+    const configured = makeBaseConfig({
       llm_config: {
-        provider: "openai" as const,
+        provider: "openai",
         base_url: "https://api.openai.com/v1",
         model: "gpt-test",
         insecure: false,
@@ -169,7 +338,7 @@ describe("Onboarding", () => {
         {
           id: "backup-ok",
           label: null,
-          provider: "deepseek" as const,
+          provider: "deepseek",
           base_url: "https://api.deepseek.com",
           model: "deepseek-chat",
           enabled: true,
@@ -178,23 +347,27 @@ describe("Onboarding", () => {
         {
           id: "backup-draft",
           label: null,
-          provider: "deepseek" as const,
+          provider: "deepseek",
           base_url: "https://api.deepseek.com",
           model: "",
           enabled: true,
           insecure: false,
         },
       ],
-    };
+    });
     render(<Onboarding config={configured} onFinish={onFinish} />);
     fireEvent.click(screen.getByRole("button", { name: "下一步" }));
-    await waitFor(() => expect(screen.getByText("已检测到 Chrome")).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText(/已检测到/)).toBeInTheDocument());
     fireEvent.click(screen.getByRole("button", { name: "下一步" }));
-    fireEvent.click(screen.getByRole("button", { name: "输入密钥" }));
+    fireEvent.change(await screen.findByLabelText("primary API Key"), {
+      target: { value: "secret-key" },
+    });
     fireEvent.click(screen.getByRole("button", { name: "完成并开始使用" }));
 
     await waitFor(() => {
-      expect(invoke).toHaveBeenCalledWith("set_llm_api_key", { apiKey: "secret-key" });
+      expect(backend.commandCalls("set_llm_api_key")[0]?.args).toEqual({
+        apiKey: "secret-key",
+      });
       expect(onFinish).toHaveBeenCalledWith(
         expect.objectContaining({
           onboarding_completed: true,
@@ -206,17 +379,17 @@ describe("Onboarding", () => {
 
   it("shows a visible error when entering the app fails", async () => {
     const onFinish = vi.fn().mockResolvedValue(false);
-    render(<Onboarding config={baseConfig} onFinish={onFinish} />);
+    render(<Onboarding config={makeBaseConfig()} onFinish={onFinish} />);
     fireEvent.click(screen.getByRole("button", { name: "先跳过，直接进入" }));
     expect(await screen.findByText("配置保存失败，请检查配置后重试")).toBeInTheDocument();
   });
 
   it("merges default outsourcing blacklist presets on finish", async () => {
     const onFinish = vi.fn().mockResolvedValue(true);
-    render(<Onboarding config={baseConfig} onFinish={onFinish} />);
+    render(<Onboarding config={makeBaseConfig()} onFinish={onFinish} />);
 
     fireEvent.click(screen.getByRole("button", { name: "下一步" }));
-    await waitFor(() => expect(screen.getByText("已检测到 Chrome")).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText(/已检测到/)).toBeInTheDocument());
     fireEvent.click(screen.getByRole("button", { name: "下一步" }));
     fireEvent.click(screen.getByRole("button", { name: "完成并开始使用" }));
 
@@ -230,25 +403,18 @@ describe("Onboarding", () => {
 
   it("disables greet/reply LLM and seeds an enabled Text greeting when skipping AI", async () => {
     const onFinish = vi.fn().mockResolvedValue(true);
-    const llmDefaultConfig = {
-      ...baseConfig,
+    const llmDefaultConfig = makeBaseConfig({
       greet_config: {
         enable_llm: true,
         reply_prompt: "prompt",
-        default_template: [{ resource_type: "LLM" as const, content: "", enabled: true }],
+        default_template: [{ resource_type: "LLM", content: "", enabled: true }],
       },
       replay_config: {
-        enable_template_reply: false,
-        templates: [],
+        ...createDefaultAppConfig().replay_config,
         enable_llm: true,
         reply_prompt: "reply prompt",
-        background_context: null,
-        enable_auto_send_resume: false,
-        max_auto_replies: 5,
-        max_reply_chars: 200,
-        dry_run: false,
       },
-    } as unknown as AppRuntimeConfig;
+    });
 
     render(<Onboarding config={llmDefaultConfig} onFinish={onFinish} />);
     fireEvent.click(screen.getByRole("button", { name: "先跳过，直接进入" }));

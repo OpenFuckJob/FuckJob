@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { Modal, message as antdMessage } from "antd";
 import type { InterviewJobAnalysis } from "../../types/analysis";
 import type { JobListItem } from "../../types/job-detail";
 import OfferComparisonDrawer, {
@@ -9,7 +10,11 @@ import OfferComparisonDrawer, {
   hasOfferPackage,
 } from "./OfferComparisonDrawer";
 
-afterEach(cleanup);
+afterEach(() => {
+  Modal.destroyAll();
+  antdMessage.destroy();
+  cleanup();
+});
 
 function makeJob(overrides: Partial<JobListItem> = {}): JobListItem {
   return {
@@ -206,5 +211,161 @@ describe("OfferComparisonDrawer component", () => {
     // Click 查看详情 on first row (星辰智能)
     fireEvent.click(screen.getAllByRole("button", { name: "查看详情" })[0]);
     expect(onInspectJob).toHaveBeenCalledWith(expect.objectContaining({ id: "offer-a" }));
+  });
+
+  it("T1-CF19-01 & T2-CF19-04: renders 2 offer jobs + interviewing job with offer_package while excluding applied job without offer", () => {
+    const offerA = makeJob({
+      id: "offer-1",
+      company_name: "云帆智算",
+      effective_stage: "offer",
+      offer_package: { base_monthly_k: 36, months: 15 },
+    });
+    const offerB = makeJob({
+      id: "offer-2",
+      company_name: "蓝海云",
+      effective_stage: "offer",
+      offer_package: { base_monthly_k: 30, months: 16 },
+    });
+    const interviewingWithOffer = makeJob({
+      id: "iv-offer",
+      company_name: "未来动力",
+      effective_stage: "interviewing",
+      offer_package: { base_monthly_k: 32, months: 14 },
+    });
+    const appliedNoOffer = makeJob({
+      id: "applied-none",
+      company_name: "普通投递公司",
+      effective_stage: "applied",
+      offer_package: null,
+    });
+
+    render(
+      <OfferComparisonDrawer
+        open
+        onClose={() => {}}
+        jobs={[offerA, offerB, interviewingWithOffer, appliedNoOffer]}
+        analyses={{}}
+        onInspectJob={() => {}}
+      />,
+    );
+
+    expect(screen.getByText("Offer 对比 · 3")).toBeInTheDocument();
+    const companies = Array.from(document.querySelectorAll(".offer-compare-company")).map(
+      (el) => el.textContent,
+    );
+    expect(companies).toEqual(["云帆智算", "蓝海云", "未来动力"]);
+    expect(screen.queryByText("普通投递公司")).not.toBeInTheDocument();
+  });
+
+  it("T2-CF19-01: renders '-' (never NaN 万) for null/zero/negative/NaN offer packages while preserving partial notes", () => {
+    const partialNull = { base_monthly_k: null, months: 15, bonus_note: "年终 2 个月" };
+    const zeroVals = { base_monthly_k: 0, months: 0, commute_note: "地铁直达" };
+    const negativeNan = { base_monthly_k: -10, months: Number.NaN, sign_on_note: "2 万签字费" };
+
+    expect(calcAnnualPackageWan(partialNull)).toBeNull();
+    expect(calcAnnualPackageWan(zeroVals)).toBeNull();
+    expect(calcAnnualPackageWan(negativeNan)).toBeNull();
+
+    render(
+      <OfferComparisonDrawer
+        open
+        onClose={() => {}}
+        jobs={[
+          makeJob({ id: "p1", company_name: "部分字段A", offer_package: partialNull }),
+          makeJob({ id: "p2", company_name: "零值字段B", offer_package: zeroVals }),
+          makeJob({ id: "p3", company_name: "负值字段C", offer_package: negativeNan }),
+        ]}
+        analyses={{}}
+        onInspectJob={() => {}}
+      />,
+    );
+
+    expect(screen.getByText("Offer 对比 · 3")).toBeInTheDocument();
+    expect(screen.getByText("年终 2 个月")).toBeInTheDocument();
+    expect(screen.getByText("地铁直达")).toBeInTheDocument();
+    expect(screen.getByText("2 万签字费")).toBeInTheDocument();
+    expect(screen.getByText("已填年包 0 份")).toBeInTheDocument();
+    expect(document.body.textContent).not.toContain("NaN");
+    expect(document.body.textContent).not.toContain("Infinity");
+  });
+
+  it("T2-CF19-02: renders empty state when only applied and replied jobs exist without offer_package", () => {
+    render(
+      <OfferComparisonDrawer
+        open
+        onClose={() => {}}
+        jobs={[
+          makeJob({ id: "j1", effective_stage: "applied", offer_package: null }),
+          makeJob({ id: "j2", effective_stage: "replied", offer_package: null }),
+        ]}
+        analyses={{}}
+        onInspectJob={() => {}}
+      />,
+    );
+
+    expect(screen.getByText("Offer 对比")).toBeInTheDocument();
+    expect(screen.getByText("暂无 Offer 方案")).toBeInTheDocument();
+    expect(document.querySelector(".ant-table")).toBeNull();
+  });
+
+  it("T2-CF19-03: renders '-' when analysis is undefined and pre_match_score is absent (never 'undefined 分')", () => {
+    const noAnalysisOffer = makeJob({
+      id: "offer-no-analysis",
+      company_name: "无分析科技",
+      pre_match_score: null,
+      offer_package: { base_monthly_k: 28, months: 14 },
+    });
+
+    render(
+      <OfferComparisonDrawer
+        open
+        onClose={() => {}}
+        jobs={[noAnalysisOffer]}
+        analyses={{}}
+        onInspectJob={() => {}}
+      />,
+    );
+
+    expect(document.querySelector(".offer-compare-company")).toHaveTextContent("无分析科技");
+    expect(screen.getAllByText("39.2 万").length).toBeGreaterThanOrEqual(1);
+    expect(document.body.textContent).not.toContain("undefined 分");
+    expect(document.body.textContent).not.toContain("NaN 分");
+    // Match score column renders "-" when score is null
+    const rowCells = Array.from(document.querySelectorAll(".ant-table-row td"));
+    expect(rowCells[1]?.textContent?.trim()).toBe("-");
+  });
+
+  it("T2-CF19-05: renders 6 offer jobs with 120-char equity_note and bonus_note inside scrollable table", () => {
+    const longEquity = "期权分四年成熟每年25%".padEnd(120, "A");
+    const longBonus = "保底三个月年终奖超额另计".padEnd(120, "B");
+    const sixJobs = Array.from({ length: 6 }, (_, i) =>
+      makeJob({
+        id: `offer-6-${i}`,
+        company_name: `长文本公司-${i + 1}`,
+        offer_package: {
+          base_monthly_k: 30 + i * 2,
+          months: 15,
+          equity_note: `${longEquity}-${i}`,
+          bonus_note: `${longBonus}-${i}`,
+        },
+      }),
+    );
+
+    render(
+      <OfferComparisonDrawer
+        open
+        onClose={() => {}}
+        jobs={sixJobs}
+        analyses={{}}
+        onInspectJob={() => {}}
+      />,
+    );
+
+    expect(screen.getByText("Offer 对比 · 6")).toBeInTheDocument();
+    expect(document.querySelectorAll(".offer-compare-company")).toHaveLength(6);
+    expect(screen.getByText(`${longEquity}-0`)).toBeInTheDocument();
+    expect(screen.getByText(`${longBonus}-5`)).toBeInTheDocument();
+    const tableContent = document.querySelector(".ant-table-content");
+    expect(tableContent).not.toBeNull();
   });
 });

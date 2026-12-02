@@ -671,4 +671,61 @@ mod tests {
         assert!(store.load_all().unwrap().is_empty());
         assert_eq!(store.count().unwrap(), 0);
     }
+
+    #[test]
+    fn transaction_err_rolls_back_cache_and_disk_state() {
+        // T2-CF24-03
+        let tmp = tempfile::tempdir().unwrap();
+        let store = setup(tmp.path());
+        store
+            .insert(TestItem {
+                id: "1".into(),
+                name: "Initial".into(),
+            })
+            .unwrap();
+        let disk_before = fs::read_to_string(store.file_path()).unwrap();
+
+        let err = store
+            .transaction(|items| {
+                items.push(TestItem {
+                    id: "2".into(),
+                    name: "Uncommitted".into(),
+                });
+                items[0].name = "Mutated".into();
+                Err::<((), bool), _>(anyhow::anyhow!("abort"))
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("abort"));
+
+        // Both cache and disk remain unchanged
+        let cached = store.load_all().unwrap();
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].id, "1");
+        assert_eq!(cached[0].name, "Initial");
+        assert_eq!(fs::read_to_string(store.file_path()).unwrap(), disk_before);
+
+        store.clear_cache();
+        let from_disk = store.load_all().unwrap();
+        assert_eq!(from_disk.len(), 1);
+        assert_eq!(from_disk[0].name, "Initial");
+    }
+
+    #[test]
+    fn load_all_handles_missing_vs_corrupt_truncated_json_without_wiping_disk() {
+        // T2-CF24-04
+        let tmp = tempfile::tempdir().unwrap();
+        let store = setup(tmp.path());
+        assert!(store.load_all().unwrap().is_empty());
+
+        let corrupt_payload = "{\"bad";
+        fs::write(store.file_path(), corrupt_payload).unwrap();
+
+        let err = store.load_all().unwrap_err();
+        assert!(!err.to_string().is_empty());
+        assert_eq!(
+            fs::read_to_string(store.file_path()).unwrap(),
+            corrupt_payload,
+            "corrupt JSON on disk must not be wiped on load_all error"
+        );
+    }
 }

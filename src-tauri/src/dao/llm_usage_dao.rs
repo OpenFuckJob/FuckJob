@@ -662,7 +662,22 @@ mod tests {
         assert_eq!(job_match.estimated_calls, 1);
 
         clear_in(&store).unwrap();
-        assert!(store.load_all().unwrap().is_empty());
+        let after_clear = store.load_all().unwrap();
+        assert!(after_clear.is_empty());
+
+        // T1-CF22-05: summarize_records after clear returns 0 calls / 0 tokens / 0.0 CNY
+        let cleared_summary = summarize_records(
+            &after_clear,
+            NaiveDate::from_ymd_opt(2026, 12, 2).unwrap(),
+            7,
+            Some(5.0),
+            &[],
+        );
+        assert_eq!(cleared_summary.total_calls, 0);
+        assert_eq!(cleared_summary.total_tokens, 0);
+        assert!(approx_eq(cleared_summary.total_cost_cny, 0.0));
+        assert_eq!(cleared_summary.today_tokens, 0);
+        assert!(approx_eq(cleared_summary.today_cost_cny, 0.0));
     }
 
     #[test]

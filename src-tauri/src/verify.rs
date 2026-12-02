@@ -917,4 +917,34 @@ mod tests {
             ("keyword", Some("排除驻场".to_string()))
         );
     }
+
+    #[test]
+    fn invalid_regex_rule_skips_safely_without_panic() {
+        // T2-CF20-02: invalid regex "[unclosed(" does not panic in pre_filter or filter_decision
+        let mut config = default_app_config();
+        config.job_filter_config.regex_rules = vec![
+            RegexRule {
+                name: "坏正则拒绝".to_string(),
+                pattern: "[unclosed(".to_string(),
+                target: MatchTarget::All,
+                mode: RuleMode::REJECT,
+            },
+            RegexRule {
+                name: "坏正则接受".to_string(),
+                pattern: "[unclosed(".to_string(),
+                target: MatchTarget::Title,
+                mode: RuleMode::ACCEPT,
+            },
+        ];
+
+        let candidate = job("Rust 后端工程师", "星辰科技", "负责分布式系统");
+        assert!(
+            pre_filter_decision(&candidate.title, &candidate.company_name, &candidate.salary, &config.job_filter_config)
+                .matched
+        );
+        // Broken ACCEPT rule increments accept_rule_count without matching, so rejects cleanly without panic
+        let decision = filter_decision(&candidate, &config);
+        assert!(!decision.matched);
+        assert_eq!(decision.reason, "未命中任何接受规则");
+    }
 }

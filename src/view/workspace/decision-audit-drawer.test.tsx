@@ -1,15 +1,33 @@
+import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { Modal, message as antdMessage } from "antd";
 
-vi.mock("@tauri-apps/api/core", () => ({
-  invoke: vi.fn(),
-}));
+vi.mock("@tauri-apps/api/core", async () => (await import("@/test/fakeTauriBackend")).tauriCoreMock);
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import DecisionAuditDrawer from "./DecisionAuditDrawer";
+import {
+  bindFakeTauriBackend,
+  createDefaultAppConfig,
+  createFakeTauriBackend,
+  type FakeBackendInit,
+  type FakeTauriBackend,
+} from "@/test/fakeTauriBackend";
+import { mergeUniqueKeywords } from "@/lib/blacklist-presets";
 import type { DecisionAuditRecord } from "../../types/audit";
+import type { CommandResult } from "../../types/command";
 
-afterEach(cleanup);
+function setupBackend(init: FakeBackendInit = {}): FakeTauriBackend {
+  return bindFakeTauriBackend(createFakeTauriBackend(init));
+}
+
+afterEach(() => {
+  Modal.destroyAll();
+  antdMessage.destroy();
+  cleanup();
+  vi.restoreAllMocks();
+});
 
 function makeRecord(overrides: Partial<DecisionAuditRecord> = {}): DecisionAuditRecord {
   return {
@@ -35,45 +53,58 @@ function makeRecord(overrides: Partial<DecisionAuditRecord> = {}): DecisionAudit
 
 describe("DecisionAuditDrawer", () => {
   beforeEach(() => {
-    vi.clearAllMocks();
+    setupBackend();
   });
 
-  it("loads records with initial filters and supports platform & category filtering", async () => {
-    const aiRecord = makeRecord({
-      id: "audit-ai",
-      job_id: "liepin:2001",
-      platform: "liepin",
-      title: "AI 解决方案架构师",
-      company_name: "远景智联",
-      outcome: "skipped",
-      category: "ai",
-      reason: "偏售前交付，与编码意向偏差较大",
-      matched_rule: null,
-      ai_score: 52,
-    });
-    const greetedRecord = makeRecord({
-      id: "audit-greeted",
-      job_id: "boss:3001",
-      platform: "boss",
-      title: "资深前端工程师",
-      company_name: "清风网络",
-      outcome: "greeted",
-      category: "greeted",
-      reason: "通过筛选并完成打招呼",
-      matched_rule: null,
-      ai_score: 88,
-    });
+  it("T1-CF08-02: loads 4 records across boss/liepin & keyword/ai and filters by platform & category", async () => {
+    const records: DecisionAuditRecord[] = [
+      makeRecord({
+        id: "audit-kw-boss",
+        job_id: "boss:1001",
+        platform: "boss",
+        title: "Java 外包工程师",
+        category: "keyword",
+        outcome: "skipped",
+      }),
+      makeRecord({
+        id: "audit-ai-liepin",
+        job_id: "liepin:2001",
+        platform: "liepin",
+        title: "AI 解决方案架构师",
+        company_name: "远景智联",
+        outcome: "skipped",
+        category: "ai",
+        reason: "偏售前交付，与编码意向偏差较大",
+        matched_rule: null,
+        ai_score: 52,
+      }),
+      makeRecord({
+        id: "audit-ai-boss",
+        job_id: "boss:2002",
+        platform: "boss",
+        title: "纯算法研究员",
+        company_name: "研究院",
+        outcome: "skipped",
+        category: "ai",
+        reason: "偏研究岗",
+        matched_rule: null,
+        ai_score: 45,
+      }),
+      makeRecord({
+        id: "audit-greeted",
+        job_id: "boss:3001",
+        platform: "boss",
+        title: "资深前端工程师",
+        company_name: "清风网络",
+        outcome: "greeted",
+        category: "greeted",
+        reason: "通过筛选并完成打招呼",
+        matched_rule: null,
+        ai_score: 88,
+      }),
+    ];
 
-    vi.mocked(invoke).mockImplementation(async (command, args) => {
-      if (command === "list_decision_audit") {
-        const params = (args ?? {}) as { platform?: string | null; category?: string | null };
-        if (params.platform === "liepin" && params.category === "ai") {
-          return { success: true, data: [aiRecord], error: null };
-        }
-        return { success: true, data: [aiRecord, greetedRecord], error: null };
-      }
-      return { success: true, data: null, error: null };
-    });
+    const backend = setupBackend({ decisionAudits: records });
 
     render(
       <DecisionAuditDrawer
@@ -84,27 +115,35 @@ describe("DecisionAuditDrawer", () => {
       />,
     );
 
-    await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith("list_decision_audit", {
+    await waitFor(() => {
+      const calls = backend.commandCalls("list_decision_audit");
+      expect(calls[0]?.args).toEqual({
         platform: "liepin",
         category: "ai",
         limit: 200,
-      }),
-    );
+      });
+    });
 
     expect(await screen.findByText("AI 解决方案架构师")).toBeInTheDocument();
     expect(screen.getByText("AI 52")).toBeInTheDocument();
     expect(screen.getByText("偏售前交付，与编码意向偏差较大")).toBeInTheDocument();
+    expect(screen.queryByText("Java 外包工程师")).not.toBeInTheDocument();
+    expect(screen.queryByText("纯算法研究员")).not.toBeInTheDocument();
 
-    // Switch platform filter to 全部
+    // Switch platform filter to 全部 -> shows both AI records across boss & liepin
     fireEvent.click(screen.getByText("全部"));
     await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith("list_decision_audit", {
-        platform: null,
-        category: "ai",
-        limit: 200,
-      }),
+      expect(
+        backend
+          .commandCalls("list_decision_audit")
+          .some((c) => {
+            const a = c.args as { platform: string | null; category: string | null };
+            return a.platform === null && a.category === "ai";
+          }),
+      ).toBe(true),
     );
+    expect(await screen.findByText("纯算法研究员")).toBeInTheDocument();
+    expect(screen.getByText("AI 解决方案架构师")).toBeInTheDocument();
 
     // Switch category filter to 已打招呼
     const select = screen.getByRole("combobox", { name: "筛选决策分类" });
@@ -113,34 +152,28 @@ describe("DecisionAuditDrawer", () => {
     fireEvent.click(greetedOption);
 
     await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith("list_decision_audit", {
-        platform: null,
-        category: null,
-        limit: 200,
-      }),
+      expect(
+        backend
+          .commandCalls("list_decision_audit")
+          .some((c) => {
+            const a = c.args as { platform: string | null; category: string | null };
+            return a.platform === null && a.category === null;
+          }),
+      ).toBe(true),
     );
     expect(await screen.findByText("资深前端工程师")).toBeInTheDocument();
     expect(screen.queryByText("AI 解决方案架构师")).not.toBeInTheDocument();
   });
 
-  it("supports 解除跳过, 拉黑公司, 加排除词, 调规则, and 清空 actions", async () => {
-    const rec = makeRecord();
+  it("T1-CF08-03, T1-CF08-04 & T3-13: supports 解除跳过 (removing processedJobIds), 拉黑公司, 加排除词, and 调规则", async () => {
+    const rec = makeRecord({ id: "audit-123", job_id: "boss:123" });
+    const backend = setupBackend({
+      decisionAudits: [rec],
+      processedJobIds: ["boss:123", "boss:other"],
+    });
     const onBlacklistCompany = vi.fn().mockReturnValue({ ok: true });
     const onAddExcludeKeyword = vi.fn().mockReturnValue({ ok: true });
     const onAdjustRule = vi.fn();
-
-    vi.mocked(invoke).mockImplementation(async (command) => {
-      if (command === "list_decision_audit") {
-        return { success: true, data: [rec], error: null };
-      }
-      if (command === "unskip_processed_job") {
-        return { success: true, data: true, error: null };
-      }
-      if (command === "clear_decision_audit") {
-        return { success: true, data: null, error: null };
-      }
-      return { success: true, data: null, error: null };
-    });
 
     render(
       <DecisionAuditDrawer
@@ -177,30 +210,119 @@ describe("DecisionAuditDrawer", () => {
     fireEvent.click(screen.getByRole("button", { name: /确\s*认/ }));
     expect(onAddExcludeKeyword).toHaveBeenCalledWith("外包驻场");
 
-    // 解除跳过 invokes unskip_processed_job and removes row
+    // 解除跳过 invokes unskip_processed_job, deletes boss:123 from processedJobIds & removes row
     fireEvent.click(screen.getByRole("button", { name: /解除跳过/ }));
     await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith("unskip_processed_job", {
-        jobId: "boss:1001",
-        auditId: "audit-1",
-      }),
+      expect(backend.commandCalls("unskip_processed_job")).toHaveLength(1),
     );
+    expect(backend.commandCalls("unskip_processed_job")[0].args).toEqual({
+      jobId: "boss:123",
+      auditId: "audit-123",
+    });
+    expect(backend.state.processedJobIds).toEqual(["boss:other"]);
     await waitFor(() =>
       expect(screen.queryByText("高级 Java 外包工程师（上海）")).not.toBeInTheDocument(),
     );
   });
 
-  it("clears all decision audit records after Popconfirm confirmation", async () => {
-    const rec = makeRecord();
-    vi.mocked(invoke).mockImplementation(async (command) => {
-      if (command === "list_decision_audit") {
-        return { success: true, data: [rec], error: null };
-      }
-      if (command === "clear_decision_audit") {
-        return { success: true, data: null, error: null };
-      }
-      return { success: true, data: null, error: null };
+  it("T2-CF08-01: rejects empty exclude keyword submission and avoids adding duplicate keywords or blacklisted companies", async () => {
+    const initialCfg = createDefaultAppConfig();
+    initialCfg.job_filter_config.exclude_keywords = ["外包"];
+    initialCfg.global_company_blacklist = ["星河外包科技"];
+    const backend = setupBackend({
+      config: initialCfg,
+      decisionAudits: [makeRecord()],
     });
+
+    function DedupConfigHarness() {
+      const [cfg, setCfg] = useState(backend.state.config);
+      const handleAddExclude = (kw: string) => {
+        const nextExclude = mergeUniqueKeywords(cfg.job_filter_config.exclude_keywords, [kw]);
+        const nextCfg = {
+          ...cfg,
+          job_filter_config: { ...cfg.job_filter_config, exclude_keywords: nextExclude },
+        };
+        setCfg(nextCfg);
+        void invoke("save_app_config", { config: nextCfg });
+        return { ok: true };
+      };
+      const handleBlacklist = (company: string) => {
+        const nextBlacklist = mergeUniqueKeywords(cfg.global_company_blacklist, [company]);
+        const nextCfg = { ...cfg, global_company_blacklist: nextBlacklist };
+        setCfg(nextCfg);
+        void invoke("save_app_config", { config: nextCfg });
+        return { ok: true };
+      };
+      return (
+        <DecisionAuditDrawer
+          open
+          onClose={vi.fn()}
+          onAddExcludeKeyword={handleAddExclude}
+          onBlacklistCompany={handleBlacklist}
+        />
+      );
+    }
+
+    render(<DedupConfigHarness />);
+    expect(await screen.findByText("高级 Java 外包工程师（上海）")).toBeInTheDocument();
+
+    // Open inline exclude input and set empty string -> confirm button disabled
+    fireEvent.click(screen.getByRole("button", { name: /加排除词/ }));
+    const excludeInput = screen.getByLabelText("新增排除词");
+    fireEvent.change(excludeInput, { target: { value: "   " } });
+    const confirmBtn = screen.getByRole("button", { name: /确\s*认/ });
+    expect(confirmBtn).toBeDisabled();
+    fireEvent.keyDown(excludeInput, { key: "Enter" });
+    expect(backend.commandCalls("save_app_config")).toHaveLength(0);
+
+    // Submit existing keyword "外包" -> dedup keeps length 1
+    fireEvent.change(excludeInput, { target: { value: "外包" } });
+    expect(confirmBtn).not.toBeDisabled();
+    fireEvent.click(confirmBtn);
+    await waitFor(() => expect(backend.commandCalls("save_app_config")).toHaveLength(1));
+    expect(backend.state.config.job_filter_config.exclude_keywords).toEqual(["外包"]);
+
+    // Blacklist already-present company -> dedup keeps length 1
+    fireEvent.click(screen.getByRole("button", { name: /拉黑公司/ }));
+    await waitFor(() => expect(backend.commandCalls("save_app_config")).toHaveLength(2));
+    expect(backend.state.config.global_company_blacklist).toEqual(["星河外包科技"]);
+  });
+
+  it("T2-CF08-04: handles 500 seeded DecisionAuditRecords and filters category=ai cleanly without hang", async () => {
+    const bulk: DecisionAuditRecord[] = Array.from({ length: 500 }, (_, i) =>
+      makeRecord({
+        id: `audit-${i}`,
+        job_id: `boss:${i}`,
+        platform: i % 2 === 0 ? "boss" : "liepin",
+        title: i % 5 === 0 ? `高薪后端架构师 #${i}` : `普通岗位 #${i}`,
+        category: i % 5 === 0 ? "ai" : "keyword",
+        ai_score: i % 5 === 0 ? 60 : null,
+      }),
+    );
+    const backend = setupBackend({ decisionAudits: bulk });
+
+    render(<DecisionAuditDrawer open onClose={vi.fn()} />);
+    expect(await screen.findByText("决策记录 · 200")).toBeInTheDocument();
+
+    const select = screen.getByRole("combobox", { name: "筛选决策分类" });
+    fireEvent.mouseDown(select);
+    fireEvent.click(await screen.findByTitle("AI 语义"));
+
+    await waitFor(() =>
+      expect(
+        backend
+          .commandCalls("list_decision_audit")
+          .some((c) => (c.args as { category: string | null }).category === "ai"),
+      ).toBe(true),
+    );
+    expect(await screen.findByText("决策记录 · 100")).toBeInTheDocument();
+    expect(screen.getByText("高薪后端架构师 #0")).toBeInTheDocument();
+    expect(screen.queryByText("普通岗位 #1")).not.toBeInTheDocument();
+  });
+
+  it("T1-CF08-05 & T2-CF08-05: clears decision audit records after Popconfirm and handles empty ledger idempotently", async () => {
+    const rec = makeRecord();
+    const backend = setupBackend({ decisionAudits: [rec] });
 
     render(<DecisionAuditDrawer open onClose={vi.fn()} />);
     expect(await screen.findByText("高级 Java 外包工程师（上海）")).toBeInTheDocument();
@@ -211,10 +333,19 @@ describe("DecisionAuditDrawer", () => {
     fireEvent.click(confirmButtons[confirmButtons.length - 1]);
 
     await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith("clear_decision_audit"),
+      expect(backend.commandCalls("clear_decision_audit")).toHaveLength(1),
     );
     await waitFor(() =>
       expect(screen.getByText("暂无匹配的决策记录")).toBeInTheDocument(),
     );
+    // Clear button disabled when ledger is empty (T2-CF08-05)
+    const drawerExtra = document.querySelector(".ant-drawer-extra") as HTMLElement;
+    expect(
+      within(drawerExtra).getByRole("button", { name: /清\s*空/ }),
+    ).toBeDisabled();
+
+    // Idempotent backend call on already-empty ledger succeeds with 0 errors
+    const idempotentRes = await invoke<CommandResult<null>>("clear_decision_audit");
+    expect(idempotentRes.success).toBe(true);
   });
 });

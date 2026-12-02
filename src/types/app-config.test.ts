@@ -124,6 +124,13 @@ describe("job profile compatibility", () => {
 
     expect(selectProfileAfterRemoval(profiles, "removed")?.id).toBe("active");
     expect(selectProfileAfterRemoval([profiles[0]], "removed")).toBeNull();
+
+    // Two-profile case: removing/archiving active selects remaining non-archived profile (T2-CF20-03)
+    const twoProfiles = [
+      { ...source, id: "p1", archived: false },
+      { ...source, id: "p2", archived: false },
+    ];
+    expect(selectProfileAfterRemoval(twoProfiles, "p1")?.id).toBe("p2");
   });
 });
 

@@ -587,6 +587,7 @@ mod tests {
     fn rejects_non_http_webhook_urls() {
         assert!(validate_webhook_url("").is_err());
         assert!(validate_webhook_url("file:///etc/passwd").is_err());
+        assert!(validate_webhook_url("javascript:alert(1)").is_err());
         assert!(validate_webhook_url("https://example.com/hook").is_ok());
     }
 
@@ -768,5 +769,167 @@ mod tests {
             &config,
             NotificationEvent::DailyDigest
         ));
+    }
+
+    fn spawn_mock_webhook_server(
+        response_status: &str,
+        response_body: String,
+    ) -> (
+        String,
+        std::sync::mpsc::Receiver<Value>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral localhost port");
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}/hook");
+        let status_line = response_status.to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept webhook connection");
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut content_length = 0usize;
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).unwrap_or(0);
+                if n == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+                let lower = line.to_ascii_lowercase();
+                if let Some(rest) = lower.strip_prefix("content-length:") {
+                    content_length = rest.trim().parse::<usize>().unwrap_or(0);
+                }
+            }
+            let mut body_bytes = vec![0u8; content_length];
+            if content_length > 0 {
+                reader.read_exact(&mut body_bytes).unwrap();
+            }
+            let parsed: Value = serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
+            let _ = tx.send(parsed);
+
+            let resp = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+                response_body.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
+
+        (url, rx, handle)
+    }
+
+    #[tokio::test]
+    async fn send_webhook_delivers_provider_schemas_and_surfaces_http_200_business_errors() {
+        // T1-CF02-04: all 5 providers succeed against ephemeral HTTP 200 mock server
+        let cases = [
+            (
+                NotificationProvider::Feishu,
+                r#"{"code":0,"msg":"success"}"#,
+            ),
+            (
+                NotificationProvider::Wecom,
+                r#"{"errcode":0,"errmsg":"ok"}"#,
+            ),
+            (
+                NotificationProvider::Dingtalk,
+                r#"{"errcode":0,"errmsg":"ok"}"#,
+            ),
+            (
+                NotificationProvider::Bark,
+                r#"{"code":200,"message":"success"}"#,
+            ),
+            (NotificationProvider::Generic, r#"{"ok":true}"#),
+        ];
+
+        for (provider, resp_body) in cases {
+            let (url, rx, handle) =
+                spawn_mock_webhook_server("200 OK", resp_body.to_string());
+            let res = send_webhook(
+                provider,
+                &url,
+                NotificationEvent::Test,
+                "标题",
+                "正文内容",
+            )
+            .await;
+            assert!(res.is_ok(), "provider {provider:?} failed: {res:?}");
+            let received = rx.recv().unwrap();
+            match provider {
+                NotificationProvider::Feishu => {
+                    assert_eq!(received["msg_type"], "text");
+                    assert!(received["content"]["text"].as_str().unwrap().contains("正文内容"));
+                }
+                NotificationProvider::Wecom | NotificationProvider::Dingtalk => {
+                    assert_eq!(received["msgtype"], "text");
+                    assert!(received["text"]["content"].as_str().unwrap().contains("正文内容"));
+                }
+                NotificationProvider::Bark => {
+                    assert_eq!(received["group"], "OfferFlow");
+                    assert_eq!(received["body"], "正文内容");
+                }
+                NotificationProvider::Generic => {
+                    assert_eq!(received["source"], "OfferFlow");
+                    assert_eq!(received["title"], "标题");
+                    assert_eq!(received["body"], "正文内容");
+                }
+            }
+            handle.join().unwrap();
+        }
+
+        // T2-CF02-01: HTTP 200 with business error {"errcode":9499,"errmsg":"rate limit"} returns Err
+        let (err_url, _rx, err_handle) = spawn_mock_webhook_server(
+            "200 OK",
+            r#"{"errcode":9499,"errmsg":"rate limit"}"#.to_string(),
+        );
+        let err = send_webhook(
+            NotificationProvider::Wecom,
+            &err_url,
+            NotificationEvent::RiskAlert,
+            "风控",
+            "触发限流",
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("9499"));
+        assert!(err.contains("rate limit"));
+        err_handle.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn desktop_disabled_suppresses_os_notification_while_allowing_webhook() {
+        // T2-CF02-03
+        let (url, rx, handle) =
+            spawn_mock_webhook_server("200 OK", r#"{"code":0,"msg":"success"}"#.to_string());
+        let mut cfg = NotificationConfig::default();
+        cfg.enabled = true;
+        cfg.provider = NotificationProvider::Feishu;
+        cfg.webhook_url = url.clone();
+
+        for event in [
+            NotificationEvent::ManualReview,
+            NotificationEvent::RiskAlert,
+            NotificationEvent::HrReply,
+            NotificationEvent::InterviewInvite,
+            NotificationEvent::InterviewReminder,
+        ] {
+            assert!(!should_send_desktop(false, &cfg, event));
+            assert!(should_send(&cfg, event));
+        }
+
+        send_webhook(
+            cfg.provider,
+            &cfg.webhook_url,
+            NotificationEvent::HrReply,
+            "HR 回复",
+            "方便约面吗",
+        )
+        .await
+        .unwrap();
+        let payload = rx.recv().unwrap();
+        assert_eq!(payload["msg_type"], "text");
+        handle.join().unwrap();
     }
 }
