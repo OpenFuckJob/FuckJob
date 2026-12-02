@@ -106,6 +106,10 @@ function createProps(overrides: Partial<CommandPaletteProps> = {}): CommandPalet
     onSyncPlatform: vi.fn(),
     onOpenInsights: vi.fn(),
     onOpenManualReview: vi.fn(),
+    onOpenQuickFilter: vi.fn(),
+    onOpenOfferComparison: vi.fn(),
+    onOpenDecisionAudit: vi.fn(),
+    onSendDailyDigest: vi.fn(),
     onStopAllTasks: vi.fn(),
     onCycleTheme: vi.fn(),
     onNavigateTab: vi.fn(),
@@ -139,6 +143,11 @@ describe("CommandPalette", () => {
     expect(screen.getByText("同步猎聘状态")).toBeInTheDocument();
     expect(screen.getByText("打开转化复盘")).toBeInTheDocument();
     expect(screen.getByText("打开待接手队列")).toBeInTheDocument();
+    expect(screen.getByText("筛选沉默待跟进")).toBeInTheDocument();
+    expect(screen.getByText("筛选未读优先")).toBeInTheDocument();
+    expect(screen.getByText("打开 Offer 对比")).toBeInTheDocument();
+    expect(screen.getByText("打开决策记录")).toBeInTheDocument();
+    expect(screen.getByText("立即发送今日日报")).toBeInTheDocument();
     expect(screen.getByText("停止全部运行任务")).toBeInTheDocument();
     expect(screen.getByText("切换外观主题")).toBeInTheDocument();
     expect(screen.getByText("跳转自动投递")).toBeInTheDocument();
@@ -215,5 +224,85 @@ describe("CommandPalette", () => {
     fireEvent.change(input, { target: { value: "完全不存在的指令xyz" } });
 
     expect(screen.getByText("未找到匹配项")).toBeInTheDocument();
+    expect(input).not.toHaveAttribute("aria-activedescendant");
+  });
+
+  it("triggers the 5 new quick actions cleanly", () => {
+    const props = createProps();
+    render(<CommandPalette {...props} />);
+
+    fireEvent.click(screen.getByText("筛选沉默待跟进"));
+    expect(props.onOpenQuickFilter).toHaveBeenCalledWith("silent");
+
+    fireEvent.click(screen.getByText("筛选未读优先"));
+    expect(props.onOpenQuickFilter).toHaveBeenCalledWith("unread");
+
+    fireEvent.click(screen.getByText("打开 Offer 对比"));
+    expect(props.onOpenOfferComparison).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByText("打开决策记录"));
+    expect(props.onOpenDecisionAudit).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByText("立即发送今日日报"));
+    expect(props.onSendDailyDigest).toHaveBeenCalledTimes(1);
+    expect(props.onClose).toHaveBeenCalledTimes(5);
+  });
+
+  it("links input aria-controls and aria-activedescendant with listbox options", () => {
+    const props = createProps();
+    render(<CommandPalette {...props} />);
+
+    const input = screen.getByRole("textbox", { name: "搜索命令或岗位" });
+    const listbox = screen.getByRole("listbox", { name: "命令列表" });
+    const options = screen.getAllByRole("option");
+
+    expect(listbox.id).toBeTruthy();
+    expect(input).toHaveAttribute("aria-controls", listbox.id);
+    expect(input).toHaveAttribute("aria-activedescendant", options[0].id);
+    expect(options[0]).toHaveAttribute("aria-selected", "true");
+    expect(options[1]).toHaveAttribute("aria-selected", "false");
+
+    const dialog = screen.getByRole("dialog", { name: "命令面板" });
+    fireEvent.keyDown(dialog, { key: "ArrowDown" });
+    expect(input).toHaveAttribute("aria-activedescendant", options[1].id);
+    expect(options[1]).toHaveAttribute("aria-selected", "true");
+
+    fireEvent.keyDown(dialog, { key: "ArrowUp" });
+    expect(input).toHaveAttribute("aria-activedescendant", options[0].id);
+  });
+
+  it("traps Tab/Shift+Tab inside dialog and restores focus on close", () => {
+    const trigger = document.createElement("button");
+    trigger.textContent = "打开命令面板";
+    document.body.appendChild(trigger);
+    trigger.focus();
+    expect(document.activeElement).toBe(trigger);
+
+    const props = createProps();
+    const { rerender } = render(<CommandPalette {...props} />);
+
+    const dialog = screen.getByRole("dialog", { name: "命令面板" });
+    const input = screen.getByRole("textbox", { name: "搜索命令或岗位" });
+    const options = screen.getAllByRole("option");
+
+    input.focus();
+    expect(document.activeElement).toBe(input);
+
+    // Shift+Tab from first focusable element wraps to last option inside dialog
+    fireEvent.keyDown(dialog, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(options[options.length - 1]);
+
+    // Tab from last option wraps back to input
+    fireEvent.keyDown(dialog, { key: "Tab" });
+    expect(document.activeElement).toBe(input);
+
+    // Tab when empty results keeps focus on input
+    fireEvent.change(input, { target: { value: "不存在的命令xyz" } });
+    fireEvent.keyDown(dialog, { key: "Tab" });
+    expect(document.activeElement).toBe(input);
+
+    rerender(<CommandPalette {...props} open={false} />);
+    expect(document.activeElement).toBe(trigger);
+    trigger.remove();
   });
 });

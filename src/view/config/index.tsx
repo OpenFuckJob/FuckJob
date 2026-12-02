@@ -705,6 +705,7 @@ export function ConfigPage(props: ConfigPageProps) {
               updateReplay={props.updateReplay}
               updatePeriodicDelivery={props.updatePeriodicDelivery}
               updateHumanize={props.updateHumanize}
+              updateNotification={props.updateNotification}
               updateLlm={props.updateLlm}
               persistLlm={props.persistLlm}
               persistConfig={props.persistConfig}

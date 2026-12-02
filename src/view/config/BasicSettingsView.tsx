@@ -1,5 +1,6 @@
 import { useState } from "react";
 import {
+  Alert,
   Button,
   Card,
   Cascader,
@@ -29,6 +30,7 @@ import {
 } from "@/components/icons";
 import {
   getEffectiveCities,
+  getNotificationConfig,
   isLlmActive,
   type AppRuntimeConfig,
   type ConfigGroup,
@@ -36,6 +38,7 @@ import {
   type GreetResource,
   type HumanizeConfig,
   type JobFilterConfig,
+  type NotificationConfig,
   type PeriodicDeliveryConfig,
   type ReplayConfig,
   type ResumeConfig,
@@ -85,6 +88,7 @@ export interface BasicSettingsViewProps {
   updateReplay: (next: Partial<ReplayConfig>) => void;
   updatePeriodicDelivery: (next: Partial<PeriodicDeliveryConfig>) => void;
   updateHumanize: (next: Partial<HumanizeConfig>) => void;
+  updateNotification?: (next: Partial<NotificationConfig>) => void;
   updateLlm: (next: AppRuntimeConfig["llm_config"]) => void;
   persistLlm: (next: AppRuntimeConfig["llm_config"]) => Promise<boolean>;
   persistConfig: () => Promise<boolean>;
@@ -112,6 +116,7 @@ export function BasicSettingsView({
   updateReplay,
   updatePeriodicDelivery,
   updateHumanize,
+  updateNotification,
   updateLlm,
   persistLlm,
   persistConfig,
@@ -137,6 +142,7 @@ export function BasicSettingsView({
   const resume = config.resume_config;
   const greet = config.greet_config;
   const replay = config.replay_config;
+  const notification = getNotificationConfig(config);
   const llmActive = isLlmActive(config);
   const llmEnabled = config.llm_enabled !== false;
   const activeSafety = detectSafetyPreset(config);
@@ -486,6 +492,19 @@ export function BasicSettingsView({
                   onChange={(checked) => updateReplay({ enable_auto_send_resume: checked })}
                 />
               </div>
+              {replay.dry_run && (
+                <Alert
+                  className="mt-2.5"
+                  type="warning"
+                  showIcon
+                  title="演练模式已开启 · 仅记录不实际发送"
+                  action={
+                    <Button size="small" onClick={() => updateReplay({ dry_run: false })}>
+                      关闭演练模式
+                    </Button>
+                  }
+                />
+              )}
             </Col>
           </Row>
         </Space>
@@ -558,6 +577,26 @@ export function BasicSettingsView({
               aria-label="关闭窗口保留到菜单栏"
               checked={closeToTray}
               onChange={(checked) => updateDesktopPrefs?.({ close_to_tray: checked })}
+            />
+          </div>
+          <div className="flex items-center justify-between gap-3 rounded-xl border border-[var(--of-border)] bg-[var(--of-surface-subtle)] px-3.5 py-2.5">
+            <Text className="text-xs font-medium text-[var(--of-text)]">面试前提醒</Text>
+            <Switch
+              size="small"
+              aria-label="面试前提醒"
+              checked={notification.enable_interview_reminder ?? true}
+              onChange={(checked) =>
+                updateNotification?.({ enable_interview_reminder: checked })
+              }
+            />
+          </div>
+          <div className="flex items-center justify-between gap-3 rounded-xl border border-[var(--of-border)] bg-[var(--of-surface-subtle)] px-3.5 py-2.5">
+            <Text className="text-xs font-medium text-[var(--of-text)]">每日求职日报</Text>
+            <Switch
+              size="small"
+              aria-label="每日求职日报"
+              checked={notification.enable_daily_digest ?? false}
+              onChange={(checked) => updateNotification?.({ enable_daily_digest: checked })}
             />
           </div>
         </div>

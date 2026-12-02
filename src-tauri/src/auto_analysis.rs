@@ -5,7 +5,7 @@
 //! 岗位有没有分析报告，和这个岗位该不该打招呼、该不该回复是两件事。
 
 use crate::config::{AnalysisTrigger, AppRuntimeConfig};
-use crate::dao::model::JobDetail;
+use crate::dao::model::{InterviewJobAnalysis, JobDetail};
 use crate::dao::{analysis_dao, job_detail_dao};
 use crate::logger;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -66,18 +66,35 @@ fn strategy_allows(trigger: AnalysisTrigger, config: &AppRuntimeConfig) -> bool 
     true
 }
 
-/// 判断这次触发是否该真的去分析。同步、便宜，放在主流程里执行。
-fn should_analyze(job_id: &str, trigger: AnalysisTrigger, config: &AppRuntimeConfig) -> bool {
+/// 仅当解析无错误且存在实质评估摘要时才视为已完成分析（排除仅含面试准备包的空壳记录）。
+fn is_analysis_complete(analysis: &InterviewJobAnalysis) -> bool {
+    analysis.parse_error.is_none() && !analysis.fit_summary.trim().is_empty()
+}
+
+fn should_analyze_with<F>(
+    job_id: &str,
+    trigger: AnalysisTrigger,
+    config: &AppRuntimeConfig,
+    lookup_existing: F,
+) -> bool
+where
+    F: FnOnce(&str) -> anyhow::Result<Option<InterviewJobAnalysis>>,
+{
     if !strategy_allows(trigger, config) {
         return false;
     }
-    // 解析失败的旧记录不算数，那种报告没有可用内容，值得重跑一次
+    // 解析失败或仅有准备包空壳的旧记录不算数，没有完整分析内容时值得再跑一次
     if config.analysis_config.skip_analyzed
-        && matches!(analysis_dao::get_by_job_id(job_id), Ok(Some(existing)) if existing.parse_error.is_none())
+        && matches!(lookup_existing(job_id), Ok(Some(existing)) if is_analysis_complete(&existing))
     {
         return false;
     }
     true
+}
+
+/// 判断这次触发是否该真的去分析。同步、便宜，放在主流程里执行。
+fn should_analyze(job_id: &str, trigger: AnalysisTrigger, config: &AppRuntimeConfig) -> bool {
+    should_analyze_with(job_id, trigger, config, analysis_dao::get_by_job_id)
 }
 
 fn schedule_with<F>(
@@ -321,5 +338,99 @@ mod tests {
             .expect("后台分析应在短命 worker 运行时退出后继续完成");
         assert_eq!(worker_thread_name, "offerflow-auto-analysis");
         reset_task_counter();
+    }
+
+    #[test]
+    fn skip_analyzed_does_not_skip_prep_pack_shell_or_parse_error() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_task_counter();
+
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            crate::dao::store::JsonStore::<InterviewJobAnalysis>::new(dir.path(), "analyses.json")
+                .unwrap();
+
+        let pack = crate::dao::model::InterviewPrepPack {
+            generated_at: "2026-12-02 10:00:00".to_string(),
+            target_round: "一面".to_string(),
+            resume_tailor_diffs: vec![],
+            star_pitches: vec![],
+            salary_anchor: "35-45K".to_string(),
+            next_round_focus: vec!["系统设计".to_string()],
+            interviewer_questions: vec![],
+            prior_round_feedback_used: false,
+        };
+        analysis_dao::upsert_prep_pack_in(&store, "boss:prep-only", &pack).unwrap();
+
+        let mut config = config_with(AnalysisTrigger::GreetSent, true);
+        config.analysis_config.skip_analyzed = true;
+
+        // 1. 仅含 prep_pack 的空壳（fit_summary 为空、parse_error 为 None）不得被跳过
+        assert!(should_analyze_with(
+            "boss:prep-only",
+            AnalysisTrigger::GreetSent,
+            &config,
+            |id| store.get_by_id(id),
+        ));
+
+        // 2. 存在 parse_error 的失败记录不得被跳过
+        let failed = InterviewJobAnalysis {
+            job_id: "boss:parse-error".to_string(),
+            analyzed_at: "2026-12-02 10:05:00".to_string(),
+            fit_summary: "半截摘要".to_string(),
+            match_score: 0,
+            strengths: vec![],
+            risks: vec![],
+            skill_matrix: vec![],
+            likely_questions: vec![],
+            questions_to_ask_interviewer: vec![],
+            search_summary: String::new(),
+            search_sources: vec![],
+            chat_context: String::new(),
+            raw_response: "{broken".to_string(),
+            parse_error: Some("invalid json".to_string()),
+            prep_pack: None,
+        };
+        analysis_dao::upsert_analysis_in(&store, failed).unwrap();
+        assert!(should_analyze_with(
+            "boss:parse-error",
+            AnalysisTrigger::GreetSent,
+            &config,
+            |id| store.get_by_id(id),
+        ));
+
+        // 3. 完整分析（parse_error 为 None 且 fit_summary 非空）在 skip_analyzed=true 时跳过，false 时不跳过
+        let complete = InterviewJobAnalysis {
+            job_id: "boss:complete".to_string(),
+            analyzed_at: "2026-12-02 10:10:00".to_string(),
+            fit_summary: "高度匹配".to_string(),
+            match_score: 88,
+            strengths: vec![],
+            risks: vec![],
+            skill_matrix: vec![],
+            likely_questions: vec![],
+            questions_to_ask_interviewer: vec![],
+            search_summary: String::new(),
+            search_sources: vec![],
+            chat_context: String::new(),
+            raw_response: "{}".to_string(),
+            parse_error: None,
+            prep_pack: None,
+        };
+        analysis_dao::upsert_analysis_in(&store, complete).unwrap();
+        assert!(!should_analyze_with(
+            "boss:complete",
+            AnalysisTrigger::GreetSent,
+            &config,
+            |id| store.get_by_id(id),
+        ));
+
+        config.analysis_config.skip_analyzed = false;
+        assert!(should_analyze_with(
+            "boss:complete",
+            AnalysisTrigger::GreetSent,
+            &config,
+            |id| store.get_by_id(id),
+        ));
     }
 }

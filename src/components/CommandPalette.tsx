@@ -1,7 +1,14 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
-import { SearchOutlined, StopOutlined } from "@ant-design/icons";
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import {
+  FileSearchOutlined,
+  SearchOutlined,
+  SendOutlined,
+  StopOutlined,
+  SwapOutlined,
+} from "@ant-design/icons";
 import {
   IconBellAlert,
+  IconClockRepeat,
   IconKanbanFlow,
   IconRefreshSync,
   IconReplyPulse,
@@ -37,6 +44,10 @@ export interface CommandPaletteProps {
   onSyncPlatform: (platform: "boss" | "liepin") => void;
   onOpenInsights: () => void;
   onOpenManualReview: () => void;
+  onOpenQuickFilter: (filter: "silent" | "unread") => void;
+  onOpenOfferComparison: () => void;
+  onOpenDecisionAudit: () => void;
+  onSendDailyDigest: () => void;
   onStopAllTasks: () => void;
   onCycleTheme: () => void;
   onNavigateTab: (tab: "workspace" | "job-data" | "config") => void;
@@ -110,6 +121,10 @@ export default function CommandPalette({
   onSyncPlatform,
   onOpenInsights,
   onOpenManualReview,
+  onOpenQuickFilter,
+  onOpenOfferComparison,
+  onOpenDecisionAudit,
+  onSendDailyDigest,
   onStopAllTasks,
   onCycleTheme,
   onNavigateTab,
@@ -118,16 +133,29 @@ export default function CommandPalette({
 }: CommandPaletteProps) {
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
+  const listboxId = useId();
+  const dialogRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   useEffect(() => {
     if (!open) return;
+    previousFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setQuery("");
     setActiveIndex(0);
-    window.setTimeout(() => {
+    const focusTimer = window.setTimeout(() => {
       inputRef.current?.focus();
     }, 0);
+    return () => {
+      window.clearTimeout(focusTimer);
+      const prev = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (prev && prev.isConnected) {
+        prev.focus();
+      }
+    };
   }, [open]);
 
   const sections = useMemo(() => {
@@ -163,6 +191,46 @@ export default function CommandPalette({
         keywords: "待接手 人工 审核 队列 manual review",
         icon: <IconBellAlert size={15} />,
         onSelect: onOpenManualReview,
+      },
+      {
+        id: "action:filter-silent",
+        group: "actions",
+        title: "筛选沉默待跟进",
+        keywords: "沉默 待跟进 跟进 沟通 silent",
+        icon: <IconClockRepeat size={15} />,
+        onSelect: () => onOpenQuickFilter("silent"),
+      },
+      {
+        id: "action:filter-unread",
+        group: "actions",
+        title: "筛选未读优先",
+        keywords: "未读 优先 消息 沟通 unread",
+        icon: <IconReplyPulse size={15} />,
+        onSelect: () => onOpenQuickFilter("unread"),
+      },
+      {
+        id: "action:open-offer-compare",
+        group: "actions",
+        title: "打开 Offer 对比",
+        keywords: "offer 对比 薪资 谈薪 compare",
+        icon: <SwapOutlined style={{ fontSize: 14 }} />,
+        onSelect: onOpenOfferComparison,
+      },
+      {
+        id: "action:open-decision-audit",
+        group: "actions",
+        title: "打开决策记录",
+        keywords: "决策 记录 审计 跳过 原因 audit",
+        icon: <FileSearchOutlined style={{ fontSize: 14 }} />,
+        onSelect: onOpenDecisionAudit,
+      },
+      {
+        id: "action:send-daily-digest",
+        group: "actions",
+        title: "立即发送今日日报",
+        keywords: "日报 今日 发送 通知 digest daily",
+        icon: <SendOutlined style={{ fontSize: 14 }} />,
+        onSelect: onSendDailyDigest,
       },
       {
         id: "action:stop-all",
@@ -298,9 +366,13 @@ export default function CommandPalette({
     onCycleTheme,
     onInspectJob,
     onNavigateTab,
+    onOpenDecisionAudit,
     onOpenInsights,
     onOpenManualReview,
+    onOpenOfferComparison,
+    onOpenQuickFilter,
     onSelectProfile,
+    onSendDailyDigest,
     onStopAllTasks,
     onSyncPlatform,
     profiles,
@@ -343,6 +415,24 @@ export default function CommandPalette({
       onClose();
       return;
     }
+    if (event.key === "Tab") {
+      const focusables = Array.from(
+        dialogRef.current?.querySelectorAll<HTMLElement>(
+          'input:not([disabled]), button:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ) ?? [],
+      ).filter((el) => el.isConnected);
+      if (focusables.length === 0) return;
+      event.preventDefault();
+      const currentIndex = focusables.indexOf(document.activeElement as HTMLElement);
+      const nextIndex =
+        currentIndex === -1
+          ? event.shiftKey
+            ? focusables.length - 1
+            : 0
+          : (currentIndex + (event.shiftKey ? -1 : 1) + focusables.length) % focusables.length;
+      focusables[nextIndex]?.focus();
+      return;
+    }
     if (flatItems.length === 0) return;
     if (event.key === "ArrowDown") {
       event.preventDefault();
@@ -356,6 +446,11 @@ export default function CommandPalette({
     }
   };
 
+  const activeOptionId =
+    flatItems.length > 0 && activeIndex >= 0 && activeIndex < flatItems.length
+      ? `${listboxId}-option-${activeIndex}`
+      : undefined;
+
   let runningIndex = 0;
 
   return (
@@ -367,6 +462,7 @@ export default function CommandPalette({
       }}
     >
       <div
+        ref={dialogRef}
         className="of-cmdk-dialog"
         role="dialog"
         aria-modal="true"
@@ -381,13 +477,15 @@ export default function CommandPalette({
             className="of-cmdk-input"
             placeholder="搜索操作、方案或岗位…"
             aria-label="搜索命令或岗位"
+            aria-controls={listboxId}
+            aria-activedescendant={activeOptionId}
             value={query}
             onChange={(event) => setQuery(event.target.value)}
           />
           <kbd className="of-cmdk-esc">Esc</kbd>
         </div>
 
-        <div className="of-cmdk-body" role="listbox" aria-label="命令列表">
+        <div id={listboxId} className="of-cmdk-body" role="listbox" aria-label="命令列表">
           {sections.length === 0 ? (
             <div className="of-cmdk-empty">未找到匹配项</div>
           ) : (
@@ -401,6 +499,7 @@ export default function CommandPalette({
                   return (
                     <button
                       key={item.id}
+                      id={`${listboxId}-option-${index}`}
                       ref={(node) => {
                         itemRefs.current[index] = node;
                       }}
@@ -408,6 +507,7 @@ export default function CommandPalette({
                       role="option"
                       aria-selected={active}
                       className={`of-cmdk-item${active ? " is-active" : ""}`}
+                      onFocus={() => setActiveIndex(index)}
                       onMouseEnter={() => setActiveIndex(index)}
                       onClick={() => executeItem(item)}
                     >

@@ -364,16 +364,17 @@ export function findNextInterviewForJob(
 }
 
 /**
- * Finds the soonest future interview within the next 14 days, ignoring rejected/archived jobs.
+ * Finds the soonest future interview across jobs (defaults to next 14 days unless `options.maxDaysMs` is overridden), ignoring rejected/archived jobs.
  */
 export function findNextUpcomingInterview(
   jobs: JobListItem[],
   now: Date = new Date(),
+  options?: FindNextInterviewOptions,
 ): UpcomingInterview | null {
   let best: UpcomingInterview | null = null;
 
   for (const job of jobs) {
-    const candidate = findNextInterviewForJob(job, now);
+    const candidate = findNextInterviewForJob(job, now, options);
     if (!candidate) continue;
     if (!best || candidate.date.getTime() < best.date.getTime()) {
       best = candidate;

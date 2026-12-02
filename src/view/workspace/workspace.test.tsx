@@ -802,6 +802,48 @@ describe("workspace ergonomics, telemetry, and 1-click launch", () => {
     ).toBe("下一场 · 01-04 10:00");
   });
 
+  it("aligns next interview KPI hint with multi-round interview_rounds[] and skips inactive rounds", () => {
+    const now = new Date(2026, 11, 2, 10, 0, 0);
+    expect(
+      formatNextInterviewHint(
+        [
+          sampleJob({
+            id: "boss:multi-round",
+            pipeline_stage: "interviewing",
+            interview_at: "2026-12-03 10:00",
+            interview_rounds: [
+              {
+                id: "r1",
+                round_name: "一面",
+                scheduled_at: "2026-12-03 10:00",
+                outcome: "passed",
+              },
+              {
+                id: "r2",
+                round_name: "二面",
+                scheduled_at: "2026-12-04 15:30",
+                outcome: "scheduled",
+              },
+            ],
+          }),
+          sampleJob({
+            id: "boss:rejected-with-round",
+            pipeline_stage: "rejected",
+            interview_rounds: [
+              {
+                id: "r-rej",
+                round_name: "一面",
+                scheduled_at: "2026-12-02 18:00",
+                outcome: "scheduled",
+              },
+            ],
+          }),
+        ],
+        now,
+      ),
+    ).toBe("下一场 · 后天 15:30 · 二面");
+  });
+
   it("persists remembered launch mode per platform", () => {
     expect(loadRememberedMode("boss")).toBe("job_hunting");
     saveRememberedMode("boss", "periodic_job_hunting");

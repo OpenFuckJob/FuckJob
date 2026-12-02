@@ -98,7 +98,7 @@ import {
 } from "../../types/app-config";
 import type { ConfigViewMode, JobFilterTab } from "../config";
 import { getCitiesLabel } from "../../lib/constants";
-import { parseInterviewDateTime } from "../../lib/ics";
+import { findNextUpcomingInterview } from "../../lib/ics";
 import { describeSafetySummary } from "../../lib/safety-presets";
 import PeriodicDeliverySection, {
   canResetPeriodicDelivery,
@@ -609,30 +609,18 @@ export function formatNextInterviewHint(
   jobs: JobListItem[],
   now: Date = new Date(),
 ): string | null {
-  let nearest: Date | null = null;
-  const nowMs = now.getTime();
-  for (const job of jobs) {
-    if (!job.interview_at?.trim()) continue;
-    const stage = resolveWorkspaceEffectiveStage(job);
-    if (stage === "rejected" || stage === "archived") continue;
-    const parsed = parseInterviewDateTime(job.interview_at, now);
-    if (!parsed) continue;
-    if (parsed.date.getTime() < nowMs) continue;
-    if (!nearest || parsed.date.getTime() < nearest.getTime()) {
-      nearest = parsed.date;
-    }
-  }
-  if (!nearest) return null;
+  const next = findNextUpcomingInterview(jobs, now, { maxDaysMs: Infinity });
+  if (!next) return null;
 
   const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
   const startOfTarget = new Date(
-    nearest.getFullYear(),
-    nearest.getMonth(),
-    nearest.getDate(),
+    next.date.getFullYear(),
+    next.date.getMonth(),
+    next.date.getDate(),
   ).getTime();
   const dayDiff = Math.round((startOfTarget - startOfToday) / 86_400_000);
-  const mm = String(nearest.getMonth() + 1).padStart(2, "0");
-  const dd = String(nearest.getDate()).padStart(2, "0");
+  const mm = String(next.date.getMonth() + 1).padStart(2, "0");
+  const dd = String(next.date.getDate()).padStart(2, "0");
   const dayLabel =
     dayDiff === 0
       ? "今天"
@@ -641,9 +629,10 @@ export function formatNextInterviewHint(
         : dayDiff === 2
           ? "后天"
           : `${mm}-${dd}`;
-  const hh = String(nearest.getHours()).padStart(2, "0");
-  const min = String(nearest.getMinutes()).padStart(2, "0");
-  return `下一场 · ${dayLabel} ${hh}:${min}`;
+  const hh = String(next.date.getHours()).padStart(2, "0");
+  const min = String(next.date.getMinutes()).padStart(2, "0");
+  const roundSuffix = next.roundLabel ? ` · ${next.roundLabel}` : "";
+  return `下一场 · ${dayLabel} ${hh}:${min}${roundSuffix}`;
 }
 
 /* ────────── Component ────────── */
@@ -679,6 +668,10 @@ export interface WorkspacePageProps {
   ) => void | boolean | { ok: boolean; warning?: string };
   externalTasks?: JobTaskInfo[];
   onRefreshExternalTasks?: () => Promise<void>;
+  externalJobs?: JobListItem[];
+  externalSyncMetaList?: PlatformSyncMeta[];
+  onRefreshExternalJobs?: () => Promise<void>;
+  isPollingActive?: boolean;
 }
 
 const WorkspacePage = ({
@@ -699,6 +692,10 @@ const WorkspacePage = ({
   onAddExcludeKeyword,
   externalTasks,
   onRefreshExternalTasks,
+  externalJobs,
+  externalSyncMetaList,
+  onRefreshExternalJobs,
+  isPollingActive,
 }: WorkspacePageProps) => {
   const [localEnvironmentStates, setLocalEnvironmentStates] = useState<
     Record<PlatformKind, PlatformEnvState>
@@ -766,13 +763,17 @@ const WorkspacePage = ({
   const [readinessRefreshSeq, setReadinessRefreshSeq] = useState(0);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [queueFilter, setQueueFilter] = useState<QueueFilter>("all");
-  const [jobs, setJobs] = useState<JobListItem[]>([]);
+  const usesExternalJobs = externalJobs !== undefined;
+  const usesExternalSyncMeta = externalSyncMetaList !== undefined;
+  const [localJobs, setLocalJobs] = useState<JobListItem[]>([]);
+  const jobs = usesExternalJobs ? externalJobs : localJobs;
   const [todayCounts, setTodayCounts] = useState<TodayGreetCounts>({
     boss: 0,
     liepin: 0,
     job51: 0,
   });
-  const [syncMetaList, setSyncMetaList] = useState<PlatformSyncMeta[]>([]);
+  const [localSyncMetaList, setLocalSyncMetaList] = useState<PlatformSyncMeta[]>([]);
+  const syncMetaList = usesExternalSyncMeta ? externalSyncMetaList : localSyncMetaList;
   const [readinessReport, setReadinessReport] = useState<ReadinessReport | null>(null);
   const [readinessLoading, setReadinessLoading] = useState(false);
   const [logCollapsed, setLogCollapsed] = useState(true);
@@ -795,21 +796,25 @@ const WorkspacePage = ({
   const loadJobs = useCallback(async () => {
     try {
       const [jobsResult, countsResult, syncResult, usageResult] = await Promise.all([
-        invoke<CommandResult<JobListItem[]>>("job_list_with_status"),
+        usesExternalJobs
+          ? Promise.resolve(null)
+          : invoke<CommandResult<JobListItem[]>>("job_list_with_status"),
         invoke<CommandResult<TodayGreetCounts>>("job_today_greet_counts").catch(() => null),
-        invoke<CommandResult<PlatformSyncMeta[]>>("job_sync_status").catch(() => null),
+        usesExternalSyncMeta
+          ? Promise.resolve(null)
+          : invoke<CommandResult<PlatformSyncMeta[]>>("job_sync_status").catch(() => null),
         invoke<CommandResult<LlmUsageSummary>>("get_llm_usage_summary", { days: 7 }).catch(
           () => null,
         ),
       ]);
-      if (jobsResult.success && jobsResult.data) {
-        setJobs(jobsResult.data);
+      if (jobsResult?.success && jobsResult.data) {
+        setLocalJobs(jobsResult.data);
       }
       if (countsResult?.success && countsResult.data) {
         setTodayCounts(countsResult.data);
       }
       if (syncResult?.success && syncResult.data) {
-        setSyncMetaList(syncResult.data);
+        setLocalSyncMetaList(syncResult.data);
       }
       if (
         usageResult?.success &&
@@ -821,7 +826,7 @@ const WorkspacePage = ({
     } catch {
       // ignore
     }
-  }, []);
+  }, [usesExternalJobs, usesExternalSyncMeta]);
 
   const openAuditDrawer = useCallback(
     (
@@ -860,7 +865,10 @@ const WorkspacePage = ({
     [auditProfileId, config, onOpenConfig, setSelectedProfileId],
   );
 
-  useJobDataRefresh(loadJobs);
+  const hasActiveLocalTask = tasks.some(
+    (task) => isActiveJobTask(task) && task.status !== "paused_for_auth",
+  );
+  useJobDataRefresh(loadJobs, (isPollingActive ?? hasActiveLocalTask) ? 3000 : 20000);
 
   useEffect(() => {
     const nextActiveIds = new Set(
@@ -876,15 +884,19 @@ const WorkspacePage = ({
   }, [loadJobs, tasks]);
 
   const refreshSyncStatus = useCallback(async () => {
+    if (usesExternalSyncMeta) {
+      await onRefreshExternalJobs?.();
+      return;
+    }
     try {
       const syncResult = await invoke<CommandResult<PlatformSyncMeta[]>>("job_sync_status");
       if (syncResult?.success && syncResult.data) {
-        setSyncMetaList(syncResult.data);
+        setLocalSyncMetaList(syncResult.data);
       }
     } catch {
       // ignore transient errors
     }
-  }, []);
+  }, [onRefreshExternalJobs, usesExternalSyncMeta]);
 
   const refreshTaskStatus = useCallback((): Promise<void> => {
     if (taskRefreshPromiseRef.current) return taskRefreshPromiseRef.current;
@@ -894,16 +906,18 @@ const WorkspacePage = ({
         if (usesExternalTasks) {
           await Promise.all([
             onRefreshExternalTasks ? onRefreshExternalTasks() : Promise.resolve(),
-            refreshSyncStatus(),
+            usesExternalSyncMeta ? Promise.resolve() : refreshSyncStatus(),
           ]);
           return;
         }
         const [result, syncResult] = await Promise.all([
           invoke<CommandResult<JobTaskOverview>>("get_job_task_status"),
-          invoke<CommandResult<PlatformSyncMeta[]>>("job_sync_status").catch(() => null),
+          usesExternalSyncMeta
+            ? Promise.resolve(null)
+            : invoke<CommandResult<PlatformSyncMeta[]>>("job_sync_status").catch(() => null),
         ]);
         if (syncResult?.success && syncResult.data) {
-          setSyncMetaList(syncResult.data);
+          setLocalSyncMetaList(syncResult.data);
         }
         if (result.success && result.data) {
           setLocalTasks(result.data.tasks);
@@ -920,7 +934,7 @@ const WorkspacePage = ({
       }
     });
     return request;
-  }, [onRefreshExternalTasks, refreshSyncStatus, usesExternalTasks]);
+  }, [onRefreshExternalTasks, refreshSyncStatus, usesExternalSyncMeta, usesExternalTasks]);
 
   const refreshLog = useCallback(async () => {
     try {
@@ -938,6 +952,7 @@ const WorkspacePage = ({
   }, [loadJobs]);
 
   useEffect(() => {
+    if (usesExternalTasks && usesExternalSyncMeta) return;
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     if (usesExternalTasks) {
@@ -960,7 +975,7 @@ const WorkspacePage = ({
       disposed = true;
       if (timer) clearTimeout(timer);
     };
-  }, [refreshSyncStatus, refreshTaskStatus, usesExternalTasks]);
+  }, [refreshSyncStatus, refreshTaskStatus, usesExternalSyncMeta, usesExternalTasks]);
 
   useEffect(() => {
     if (logCollapsed) return;
@@ -1252,9 +1267,9 @@ const WorkspacePage = ({
           messageApi.error(commandErrorMessage(result.error, "解除失败"));
           return;
         }
-        if (result.data) {
+        if (result.data && !usesExternalSyncMeta) {
           const updatedMeta = result.data;
-          setSyncMetaList((prev) => {
+          setLocalSyncMetaList((prev) => {
             const exists = prev.some(
               (item) =>
                 item.platform === updatedMeta.platform ||
@@ -1283,7 +1298,7 @@ const WorkspacePage = ({
         );
       }
     },
-    [messageApi, refreshSyncStatus],
+    [messageApi, refreshSyncStatus, usesExternalSyncMeta],
   );
 
   const handleCopyLog = useCallback(() => {

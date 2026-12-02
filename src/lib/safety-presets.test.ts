@@ -22,12 +22,12 @@ describe("safety presets", () => {
           humanize_config: patch.humanize_config,
         }),
       ).toBe(preset.id);
-      expect(
-        describeSafetySummary({
-          periodic_delivery_config: patch.periodic_delivery_config,
-          humanize_config: patch.humanize_config,
-        }),
-      ).toContain(preset.label);
+      const summary = describeSafetySummary({
+        periodic_delivery_config: patch.periodic_delivery_config,
+        humanize_config: patch.humanize_config,
+      });
+      expect(summary).toBe(`${preset.label} · ${preset.dailyLimit}/天`);
+      expect(summary).not.toMatch(/[（）()]/);
     }
   });
 
@@ -45,7 +45,17 @@ describe("safety presets", () => {
       humanize_config: { enabled: true, intensity: "standard" as const, persona_seed: 1 },
     };
     expect(detectSafetyPreset(custom)).toBe("custom");
-    expect(describeSafetySummary(custom)).toBe("自定义节奏（55/天）");
+    expect(describeSafetySummary(custom)).toBe("自定义节奏 · 55/天");
+
+    const unlimitedCustom = {
+      ...custom,
+      periodic_delivery_config: {
+        ...custom.periodic_delivery_config,
+        max_greets_per_day: 0,
+      },
+    };
+    expect(describeSafetySummary(unlimitedCustom)).toBe("自定义节奏 · 不限日额");
+    expect(describeSafetySummary(unlimitedCustom)).not.toMatch(/[（）()]/);
   });
 
   it("detects custom mode when interval_minutes or active delivery windows diverge", () => {
