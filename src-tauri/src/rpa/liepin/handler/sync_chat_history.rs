@@ -339,6 +339,36 @@ fn is_resume_preview(text: &str) -> bool {
     lower.contains("简历") && (lower.contains("已发送") || lower.contains(".pdf") || lower.contains("附件"))
 }
 
+fn build_liepin_sync_signal(
+    job_id: &str,
+    entry: &LiepinListEntry,
+    rejected: bool,
+    invited: bool,
+) -> SyncedJobSignal {
+    let tag = if rejected {
+        Some("不合适".to_string())
+    } else if invited {
+        Some("收到约面".to_string())
+    } else if entry.unread_count > 0 {
+        Some(format!("{} 条未读", entry.unread_count))
+    } else {
+        None
+    };
+
+    SyncedJobSignal {
+        job_id: job_id.to_string(),
+        platform: PLATFORM.to_string(),
+        unread_count: entry.unread_count,
+        last_message_preview: entry.last_message.clone(),
+        last_message_at: (entry.last_message_at > 0).then_some(entry.last_message_at),
+        last_message_received: entry.last_message_received,
+        platform_status_tag: tag,
+        interview_invited: invited,
+        rejected_by_platform: rejected,
+        updated_at: String::new(),
+    }
+}
+
 /// 猎聘零点击列表状态同步：打开沟通抽屉并被动抓取会话列表，不点开任何会话卡片，完全保留未读红点。
 pub async fn sync_chat_status() -> Result<LiepinStatusSyncResult, anyhow::Error> {
     browser::with_new_tab(|page| Box::pin(async move { sync_chat_status_on_page(page).await })).await
@@ -454,28 +484,12 @@ pub async fn sync_chat_status_on_page(page: &Page) -> Result<LiepinStatusSyncRes
                 }
             }
 
-            let tag = if rejected {
-                Some("不合适".to_string())
-            } else if invited {
-                Some("收到约面".to_string())
-            } else if entry.unread_count > 0 {
-                Some(format!("{} 条未读", entry.unread_count))
-            } else {
-                None
-            };
-
-            signals_to_save.push(SyncedJobSignal {
-                job_id: local_job.id,
-                platform: PLATFORM.to_string(),
-                unread_count: entry.unread_count,
-                last_message_preview: entry.last_message,
-                last_message_at: (entry.last_message_at > 0).then_some(entry.last_message_at),
-                last_message_received: entry.last_message_received,
-                platform_status_tag: tag,
-                interview_invited: invited,
-                rejected_by_platform: rejected,
-                updated_at: String::new(),
-            });
+            signals_to_save.push(build_liepin_sync_signal(
+                &local_job.id,
+                &entry,
+                rejected,
+                invited,
+            ));
         }
 
         let crossed_watermark = watermark_ms > 0
@@ -628,5 +642,37 @@ mod tests {
             ..ambiguous
         };
         assert!(match_local_liepin_job(&conflicting, &single_job).is_none());
+    }
+
+    #[test]
+    fn build_liepin_sync_signal_preserves_unread_and_maps_status_tags() {
+        // T1-CF12-02: unread badge count and watermark timestamp preserved
+        let entry = LiepinListEntry {
+            imid: "im-unread".into(),
+            company: "星辰科技".into(),
+            job_title: "Rust 后端".into(),
+            unread_count: 3,
+            last_message: Some("您好，请发份简历".into()),
+            last_message_at: 1_732_690_123_000,
+            last_message_received: Some(true),
+        };
+        let signal = build_liepin_sync_signal("liepin:1", &entry, false, false);
+        assert_eq!(signal.job_id, "liepin:1");
+        assert_eq!(signal.platform, "liepin");
+        assert_eq!(signal.unread_count, 3);
+        assert_eq!(signal.last_message_at, Some(1_732_690_123_000));
+        assert_eq!(signal.last_message_received, Some(true));
+        assert_eq!(signal.platform_status_tag.as_deref(), Some("3 条未读"));
+        assert!(!signal.interview_invited);
+        assert!(!signal.rejected_by_platform);
+
+        let invited_sig = build_liepin_sync_signal("liepin:2", &entry, false, true);
+        assert_eq!(invited_sig.platform_status_tag.as_deref(), Some("收到约面"));
+        assert!(invited_sig.interview_invited);
+        assert_eq!(invited_sig.unread_count, 3);
+
+        let rejected_sig = build_liepin_sync_signal("liepin:3", &entry, true, false);
+        assert_eq!(rejected_sig.platform_status_tag.as_deref(), Some("不合适"));
+        assert!(rejected_sig.rejected_by_platform);
     }
 }

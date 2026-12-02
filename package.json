@@ -13,6 +13,10 @@
     "test": "vitest",
     "test:run": "vitest run",
     "check:network": "node scripts/check-network-boundary.mjs",
+    "check:ui-copy": "node scripts/check-clean-ui-copy.mjs",
+    "check:prompts": "node scripts/check-tracked-prompts.mjs",
+    "check:readonly-followup": "node scripts/check-readonly-followup.mjs",
+    "test:scripts": "node --test scripts/*.node-test.mjs",
     "tauri": "tauri"
   },
   "dependencies": {

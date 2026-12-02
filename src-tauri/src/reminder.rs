@@ -1207,5 +1207,14 @@ mod tests {
             Some(NaiveDate::from_ymd_opt(2026, 12, 2).unwrap()),
             &report
         ));
+
+        // T2-CF16-05: invalid digest times ("25:99", "") fall back safely to 21:00 without panic
+        let pre_fallback = local_dt(2026, 12, 2, 20, 59);
+        assert!(!should_trigger_daily_digest(pre_fallback, "25:99", None, &report));
+        assert!(!should_trigger_daily_digest(pre_fallback, "", None, &report));
+        assert!(!should_trigger_daily_digest(now, "25:99", None, &quiet));
+        assert!(!should_trigger_daily_digest(now, "", None, &quiet));
+        assert!(should_trigger_daily_digest(now, "25:99", None, &report));
+        assert!(should_trigger_daily_digest(now, "", None, &report));
     }
 }

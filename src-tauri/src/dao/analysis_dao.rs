@@ -283,4 +283,56 @@ mod tests {
         assert!(all[0].prep_pack.is_some());
         assert_eq!(all[0].prep_pack.as_ref().unwrap().target_round, "二面");
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn fifty_round_barrier_concurrent_analysis_and_prep_pack_never_clobber() {
+        // T2-CF24-02 & T4-05: 50 rounds of Barrier-synchronized upsert_analysis_in vs upsert_prep_pack_in
+        for round in 0..50usize {
+            let tmp = tempfile::tempdir().unwrap();
+            let store = Arc::new(
+                JsonStore::<InterviewJobAnalysis>::new(tmp.path(), "interview_analyses.json")
+                    .unwrap(),
+            );
+            let mut seed = sample_analysis("boss:race-2", 70, "初版分析");
+            seed.prep_pack = None;
+            upsert_analysis_in(&store, seed).unwrap();
+
+            let barrier = Arc::new(tokio::sync::Barrier::new(3));
+            let store_a = Arc::clone(&store);
+            let barrier_a = Arc::clone(&barrier);
+            let task_a = tokio::spawn(async move {
+                barrier_a.wait().await;
+                upsert_analysis_in(&store_a, sample_analysis("boss:race-2", 92, "高度匹配"))
+                    .unwrap();
+            });
+
+            let store_b = Arc::clone(&store);
+            let barrier_b = Arc::clone(&barrier);
+            let task_b = tokio::spawn(async move {
+                barrier_b.wait().await;
+                upsert_prep_pack_in(&store_b, "boss:race-2", &sample_pack("二面")).unwrap();
+            });
+
+            barrier.wait().await;
+            task_a.await.unwrap();
+            task_b.await.unwrap();
+
+            let all = store.load_all().unwrap();
+            assert_eq!(
+                all.len(),
+                1,
+                "round {round}: concurrent upsert must not create duplicate records"
+            );
+            assert_eq!(all[0].match_score, 92, "round {round}: analysis lost");
+            assert_eq!(
+                all[0].fit_summary, "高度匹配",
+                "round {round}: fit_summary lost"
+            );
+            let pack = all[0]
+                .prep_pack
+                .as_ref()
+                .unwrap_or_else(|| panic!("round {round}: prep_pack clobbered"));
+            assert_eq!(pack.target_round, "二面");
+        }
+    }
 }

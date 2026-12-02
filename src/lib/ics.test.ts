@@ -218,6 +218,33 @@ describe("findNextUpcomingInterview", () => {
     expect(next).not.toBeNull();
     expect(next!.meetingLink).toBeUndefined();
   });
+
+  it("ignores passed, rejected, and invalid-date rounds and returns null when no active future round remains (T2-CF13-02)", () => {
+    const mixedJob = makeJob({
+      id: "mixed-rounds",
+      interview_at: null,
+      interview_rounds: [
+        { id: "r1", round_name: "一面", scheduled_at: "2026-12-03 10:00", outcome: "passed" },
+        { id: "r2", round_name: "二面", scheduled_at: "2026-12-04 10:00", outcome: "rejected" },
+        { id: "r3", round_name: "三面", scheduled_at: "invalid-date", outcome: "scheduled" },
+        { id: "r4", round_name: "终面", scheduled_at: "2026-12-05 15:00", outcome: "scheduled" },
+      ],
+    });
+    const picked = findNextInterviewForJob(mixedJob, NOW);
+    expect(picked?.round?.id).toBe("r4");
+    expect(picked?.roundLabel).toBe("终面");
+
+    const finishedOnlyJob = makeJob({
+      id: "finished-only",
+      interview_at: null,
+      interview_rounds: [
+        { id: "r1", round_name: "一面", scheduled_at: "2026-12-03 10:00", outcome: "passed" },
+        { id: "r2", round_name: "二面", scheduled_at: "2026-12-04 10:00", outcome: "rejected" },
+        { id: "r3", round_name: "三面", scheduled_at: "2026-12-01 09:00", outcome: "scheduled" },
+      ],
+    });
+    expect(findNextUpcomingInterview([finishedOnlyJob], NOW)).toBeNull();
+  });
 });
 
 describe("buildInterviewIcs & exportInterviewIcsFile", () => {

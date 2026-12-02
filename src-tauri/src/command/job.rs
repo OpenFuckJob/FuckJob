@@ -1621,7 +1621,9 @@ mod communication_status_tests {
         assert!(super::validate_job_source_url("https://we.51job.com/pc/jobdetail?jobId=1").is_ok());
         assert!(super::validate_job_source_url("javascript:alert(1)").is_err());
         assert!(super::validate_job_source_url("file:///etc/passwd").is_err());
+        assert!(super::validate_job_source_url("file:///etc/hosts").is_err());
         assert!(super::validate_job_source_url("https://evil.example.com/job/1").is_err());
+        assert!(super::validate_job_source_url("http://boss.zhipin.com.evil.com/job/1").is_err());
         assert!(super::validate_job_source_url("https://www.zhipin.com/job\n1").is_err());
     }
 
@@ -2576,65 +2578,123 @@ mod communication_status_tests {
 
     #[test]
     fn concurrent_crm_patch_and_rpa_patch_do_not_clobber_each_other() {
+        use crate::dao::company_history_dao::CompanyHistoryRecord;
+        use crate::dao::model::InterviewRound;
         use crate::dao::store::JsonStore;
         use std::sync::{Arc, Barrier};
         use std::thread;
 
-        let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(JsonStore::<JobDetail>::new(dir.path(), "job_details.json").unwrap());
-        store.insert(job("race-crm-1")).unwrap();
+        // T2-CF24-01 & T4-10: 50 rounds of Barrier(3) concurrent apply_crm_patch_in vs patch_by_id_in
+        for round in 0..50usize {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(JsonStore::<JobDetail>::new(dir.path(), "job_details.json").unwrap());
+            let history_store = Arc::new(
+                JsonStore::<CompanyHistoryRecord>::new(dir.path(), "company_history.json").unwrap(),
+            );
 
-        let barrier = Arc::new(Barrier::new(2));
+            let mut seed = job("boss:race-1");
+            seed.is_reply = false;
+            seed.is_send_resume = false;
+            seed.resume_sent_at = None;
+            seed.resume_delivery_pending = true;
+            seed.pipeline_stage = None;
+            store.insert(seed).unwrap();
 
-        let store_crm = Arc::clone(&store);
-        let barrier_crm = Arc::clone(&barrier);
-        let crm_handle = thread::spawn(move || {
-            let patch: super::JobCrmPatch = serde_json::from_str(
-                r#"{
-                    "pipeline_stage": "interview_scheduled",
-                    "interview_at": "2026-12-06 14:30",
-                    "notes": "一面准备分布式",
-                    "offer_package": { "base_monthly_k": 38.0, "months": 15.0 }
-                }"#,
-            )
-            .unwrap();
-            barrier_crm.wait();
-            job_detail_dao::patch_by_id_in(&store_crm, "race-crm-1", |j| {
-                super::apply_crm_patch_to_job(j, &patch, "2026-12-02 16:10:00")
-            })
-            .unwrap();
-        });
+            let barrier = Arc::new(Barrier::new(3));
 
-        let store_rpa = Arc::clone(&store);
-        let barrier_rpa = Arc::clone(&barrier);
-        let rpa_handle = thread::spawn(move || {
-            barrier_rpa.wait();
-            job_detail_dao::patch_by_id_in(&store_rpa, "race-crm-1", |j| {
-                j.is_reply = true;
-                j.is_send_resume = true;
-                j.resume_sent_at = Some("2026-12-02 16:09:59".into());
-                true
-            })
-            .unwrap();
-        });
+            let store_crm = Arc::clone(&store);
+            let history_crm = Arc::clone(&history_store);
+            let barrier_crm = Arc::clone(&barrier);
+            let crm_handle = thread::spawn(move || {
+                let mut patch: super::JobCrmPatch = serde_json::from_str(
+                    r#"{
+                        "pipeline_stage": "interview_scheduled",
+                        "interview_at": "2026-12-10 14:30",
+                        "notes": "二面准备",
+                        "offer_package": { "base_monthly_k": 38.0, "months": 15.0 }
+                    }"#,
+                )
+                .unwrap();
+                patch.interview_rounds = Some(vec![InterviewRound {
+                    id: "round-1".into(),
+                    round_name: "一面".into(),
+                    scheduled_at: Some("2026-12-10 14:30".into()),
+                    outcome: Some("scheduled".into()),
+                    ..Default::default()
+                }]);
+                barrier_crm.wait();
+                super::apply_crm_patch_in(
+                    &store_crm,
+                    &history_crm,
+                    "boss:race-1",
+                    patch,
+                    "2026-12-02 16:10:00",
+                    1_760_000_000_000,
+                )
+                .unwrap();
+            });
 
-        crm_handle.join().unwrap();
-        rpa_handle.join().unwrap();
+            let store_rpa = Arc::clone(&store);
+            let barrier_rpa = Arc::clone(&barrier);
+            let rpa_handle = thread::spawn(move || {
+                barrier_rpa.wait();
+                job_detail_dao::patch_by_id_in(&store_rpa, "boss:race-1", |j| {
+                    j.is_reply = true;
+                    j.is_send_resume = true;
+                    j.resume_sent_at = Some("2026-12-02 10:00:00".into());
+                    j.resume_delivery_pending = false;
+                    true
+                })
+                .unwrap();
+            });
 
-        let saved = store.get_by_id("race-crm-1").unwrap().unwrap();
-        assert!(saved.is_reply);
-        assert!(saved.is_send_resume);
-        assert_eq!(saved.resume_sent_at.as_deref(), Some("2026-12-02 16:09:59"));
-        assert_eq!(
-            saved.pipeline_stage,
-            Some(super::JobPipelineStage::InterviewScheduled)
-        );
-        assert_eq!(saved.interview_at.as_deref(), Some("2026-12-06 14:30"));
-        assert_eq!(saved.notes.as_deref(), Some("一面准备分布式"));
-        assert_eq!(
-            saved.offer_package.as_ref().and_then(|o| o.base_monthly_k),
-            Some(38.0)
-        );
+            barrier.wait();
+            crm_handle.join().unwrap();
+            rpa_handle.join().unwrap();
+
+            let saved = store.get_by_id("boss:race-1").unwrap().unwrap();
+            assert!(saved.is_reply, "round {round}: is_reply lost");
+            assert!(saved.is_send_resume, "round {round}: is_send_resume lost");
+            assert_eq!(
+                saved.resume_sent_at.as_deref(),
+                Some("2026-12-02 10:00:00"),
+                "round {round}: resume_sent_at lost"
+            );
+            assert!(
+                !saved.resume_delivery_pending,
+                "round {round}: resume_delivery_pending clobbered"
+            );
+            assert_eq!(
+                saved.pipeline_stage,
+                Some(super::JobPipelineStage::InterviewScheduled),
+                "round {round}: pipeline_stage lost"
+            );
+            assert_eq!(
+                saved.interview_at.as_deref(),
+                Some("2026-12-10 14:30"),
+                "round {round}: interview_at lost"
+            );
+            assert_eq!(
+                saved.notes.as_deref(),
+                Some("二面准备"),
+                "round {round}: notes lost"
+            );
+            assert_eq!(
+                saved.interview_rounds.len(),
+                1,
+                "round {round}: interview_rounds lost"
+            );
+            assert_eq!(
+                saved.interview_rounds[0].round_name,
+                "一面",
+                "round {round}: interview_rounds[0].round_name lost"
+            );
+            assert_eq!(
+                saved.offer_package.as_ref().and_then(|o| o.base_monthly_k),
+                Some(38.0),
+                "round {round}: offer_package lost"
+            );
+        }
     }
 
     #[test]
@@ -2861,6 +2921,550 @@ mod communication_status_tests {
             })
             .collect();
         assert!(leftover_tmps.is_empty());
+
+        // T2-CF18-03: empty path and unsupported format ("xlsx") rejected without writing files
+        let before_entries = std::fs::read_dir(dir.path()).unwrap().count();
+        assert!(super::export_jobs_to_file(
+            "",
+            "csv",
+            vec![job("exp-empty")],
+            vec![],
+            &std::collections::HashMap::new(),
+            vec![],
+            None,
+        )
+        .is_err());
+        assert!(super::export_jobs_to_file(
+            &dir.path().join("bad.xlsx").to_string_lossy(),
+            "xlsx",
+            vec![job("exp-xlsx")],
+            vec![],
+            &std::collections::HashMap::new(),
+            vec![],
+            None,
+        )
+        .is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), before_entries);
+    }
+
+    #[test]
+    fn render_jobs_csv_neutralizes_full_adversarial_formula_matrix_and_preserves_negative_numbers() {
+        // T2-CF18-04
+        let payloads = [
+            ("=HYPERLINK(\"http://x\")", "'=HYPERLINK(\"\"http://x\"\")"),
+            ("+SUM(A1)", "'+SUM(A1)"),
+            ("-@SUM(1)", "'-@SUM(1)"),
+            ("@IMP", "'@IMP"),
+            ("\t=1", "'\t=1"),
+            ("\r=1", "'=1"),
+        ];
+        let mut records = Vec::new();
+        for (idx, (title, _)) in payloads.iter().enumerate() {
+            let mut rec = job(&format!("adv-{idx}"));
+            rec.title = (*title).to_string();
+            rec.notes = Some(format!("quote \"inside\" {title}"));
+            rec.salary = "-12.5".to_string();
+            records.push(rec);
+        }
+        let items = build_job_list_items(records, vec![]);
+        let csv = super::render_jobs_csv(&items, &std::collections::HashMap::new());
+        assert!(csv.starts_with('\u{FEFF}'));
+        for (_, expected_cell_fragment) in payloads {
+            assert!(
+                csv.contains(expected_cell_fragment),
+                "missing escaped fragment {expected_cell_fragment} in CSV:\n{csv}"
+            );
+        }
+        // Pure negative decimal must NOT be prefixed with apostrophe
+        assert!(csv.contains(",-12.5,"));
+        assert!(!csv.contains(",'-12.5,"));
+        // Embedded double quotes doubled
+        assert!(csv.contains("quote \"\"inside\"\""));
+    }
+
+    #[test]
+    fn blacklist_merge_skips_empty_and_preserves_short_region_bank_names() {
+        // T2-CF11-03
+        let mut j_empty = job("j-empty");
+        j_empty.company_name = "".into();
+        let mut j_bank = job("j-bank");
+        j_bank.company_name = "北京银行".into();
+        let mut j_branch = job("j-branch");
+        j_branch.company_name = "字节跳动（北京）".into();
+
+        let mut blacklist = Vec::new();
+        let added = super::merge_companies_into_blacklist(
+            &mut blacklist,
+            &[j_empty, j_bank, j_branch],
+            &["j-empty".into(), "j-bank".into(), "j-branch".into()],
+        );
+        assert_eq!(added, 2);
+        assert_eq!(blacklist, vec!["北京银行", "字节跳动（北京）"]);
+
+        // Adding another branch of 字节跳动 deduplicates to 0
+        let mut j_branch_sh = job("j-branch-sh");
+        j_branch_sh.company_name = "北京字节跳动科技有限公司".into();
+        assert_eq!(
+            super::merge_companies_into_blacklist(
+                &mut blacklist,
+                &[j_branch_sh],
+                &["j-branch-sh".into()]
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn cascade_delete_and_batch_stage_handle_duplicates_empty_and_missing_ids() {
+        use crate::dao::company_history_dao::CompanyHistoryRecord;
+        use crate::dao::model::{
+            AutoReplyAction, AutoReplyLogRecord, InterviewJobAnalysis, ManualReviewReason,
+            ManualReviewRecord,
+        };
+        use crate::dao::processed_job_dao::ProcessedJobId;
+        use crate::dao::store::JsonStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let jobs_store = JsonStore::<JobDetail>::new(dir.path(), "job_details.json").unwrap();
+        let history_store =
+            JsonStore::<CompanyHistoryRecord>::new(dir.path(), "company_history.json").unwrap();
+        let chats = JsonStore::<ChatMessageRecord>::new(dir.path(), "chat_messages.json").unwrap();
+        let analyses =
+            JsonStore::<InterviewJobAnalysis>::new(dir.path(), "interview_analyses.json").unwrap();
+        let manual_reviews =
+            JsonStore::<ManualReviewRecord>::new(dir.path(), "manual_review.json").unwrap();
+        let auto_reply_logs =
+            JsonStore::<AutoReplyLogRecord>::new(dir.path(), "auto_reply_log.json").unwrap();
+        let processed_jobs =
+            JsonStore::<ProcessedJobId>::new(dir.path(), "processed_job_ids.json").unwrap();
+
+        jobs_store.insert(job("j1")).unwrap();
+        jobs_store.insert(job("j2")).unwrap();
+        jobs_store.insert(job("j3")).unwrap();
+
+        // T2-CF11-02: empty and nonexistent job_ids return Ok(0) with zero mutations
+        assert_eq!(
+            super::batch_update_stage_in_stores(
+                &jobs_store,
+                &history_store,
+                &[],
+                super::JobPipelineStage::Rejected,
+                "2026-12-02 12:00:00",
+                1_760_000_000_000,
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            super::batch_update_stage_in_stores(
+                &jobs_store,
+                &history_store,
+                &["nonexistent".into()],
+                super::JobPipelineStage::Rejected,
+                "2026-12-02 12:00:00",
+                1_760_000_000_000,
+            )
+            .unwrap(),
+            0
+        );
+        assert!(history_store.load_all().unwrap().is_empty());
+
+        // T2-CF11-05: duplicate IDs ["j1", "j1", "j2"] remove each once in child stores
+        for jid in ["j1", "j2", "j3"] {
+            chats.insert(message(jid, 1, true, "hi", 10)).unwrap();
+            analyses
+                .insert(InterviewJobAnalysis {
+                    job_id: jid.into(),
+                    analyzed_at: "2026-12-02 10:00:00".into(),
+                    fit_summary: "ok".into(),
+                    match_score: 80,
+                    strengths: vec![],
+                    risks: vec![],
+                    skill_matrix: vec![],
+                    likely_questions: vec![],
+                    questions_to_ask_interviewer: vec![],
+                    search_summary: String::new(),
+                    search_sources: vec![],
+                    chat_context: String::new(),
+                    raw_response: String::new(),
+                    parse_error: None,
+                    prep_pack: None,
+                })
+                .unwrap();
+            manual_reviews
+                .insert(ManualReviewRecord {
+                    id: ManualReviewRecord::build_id("boss", jid),
+                    platform: "boss".into(),
+                    conversation_id: jid.into(),
+                    job_id: jid.into(),
+                    job_name: "岗位".into(),
+                    company_name: "公司".into(),
+                    reason: ManualReviewReason::RiskKeyword,
+                    detail: "需人工".into(),
+                    last_message: "hi".into(),
+                    created_at: 1,
+                    updated_at: 2,
+                    hit_count: 1,
+                })
+                .unwrap();
+            auto_reply_logs
+                .insert(AutoReplyLogRecord {
+                    id: AutoReplyLogRecord::build_id("boss", jid, 100),
+                    platform: "boss".into(),
+                    conversation_id: jid.into(),
+                    job_id: jid.into(),
+                    action: AutoReplyAction::Reply,
+                    sent_at: 100,
+                    chars: 5,
+                })
+                .unwrap();
+            processed_jobs
+                .insert(ProcessedJobId { id: jid.into() })
+                .unwrap();
+        }
+        let dup_ids = vec!["j1".to_string(), "j1".to_string(), "j2".to_string()];
+        super::cascade_delete_in_child_stores(
+            &dup_ids,
+            &chats,
+            &analyses,
+            &manual_reviews,
+            &auto_reply_logs,
+            &processed_jobs,
+        )
+        .unwrap();
+        assert_eq!(chats.load_all().unwrap().len(), 1);
+        assert_eq!(analyses.load_all().unwrap().len(), 1);
+        assert_eq!(manual_reviews.load_all().unwrap().len(), 1);
+        assert_eq!(auto_reply_logs.load_all().unwrap().len(), 1);
+        assert_eq!(processed_jobs.load_all().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn archive_stale_protects_interview_rounds_and_clamps_stale_days() {
+        use crate::dao::model::InterviewRound;
+        use crate::dao::store::JsonStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let jobs_store = JsonStore::<JobDetail>::new(dir.path(), "job_details.json").unwrap();
+        let now = super::parse_local_datetime("2026-12-02 15:00:00").unwrap();
+
+        // T1-CF11-05: job with non-empty interview_rounds must NOT be archived even if stale
+        let mut with_rounds = job("stale-with-rounds");
+        with_rounds.created_at = "2026-11-01 09:00:00".into();
+        with_rounds.updated_at = "2026-11-01 09:00:00".into();
+        with_rounds.interview_rounds = vec![InterviewRound {
+            id: "r1".into(),
+            round_name: "一面".into(),
+            outcome: Some("scheduled".into()),
+            ..Default::default()
+        }];
+
+        // Created today (2h ago) -> protected when stale_days = Some(0) (clamped to 1 day)
+        let mut today_job = job("today-job");
+        today_job.created_at = "2026-12-02 13:00:00".into();
+        today_job.updated_at = "2026-12-02 13:00:00".into();
+
+        // Created 2 days ago -> archived when stale_days = Some(0) (clamped to 1 day)
+        let mut two_days_ago = job("two-days-ago");
+        two_days_ago.created_at = "2026-11-30 10:00:00".into();
+        two_days_ago.updated_at = "2026-11-30 10:00:00".into();
+
+        // Created 400 days ago -> archived even when stale_days = Some(9999) (clamped to 365 days)
+        let mut very_old = job("very-old-400d");
+        very_old.created_at = "2025-10-20 10:00:00".into();
+        very_old.updated_at = "2025-10-20 10:00:00".into();
+
+        jobs_store.insert(with_rounds).unwrap();
+        jobs_store.insert(today_job).unwrap();
+        jobs_store.insert(two_days_ago).unwrap();
+        jobs_store.insert(very_old).unwrap();
+
+        // T2-CF11-01: Some(9999) clamps to 365 days -> archives only very-old-400d
+        let archived_max = super::archive_stale_in_store(
+            &jobs_store,
+            &[],
+            &std::collections::HashMap::new(),
+            Some(9999),
+            now,
+        )
+        .unwrap();
+        assert_eq!(archived_max, 1);
+        assert_eq!(
+            jobs_store.get_by_id("very-old-400d").unwrap().unwrap().pipeline_stage,
+            Some(super::JobPipelineStage::Archived)
+        );
+        assert_eq!(
+            jobs_store.get_by_id("two-days-ago").unwrap().unwrap().pipeline_stage,
+            None
+        );
+
+        // Some(0) clamps to 1 day -> archives two-days-ago while protecting today-job and stale-with-rounds
+        let archived_min = super::archive_stale_in_store(
+            &jobs_store,
+            &[],
+            &std::collections::HashMap::new(),
+            Some(0),
+            now,
+        )
+        .unwrap();
+        assert_eq!(archived_min, 1);
+        assert_eq!(
+            jobs_store.get_by_id("two-days-ago").unwrap().unwrap().pipeline_stage,
+            Some(super::JobPipelineStage::Archived)
+        );
+        assert_eq!(
+            jobs_store.get_by_id("today-job").unwrap().unwrap().pipeline_stage,
+            None
+        );
+        assert_eq!(
+            jobs_store.get_by_id("stale-with-rounds").unwrap().unwrap().pipeline_stage,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn run_batch_analysis_with_aggregates_partial_failures_and_preserves_success() {
+        // T2-CF11-04
+        use crate::dao::model::InterviewJobAnalysis;
+        use crate::dao::store::JsonStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let jobs_store = JsonStore::<JobDetail>::new(dir.path(), "job_details.json").unwrap();
+        let analyses_store =
+            JsonStore::<InterviewJobAnalysis>::new(dir.path(), "interview_analyses.json").unwrap();
+
+        for id in ["j-ok", "j-timeout", "j-unconfigured"] {
+            jobs_store.insert(job(id)).unwrap();
+        }
+
+        let res = super::run_batch_analysis_with(
+            vec![
+                "j-ok".to_string(),
+                "j-timeout".to_string(),
+                "j-unconfigured".to_string(),
+            ],
+            true,
+            |id| jobs_store.get_by_id(id),
+            |id| analyses_store.get_by_id(id),
+            |candidate| {
+                let analyses = &analyses_store;
+                async move {
+                    match candidate.id.as_str() {
+                        "j-ok" => {
+                            let saved = crate::dao::analysis_dao::upsert_analysis_in(
+                                analyses,
+                                InterviewJobAnalysis {
+                                    job_id: candidate.id,
+                                    analyzed_at: "2026-12-02 15:00:00".into(),
+                                    fit_summary: "核心经验高度匹配".into(),
+                                    match_score: 90,
+                                    strengths: vec!["Rust".into()],
+                                    risks: vec![],
+                                    skill_matrix: vec![],
+                                    likely_questions: vec![],
+                                    questions_to_ask_interviewer: vec![],
+                                    search_summary: String::new(),
+                                    search_sources: vec![],
+                                    chat_context: String::new(),
+                                    raw_response: "{}".into(),
+                                    parse_error: None,
+                                    prep_pack: None,
+                                },
+                            )?;
+                            Ok(saved)
+                        }
+                        "j-timeout" => anyhow::bail!("请求超时"),
+                        _ => anyhow::bail!("请先配置大模型服务"),
+                    }
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(res.analyzed, 1);
+        assert_eq!(res.skipped, 0);
+        assert_eq!(res.failed, 2);
+        assert_eq!(res.failures.len(), 2);
+        assert!(res.failures[0].contains("请求超时"));
+        assert!(res.failures[1].contains("请先配置大模型服务"));
+        let persisted = analyses_store.get_by_id("j-ok").unwrap().unwrap();
+        assert_eq!(persisted.match_score, 90);
+        assert!(analyses_store.get_by_id("j-timeout").unwrap().is_none());
+    }
+
+    #[test]
+    fn resolve_target_round_and_feedback_handle_jd_only_passed_round_and_missing_job() {
+        // T2-CF15-03: JD-only job (0 rounds) -> "一面" & empty prior feedback
+        let jd_only = job("j-jd-only");
+        assert_eq!(super::resolve_target_round(&jd_only, None), "一面");
+        assert!(super::format_prior_rounds_feedback(&jd_only.interview_rounds).is_empty());
+
+        // T1-CF15-02: R1 passed with notes -> "二面" & formatted feedback
+        let mut after_r1 = job("j-after-r1");
+        after_r1.interview_rounds = vec![crate::dao::model::InterviewRound {
+            id: "r1".into(),
+            round_name: "一面".into(),
+            outcome: Some("passed".into()),
+            notes: Some("Redis持久化追问".into()),
+            ..Default::default()
+        }];
+        assert_eq!(super::resolve_target_round(&after_r1, None), "二面");
+        let feedback = super::format_prior_rounds_feedback(&after_r1.interview_rounds);
+        assert!(feedback.contains("Redis持久化追问"));
+
+        // T2-CF15-02: missing job lookup returns Ok(None) cleanly without corrupting store
+        let dir = tempfile::tempdir().unwrap();
+        let jobs_store =
+            crate::dao::store::JsonStore::<JobDetail>::new(dir.path(), "job_details.json").unwrap();
+        assert!(jobs_store.get_by_id("missing:404").unwrap().is_none());
+    }
+
+    #[test]
+    fn overview_handles_empty_db_missing_labels_sort_order_threshold_and_parse_error_exclusion() {
+        let now = super::parse_local_datetime("2026-12-02 15:00:00").unwrap();
+
+        // T2-CF17-01: Empty DB -> zeroed rates, no NaN
+        let empty = super::build_job_search_overview_from(
+            &[],
+            &[],
+            &[],
+            &std::collections::HashMap::new(),
+            30,
+            80,
+            now,
+        );
+        assert_eq!(empty.metrics.total_jobs, 0);
+        assert_eq!(empty.metrics.reply_rate, 0.0);
+        assert_eq!(empty.metrics.interview_rate, 0.0);
+        assert!(!empty.metrics.reply_rate.is_nan());
+        assert!(!empty.metrics.interview_rate.is_nan());
+        assert!(empty.profile_attribution.is_empty());
+        assert!(empty.active_conversations.is_empty());
+
+        // T2-CF17-02 & T1-CF17-04 & T1-CF17-05 & T2-CF17-04 & T3-21
+        let mut j1 = job("j-1");
+        j1.profile_name = None;
+        j1.search_query = None;
+        j1.greet_mode = None;
+        j1.salary = "面议".into();
+        j1.created_at = "2026-12-02 10:00:00".into();
+        j1.updated_at = "2026-12-02 10:00:00".into();
+
+        let mut j2 = job("j-2");
+        j2.platform = "liepin".into();
+        j2.profile_name = Some("Rust".into());
+        j2.search_query = Some("Rust".into());
+        j2.greet_mode = Some("llm".into());
+        j2.salary = "30-40K".into();
+        j2.created_at = "2026-12-02 11:00:00".into();
+        j2.updated_at = "2026-12-02 11:00:00".into();
+
+        let mut j3 = job("j-3");
+        j3.created_at = "2026-12-02 12:00:00".into();
+        j3.updated_at = "2026-12-02 12:00:00".into();
+
+        let t1 = super::parse_local_datetime("2026-12-02 10:05:00")
+            .unwrap()
+            .timestamp_millis();
+        let t2 = super::parse_local_datetime("2026-12-02 11:05:00")
+            .unwrap()
+            .timestamp_millis();
+        let t3 = super::parse_local_datetime("2026-12-02 12:05:00")
+            .unwrap()
+            .timestamp_millis();
+        let messages = vec![
+            message("j-1", 1, false, "hi 1", t1),
+            message("j-2", 2, true, "hi 2", t2),
+            message("j-3", 3, true, "hi 3", t3),
+        ];
+
+        let make_analysis = |id: &str, score: u8, parse_error: Option<&str>| {
+            crate::dao::model::InterviewJobAnalysis {
+                job_id: id.into(),
+                analyzed_at: "2026-12-02 13:00:00".into(),
+                fit_summary: "总结".into(),
+                match_score: score,
+                strengths: vec![],
+                risks: vec![],
+                skill_matrix: vec![],
+                likely_questions: vec![],
+                questions_to_ask_interviewer: vec![],
+                search_summary: String::new(),
+                search_sources: vec![],
+                chat_context: String::new(),
+                raw_response: "{}".into(),
+                parse_error: parse_error.map(str::to_string),
+                prep_pack: None,
+            }
+        };
+
+        let analyses = vec![
+            make_analysis("j-1", 80, None),
+            make_analysis("j-2", 90, None),
+            make_analysis("j-3", 95, Some("bad json")),
+        ];
+
+        let ov85 = super::build_job_search_overview_from(
+            &[j1.clone(), j2.clone(), j3.clone()],
+            &messages,
+            &analyses,
+            &std::collections::HashMap::new(),
+            30,
+            85,
+            now,
+        );
+        // Fallback labels for missing profile/query/greet_mode/negotiable salary
+        assert!(ov85
+            .profile_attribution
+            .iter()
+            .any(|row| row.label == "历史 / 未归属"));
+        assert!(ov85
+            .query_attribution
+            .iter()
+            .any(|row| row.label == "历史 / 未记录"));
+        assert!(ov85
+            .salary_band_attribution
+            .iter()
+            .any(|row| row.label == "其他/面议"));
+        assert!(!ov85.platform_attribution.is_empty());
+        assert!(!ov85.greet_mode_attribution.is_empty());
+
+        // T1-CF17-05: active_conversations sorted newest-first (j-3, j-2, j-1)
+        let conv_ids: Vec<&str> = ov85
+            .active_conversations
+            .iter()
+            .map(|c| c.job_id.as_str())
+            .collect();
+        assert_eq!(conv_ids, vec!["j-3", "j-2", "j-1"]);
+
+        // T1-CF17-04 & T2-CF17-04: j-3 has parse_error: Some("bad json") so excluded from analyzed_jobs & high_match_jobs;
+        // j-2 (90 >= 85) included; j-1 (80 < 85) excluded.
+        assert_eq!(ov85.metrics.high_match_jobs, 1);
+        assert_eq!(ov85.metrics.analyzed_jobs, 2);
+
+        // T3-21: raising threshold to 92 excludes j-2 (90)
+        let ov92 = super::build_job_search_overview_from(
+            &[j1.clone(), j2.clone(), j3.clone()],
+            &messages,
+            &analyses,
+            &std::collections::HashMap::new(),
+            30,
+            92,
+            now,
+        );
+        assert_eq!(ov92.metrics.high_match_jobs, 0);
+
+        // T2-CF17-03: large days (10000) computes without panic or overflow
+        let ov_large = super::build_job_search_overview_from(
+            &[j1, j2, j3],
+            &messages,
+            &analyses,
+            &std::collections::HashMap::new(),
+            10_000,
+            85,
+            now,
+        );
+        assert_eq!(ov_large.metrics.total_jobs, 3);
     }
 }
 
@@ -3677,7 +4281,9 @@ fn build_job_search_overview_from(
         .collect();
     let analyzed_ids: HashSet<&str> = analyses
         .iter()
-        .filter(|analysis| !analysis.fit_summary.trim().is_empty())
+        .filter(|analysis| {
+            analysis.parse_error.is_none() && !analysis.fit_summary.trim().is_empty()
+        })
         .map(|analysis| analysis.job_id.as_str())
         .collect();
 
@@ -5073,6 +5679,67 @@ pub struct BatchAnalysisResult {
     pub failures: Vec<String>,
 }
 
+async fn run_batch_analysis_with<L, A, F, Fut>(
+    job_ids: Vec<String>,
+    skip_analyzed: bool,
+    mut load_job: L,
+    mut load_analysis: A,
+    mut run_analyze: F,
+) -> BatchAnalysisResult
+where
+    L: FnMut(&str) -> anyhow::Result<Option<JobDetail>>,
+    A: FnMut(&str) -> anyhow::Result<Option<InterviewJobAnalysis>>,
+    F: FnMut(JobDetail) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<InterviewJobAnalysis>>,
+{
+    let mut result = BatchAnalysisResult::default();
+    for job_id in job_ids {
+        let job = match load_job(&job_id) {
+            Ok(Some(job)) => job,
+            Ok(None) => {
+                result.failed += 1;
+                result.failures.push(format!("{job_id}：岗位不存在"));
+                continue;
+            }
+            Err(error) => {
+                result.failed += 1;
+                result.failures.push(format!("{job_id}：{error}"));
+                continue;
+            }
+        };
+        if skip_analyzed
+            && matches!(
+                load_analysis(&job_id),
+                Ok(Some(existing)) if existing.parse_error.is_none() && !existing.fit_summary.trim().is_empty()
+            )
+        {
+            result.skipped += 1;
+            continue;
+        }
+        let job_title = job.title.clone();
+        match run_analyze(job).await {
+            Ok(analysis) if analysis.parse_error.is_none() => {
+                result.analyzed += 1;
+                let _ = crate::logger::info(format!(
+                    "已分析岗位「{}」，匹配度 {} 分",
+                    job_title, analysis.match_score
+                ));
+            }
+            Ok(_) => {
+                result.failed += 1;
+                result
+                    .failures
+                    .push(format!("{job_title}：模型输出解析不完整"));
+            }
+            Err(error) => {
+                result.failed += 1;
+                result.failures.push(format!("{job_title}：{error}"));
+            }
+        }
+    }
+    result
+}
+
 /// 批量分析选中的岗位。
 ///
 /// 串行执行：分析是重调用，并发跑既容易触发服务端限流，也会和求职任务抢配额。
@@ -5094,51 +5761,17 @@ pub async fn job_analyze_batch(
         });
     }
     let skip_analyzed = skip_analyzed.unwrap_or(true);
-
-    let mut result = BatchAnalysisResult::default();
-    for job_id in job_ids {
-        let job = match job_detail_dao::get_by_id(&job_id) {
-            Ok(Some(job)) => job,
-            Ok(None) => {
-                result.failed += 1;
-                result.failures.push(format!("{job_id}：岗位不存在"));
-                continue;
-            }
-            Err(error) => {
-                result.failed += 1;
-                result.failures.push(format!("{job_id}：{error}"));
-                continue;
-            }
-        };
-        if skip_analyzed
-            && matches!(
-                analysis_dao::get_by_job_id(&job_id),
-                Ok(Some(existing)) if existing.parse_error.is_none() && !existing.fit_summary.trim().is_empty()
-            )
-        {
-            result.skipped += 1;
-            continue;
-        }
-        match analyze_job(&job, &app_config).await {
-            Ok(analysis) if analysis.parse_error.is_none() => {
-                result.analyzed += 1;
-                let _ = crate::logger::info(format!(
-                    "已分析岗位「{}」，匹配度 {} 分",
-                    job.title, analysis.match_score
-                ));
-            }
-            Ok(_) => {
-                result.failed += 1;
-                result
-                    .failures
-                    .push(format!("{}：模型输出解析不完整", job.title));
-            }
-            Err(error) => {
-                result.failed += 1;
-                result.failures.push(format!("{}：{error}", job.title));
-            }
-        }
-    }
+    let result = run_batch_analysis_with(
+        job_ids,
+        skip_analyzed,
+        |job_id| job_detail_dao::get_by_id(job_id),
+        |job_id| analysis_dao::get_by_job_id(job_id),
+        |job| {
+            let cfg = &app_config;
+            async move { analyze_job(&job, cfg).await }
+        },
+    )
+    .await;
 
     CommandResult::ok(result)
 }

@@ -1,15 +1,28 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
-vi.mock("@tauri-apps/api/core", () => ({
-  invoke: vi.fn(),
-}));
-
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { invoke } from "@tauri-apps/api/core";
+import { Modal, message as antdMessage } from "antd";
+
+vi.mock("@tauri-apps/api/core", async () => (await import("@/test/fakeTauriBackend")).tauriCoreMock);
+
 import { LlmUsagePanel } from "./LlmUsagePanel";
+import {
+  bindFakeTauriBackend,
+  createFakeTauriBackend,
+  type FakeBackendInit,
+  type FakeTauriBackend,
+} from "@/test/fakeTauriBackend";
 import type { LlmUsageSummary } from "@/types/audit";
 
-afterEach(cleanup);
+function setupBackend(init: FakeBackendInit = {}): FakeTauriBackend {
+  return bindFakeTauriBackend(createFakeTauriBackend(init));
+}
+
+afterEach(() => {
+  Modal.destroyAll();
+  antdMessage.destroy();
+  cleanup();
+  vi.restoreAllMocks();
+});
 
 function makeSummary(overrides: Partial<LlmUsageSummary> = {}): LlmUsageSummary {
   return {
@@ -83,31 +96,30 @@ function makeSummary(overrides: Partial<LlmUsageSummary> = {}): LlmUsageSummary 
 
 describe("LlmUsagePanel", () => {
   beforeEach(() => {
-    vi.clearAllMocks();
+    setupBackend();
   });
 
   it("switches ranges (7/30/0) and renders KPI strip plus task and model breakdowns", async () => {
-    vi.mocked(invoke).mockImplementation(async (command, args) => {
-      if (command === "get_llm_usage_summary") {
-        const days = (args as { days?: number })?.days ?? 7;
-        return {
-          success: true,
-          data: makeSummary({
-            days,
-            total_calls: days === 0 ? 180 : days === 30 ? 96 : 42,
-            total_cost_cny: days === 0 ? 15.2 : days === 30 ? 8.1 : 3.45,
-          }),
-          error: null,
-        };
-      }
-      return { success: true, data: null, error: null };
+    const backend = setupBackend();
+    backend.setCommandOverride("get_llm_usage_summary", (args) => {
+      const days = typeof args.days === "number" ? args.days : 7;
+      return {
+        success: true,
+        data: makeSummary({
+          days,
+          total_calls: days === 0 ? 180 : days === 30 ? 96 : 42,
+          total_cost_cny: days === 0 ? 15.2 : days === 30 ? 8.1 : 3.45,
+        }),
+        error: null,
+      };
     });
 
     render(<LlmUsagePanel dailyBudgetCny={5} onDailyBudgetChange={vi.fn()} />);
 
-    await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith("get_llm_usage_summary", { days: 7 }),
-    );
+    await waitFor(() => {
+      const calls = backend.commandCalls("get_llm_usage_summary");
+      expect(calls[0]?.args).toEqual({ days: 7 });
+    });
     expect(await screen.findByText("¥0.85 · 25K tok")).toBeInTheDocument();
     expect(screen.getByText("¥3.45")).toBeInTheDocument();
     expect(screen.getByText("42")).toBeInTheDocument();
@@ -123,38 +135,64 @@ describe("LlmUsagePanel", () => {
     // Switch to 近 30 天
     fireEvent.click(screen.getByText("近 30 天"));
     await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith("get_llm_usage_summary", { days: 30 }),
+      expect(
+        backend
+          .commandCalls("get_llm_usage_summary")
+          .some((c) => (c.args as { days: number }).days === 30),
+      ).toBe(true),
     );
     expect(await screen.findByText("¥8.10")).toBeInTheDocument();
 
     // Switch to 全部 (days: 0)
     fireEvent.click(screen.getByText("全部"));
     await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith("get_llm_usage_summary", { days: 0 }),
+      expect(
+        backend
+          .commandCalls("get_llm_usage_summary")
+          .some((c) => (c.args as { days: number }).days === 0),
+      ).toBe(true),
     );
     expect(await screen.findByText("¥15.20")).toBeInTheDocument();
   });
 
-  it("shows budget alert when budget_exceeded and emits budget edits", async () => {
-    const onDailyBudgetChange = vi.fn();
-    vi.mocked(invoke).mockResolvedValue({
-      success: true,
-      data: makeSummary({
+  it("T1-CF22-04: displays today cost 2.50 against daily_budget_cny 5.00 and per-task token breakdown", async () => {
+    setupBackend({
+      llmUsage: makeSummary({
         today_cost_cny: 2.5,
-        daily_budget_cny: 2.0,
-        budget_exceeded: true,
+        today_tokens: 45_000,
+        daily_budget_cny: 5.0,
+        budget_exceeded: false,
       }),
-      error: null,
+    });
+
+    render(<LlmUsagePanel dailyBudgetCny={5.0} onDailyBudgetChange={vi.fn()} />);
+
+    expect(await screen.findByText("¥2.50 · 45K tok")).toBeInTheDocument();
+    expect(screen.getByText("上限 ¥5.00")).toBeInTheDocument();
+    expect(screen.queryByText("已超每日预算")).not.toBeInTheDocument();
+    expect(screen.getByText("24 次 · 80K tok · ¥1.60")).toBeInTheDocument();
+    expect(screen.getByText("10 次 · 42K tok · ¥1.15")).toBeInTheDocument();
+  });
+
+  it("T2-CF22-02: shows budget alert when today_cost_cny >= daily_budget_cny (1.05 >= 1.00) and emits budget edits", async () => {
+    const onDailyBudgetChange = vi.fn();
+    setupBackend({
+      llmUsage: makeSummary({
+        today_cost_cny: 1.05,
+        daily_budget_cny: 1.0,
+        budget_exceeded: false,
+      }),
     });
 
     render(
       <LlmUsagePanel
-        dailyBudgetCny={2.0}
+        dailyBudgetCny={1.0}
         onDailyBudgetChange={onDailyBudgetChange}
       />,
     );
 
     expect(await screen.findByText("已超每日预算")).toBeInTheDocument();
+    expect(screen.getByText("上限 ¥1.00")).toBeInTheDocument();
 
     const budgetInput = screen.getByLabelText("每日预算");
     fireEvent.change(budgetInput, { target: { value: "10" } });
@@ -162,30 +200,8 @@ describe("LlmUsagePanel", () => {
   });
 
   it("clears llm usage ledger after confirmation", async () => {
-    let cleared = false;
-    vi.mocked(invoke).mockImplementation(async (command) => {
-      if (command === "clear_llm_usage_ledger") {
-        cleared = true;
-        return { success: true, data: null, error: null };
-      }
-      if (command === "get_llm_usage_summary") {
-        return {
-          success: true,
-          data: cleared
-            ? makeSummary({
-                total_calls: 0,
-                total_tokens: 0,
-                total_cost_cny: 0,
-                today_tokens: 0,
-                today_cost_cny: 0,
-                by_task: [],
-                by_model: [],
-              })
-            : makeSummary(),
-          error: null,
-        };
-      }
-      return { success: true, data: null, error: null };
+    const backend = setupBackend({
+      llmUsage: makeSummary(),
     });
 
     render(<LlmUsagePanel />);
@@ -196,7 +212,7 @@ describe("LlmUsagePanel", () => {
     fireEvent.click(screen.getByRole("button", { name: "清 空" }));
 
     await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith("clear_llm_usage_ledger"),
+      expect(backend.commandCalls("clear_llm_usage_ledger")).toHaveLength(1),
     );
     await waitFor(() =>
       expect(screen.getByText("¥0.00 · 0 tok")).toBeInTheDocument(),

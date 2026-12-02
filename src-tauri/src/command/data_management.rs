@@ -1735,4 +1735,52 @@ mod tests {
             .collect();
         assert!(leftover_tmps.is_empty());
     }
+
+    #[test]
+    fn backup_roundtrip_preserves_dry_run_and_notification_toggles() {
+        // T3-27: config.yaml round-trip with dry_run=false, enable_interview_reminder=true, enable_daily_digest=true
+        let src_dir = tempfile::tempdir().unwrap();
+        let src = TempDirDaoOps::new(src_dir.path());
+
+        let mut cfg = crate::config::default_app_config();
+        cfg.replay_config.dry_run = false;
+        cfg.notification_config.enable_interview_reminder = true;
+        cfg.notification_config.enable_daily_digest = true;
+        cfg.notification_config.daily_digest_time = "20:45".to_string();
+        let yaml = serde_yaml::to_string(&cfg).unwrap();
+
+        let archive_dir = tempfile::tempdir().unwrap();
+        let archive_path = archive_dir.path().join("settings_roundtrip.fjbackup");
+        let manifest = export_bundle_with_ops(
+            &src,
+            src_dir.path(),
+            &archive_path.to_string_lossy(),
+            Some(yaml),
+        )
+        .unwrap();
+        assert!(manifest.includes_config);
+
+        let dst_dir = tempfile::tempdir().unwrap();
+        let dst = TempDirDaoOps::new(dst_dir.path());
+        let mut restored_cfg: Option<crate::config::AppRuntimeConfig> = None;
+        let stats = import_bundle_with_ops(
+            &dst,
+            dst_dir.path(),
+            &archive_path.to_string_lossy(),
+            ImportStrategy::Overwrite,
+            true,
+            |imported| {
+                restored_cfg = Some(imported);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(stats.config_imported);
+
+        let restored = restored_cfg.expect("config callback must be invoked");
+        assert!(!restored.replay_config.dry_run);
+        assert!(restored.notification_config.enable_interview_reminder);
+        assert!(restored.notification_config.enable_daily_digest);
+        assert_eq!(restored.notification_config.daily_digest_time, "20:45");
+    }
 }

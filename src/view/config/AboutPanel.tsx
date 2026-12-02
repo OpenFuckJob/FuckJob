@@ -13,7 +13,7 @@ const GITHUB_REPO_URL = "https://github.com/OpenFuckJob/FuckJob";
 
 export function AboutPanel() {
   const [version, setVersion] = useState("");
-  const { checking, update, checkForUpdates } = useUpdater();
+  const { checking, update, error, checkForUpdates } = useUpdater();
   const [messageApi, contextHolder] = message.useMessage();
 
   useEffect(() => {
@@ -28,7 +28,9 @@ export function AboutPanel() {
     ? "正在检查更新…"
     : update
       ? `发现新版本 v${update.version}`
-      : null;
+      : error
+        ? `检查失败 · ${error}`
+        : null;
 
   return (
     <Space direction="vertical" size="large" className="w-full">
@@ -52,7 +54,10 @@ export function AboutPanel() {
                 </span>
               </div>
               {updateStatusText && (
-                <Text className="mt-1 block text-xs text-slate-500">
+                <Text
+                  type={!checking && !update && error ? "danger" : undefined}
+                  className={`mt-1 block text-xs ${!checking && !update && error ? "" : "text-slate-500"}`}
+                >
                   {updateStatusText}
                 </Text>
               )}

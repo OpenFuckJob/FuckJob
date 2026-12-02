@@ -25,9 +25,10 @@ import {
 import { invoke } from "@tauri-apps/api/core";
 import type { CommandResult } from "../../types/command";
 import { commandErrorMessage } from "../../types/command";
-import type {
-  InterviewJobAnalysis,
-  InterviewPrepPack,
+import {
+  hasAnalysisReport,
+  type InterviewJobAnalysis,
+  type InterviewPrepPack,
 } from "../../types/analysis";
 import type { JobDetail } from "../../types/job-detail";
 import { AiFeatureGate } from "@/components/AiFeatureGate";
@@ -234,6 +235,13 @@ const AnalysisReport = ({
   const [messageApi, contextHolder] = message.useMessage();
   const lastConsumedSeqRef = useRef<number>(requestedTab?.seq ?? 0);
   const prevJobIdRef = useRef<string>(job.id);
+  const activeJobIdRef = useRef<string>(job.id);
+  const analysisRef = useRef<InterviewJobAnalysis | null>(null);
+  const loadSeqRef = useRef(0);
+  const analyzeSeqRef = useRef(0);
+  const prepSeqRef = useRef(0);
+
+  activeJobIdRef.current = job.id;
 
   useEffect(() => {
     const jobChanged = prevJobIdRef.current !== job.id;
@@ -247,47 +255,74 @@ const AnalysisReport = ({
   }, [initialTab, job.id, requestedTab]);
 
   const loadAnalysis = useCallback(async (jobId: string, currentJob: JobDetail) => {
+    const seq = ++loadSeqRef.current;
     setAnalysisChecking(true);
     try {
       const result = await invoke<CommandResult<InterviewJobAnalysis>>(
         "analysis_get_by_job_id",
         { jobId },
       );
+      if (activeJobIdRef.current !== jobId || loadSeqRef.current !== seq) {
+        return;
+      }
       if (result.success && result.data) {
+        analysisRef.current = result.data;
         setAnalysis(result.data);
         const existingPack = result.data.prep_pack ?? null;
         setPrepPack(existingPack);
         setTargetRound(inferDefaultTargetRound(currentJob, existingPack));
       } else {
+        analysisRef.current = null;
         setAnalysis(null);
         setPrepPack(null);
         setTargetRound(inferDefaultTargetRound(currentJob, null));
       }
     } catch {
+      if (activeJobIdRef.current !== jobId || loadSeqRef.current !== seq) {
+        return;
+      }
+      analysisRef.current = null;
       setAnalysis(null);
       setPrepPack(null);
       setTargetRound(inferDefaultTargetRound(currentJob, null));
     } finally {
-      setAnalysisChecking(false);
+      if (activeJobIdRef.current === jobId && loadSeqRef.current === seq) {
+        setAnalysisChecking(false);
+      }
     }
   }, []);
 
   useEffect(() => {
+    activeJobIdRef.current = job.id;
+    analyzeSeqRef.current += 1;
+    prepSeqRef.current += 1;
+    analysisRef.current = null;
+    setAnalysis(null);
+    setPrepPack(null);
+    setTargetRound(inferDefaultTargetRound(job, null));
+    setAnalysisLoading(false);
+    setPrepLoading(false);
     void loadAnalysis(job.id, job);
   }, [job.id, loadAnalysis]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleRunAnalyze = useCallback(async () => {
     if (!aiConfigured) return;
+    const targetJobId = job.id;
+    const seq = ++analyzeSeqRef.current;
     setAnalysisLoading(true);
     try {
       const result = await invoke<CommandResult<InterviewJobAnalysis>>(
         "job_analyze",
-        { jobId: job.id },
+        { jobId: targetJobId },
       );
+      if (activeJobIdRef.current !== targetJobId || analyzeSeqRef.current !== seq) {
+        return;
+      }
       if (!result.success || result.data === null) {
         messageApi.error(commandErrorMessage(result.error, "分析失败"));
         return;
       }
+      analysisRef.current = result.data;
       setAnalysis(result.data);
       if (result.data.prep_pack) {
         setPrepPack(result.data.prep_pack);
@@ -299,41 +334,60 @@ const AnalysisReport = ({
         messageApi.success("分析完成");
       }
     } catch (error: unknown) {
+      if (activeJobIdRef.current !== targetJobId || analyzeSeqRef.current !== seq) {
+        return;
+      }
       messageApi.error(
         error instanceof Error ? error.message : "分析失败",
       );
     } finally {
-      setAnalysisLoading(false);
+      if (activeJobIdRef.current === targetJobId && analyzeSeqRef.current === seq) {
+        setAnalysisLoading(false);
+      }
     }
   }, [aiConfigured, job.id, messageApi, onAnalyzed]);
 
   const handleGeneratePrepPack = useCallback(async () => {
     if (!aiConfigured) return;
+    const targetJobId = job.id;
+    const seq = ++prepSeqRef.current;
     setPrepLoading(true);
     try {
       const result = await invoke<CommandResult<InterviewPrepPack>>(
         "job_generate_interview_prep",
-        { jobId: job.id, targetRound },
+        { jobId: targetJobId, targetRound },
       );
+      if (activeJobIdRef.current !== targetJobId || prepSeqRef.current !== seq) {
+        return;
+      }
       if (!result.success || !result.data) {
         messageApi.error(commandErrorMessage(result.error, "生成冲刺包失败"));
         return;
       }
       const nextPack = result.data;
       setPrepPack(nextPack);
-      setAnalysis((prev) => {
-        if (!prev) return prev;
-        const merged = { ...prev, prep_pack: nextPack };
+      const currentAnalysis = analysisRef.current;
+      if (currentAnalysis && currentAnalysis.job_id === targetJobId) {
+        const merged: InterviewJobAnalysis = {
+          ...currentAnalysis,
+          prep_pack: nextPack,
+        };
+        analysisRef.current = merged;
+        setAnalysis(merged);
         onAnalyzed?.(merged);
-        return merged;
-      });
+      }
       messageApi.success("冲刺包已生成");
     } catch (error: unknown) {
+      if (activeJobIdRef.current !== targetJobId || prepSeqRef.current !== seq) {
+        return;
+      }
       messageApi.error(
         error instanceof Error ? error.message : "生成冲刺包失败",
       );
     } finally {
-      setPrepLoading(false);
+      if (activeJobIdRef.current === targetJobId && prepSeqRef.current === seq) {
+        setPrepLoading(false);
+      }
     }
   }, [aiConfigured, job.id, messageApi, onAnalyzed, targetRound]);
 
@@ -349,12 +403,14 @@ const AnalysisReport = ({
     [messageApi],
   );
 
+  const hasReport = hasAnalysisReport(analysis);
+
   const handleCopyHeaderMarkdown = useCallback(async () => {
     if (activeTab === "prep" && prepPack) {
       await handleCopyText(formatPrepPackMarkdown(job, prepPack), "已复制冲刺包 Markdown");
       return;
     }
-    if (analysis) {
+    if (analysis && hasAnalysisReport(analysis)) {
       await handleCopyText(formatAnalysisMarkdown(job, analysis, prepPack), "已复制 Markdown");
       return;
     }
@@ -398,13 +454,13 @@ const AnalysisReport = ({
         loading={analysisLoading}
         onClick={() => void handleRunAnalyze()}
       >
-        {analysis ? "重新分析" : "开始分析"}
+        {hasReport ? "重新分析" : "开始分析"}
       </Button>
     </AiFeatureGate>
   );
 
   const copyMarkdownButton =
-    analysis || prepPack ? (
+    hasReport || prepPack ? (
       <Button
         icon={<CopyOutlined />}
         onClick={() => void handleCopyHeaderMarkdown()}
@@ -473,7 +529,7 @@ const AnalysisReport = ({
             {
               key: "overview",
               label: "分析概览",
-              children: analysis ? (
+              children: hasReport && analysis ? (
                 <OverviewTab
                   a={analysis}
                   onOpenExternalLink={handleOpenExternalLink}
@@ -486,10 +542,10 @@ const AnalysisReport = ({
             },
             {
               key: "skills",
-              label: analysis
+              label: hasReport && analysis
                 ? `技能匹配矩阵 · ${analysis.skill_matrix.length}`
                 : "技能匹配矩阵",
-              children: analysis ? (
+              children: hasReport && analysis ? (
                 <SkillMatrixTab a={analysis} />
               ) : (
                 <Empty description="暂无技能匹配数据" />
@@ -497,10 +553,10 @@ const AnalysisReport = ({
             },
             {
               key: "questions",
-              label: analysis
+              label: hasReport && analysis
                 ? `面试问题预测 · ${analysis.likely_questions.length}`
                 : "面试问题预测",
-              children: analysis ? (
+              children: hasReport && analysis ? (
                 <InterviewQuestionsTab a={analysis} />
               ) : (
                 <Empty description="暂无面试问题预测" />

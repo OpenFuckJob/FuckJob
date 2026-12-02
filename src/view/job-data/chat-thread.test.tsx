@@ -1,15 +1,50 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+vi.mock("@tauri-apps/api/core", async () => {
+  const { tauriCoreMock } = await import("@/test/fakeTauriBackend");
+  return {
+    invoke: vi.fn((cmd: string, args?: unknown) =>
+      tauriCoreMock.invoke(cmd, args as Record<string, unknown>),
+    ),
+    isTauri: () => tauriCoreMock.isTauri(),
+  };
+});
 
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { Modal, message as antdMessage } from "antd";
 import { invoke } from "@tauri-apps/api/core";
+import {
+  bindFakeTauriBackend,
+  createFakeTauriBackend,
+  tauriCoreMock,
+  type FakeBackendInit,
+  type FakeTauriBackend,
+} from "@/test/fakeTauriBackend";
 import ChatThreadModal, { ChatThreadPanel, buildThread, isSystemMessage } from "./ChatThread";
 import { buildBackendFallbackDraft } from "../../lib/follow-up";
-import type { ChatMessageRecord, JobDetail } from "../../types/job-detail";
+import type { ChatMessageRecord, JobDetail, JobListItem } from "../../types/job-detail";
+
+let backend: FakeTauriBackend;
+
+function setupBackend(init: FakeBackendInit = {}): FakeTauriBackend {
+  backend = bindFakeTauriBackend(createFakeTauriBackend(init));
+  vi.mocked(invoke).mockImplementation((cmd, args) =>
+    tauriCoreMock.invoke(cmd, args as Record<string, unknown>),
+  );
+  return backend;
+}
+
+beforeEach(() => {
+  setupBackend();
+});
 
 // vitest 没开 globals，testing-library 的自动清理不会注册
-afterEach(cleanup);
+afterEach(() => {
+  Modal.destroyAll();
+  antdMessage.destroy();
+  cleanup();
+  vi.restoreAllMocks();
+});
 
 const DAY = 86400000;
 const BASE = new Date("2026-08-12T09:00:00").getTime();
@@ -308,5 +343,160 @@ describe("ChatThreadModal", () => {
     // 严格只读：绝不调用任何自动发送命令
     const invokedCommands = vi.mocked(invoke).mock.calls.map(([cmd]) => cmd);
     expect(invokedCommands.some((cmd) => /send|reply/i.test(String(cmd)))).toBe(false);
+  });
+
+  it("T1-CF14-03: draft_followup_result 返回 used_llm: true 与 false 时分别展示「AI 起草」与「本地模板」", async () => {
+    const jobItem: JobListItem = {
+      ...job,
+      id: "boss:draft-badge",
+      source_url: "https://www.zhipin.com/job_detail/draft-badge.html",
+      communication_status: "no_reply",
+      effective_stage: "applied",
+    };
+
+    setupBackend({
+      jobs: [jobItem],
+      configOverrides: {
+        llm_enabled: true,
+        llm_config: {
+          provider: "deepseek",
+          base_url: "https://api.deepseek.com/v1",
+          model: "deepseek-chat",
+          insecure: false,
+        },
+      },
+    });
+    const { unmount } = render(<ChatThreadPanel job={jobItem} inline />);
+
+    fireEvent.click(screen.getByRole("button", { name: "补充亮点" }));
+    await waitFor(() => expect(screen.getByText("AI 起草")).toBeInTheDocument());
+    expect(backend.commandCalls("draft_followup_result")).toHaveLength(1);
+    unmount();
+
+    setupBackend({
+      jobs: [jobItem],
+      configOverrides: { llm_enabled: false, llm_config: null },
+    });
+    render(<ChatThreadPanel job={jobItem} inline />);
+
+    fireEvent.click(screen.getByRole("button", { name: "补充亮点" }));
+    await waitFor(() => expect(screen.getByText("本地模板")).toBeInTheDocument());
+    expect(screen.queryByText("AI 起草")).not.toBeInTheDocument();
+  });
+
+  it("T1-CF14-04 & T1-CF14-05: 复制话术、打开原平台回复（zhipin.com）与复制后 1-click 推进阶段", async () => {
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: writeTextMock },
+      configurable: true,
+    });
+
+    const jobItem: JobListItem = {
+      ...job,
+      id: "boss:copy-open",
+      source_url: "https://www.zhipin.com/job_detail/copy-open.html",
+      communication_status: "replied",
+      effective_stage: "replied",
+      pipeline_stage: "replied",
+    };
+    setupBackend({ jobs: [jobItem] });
+    const onJobUpdated = vi.fn();
+
+    render(<ChatThreadPanel job={jobItem} inline onJobUpdated={onJobUpdated} />);
+
+    // 1. 生成 confirm_interview -> 复制 -> 打开原平台 -> 标记为已约面
+    fireEvent.click(screen.getByRole("button", { name: "确认面试" }));
+    await waitFor(() => expect(screen.getByText("本地模板")).toBeInTheDocument());
+
+    const textarea = screen.getByPlaceholderText("选择上方场景生成话术，或直接输入") as HTMLTextAreaElement;
+    const confirmDraft = textarea.value;
+    expect(confirmDraft.length).toBeGreaterThan(0);
+
+    fireEvent.click(screen.getByRole("button", { name: /复制话术/ }));
+    await waitFor(() => expect(writeTextMock).toHaveBeenCalledWith(confirmDraft));
+
+    fireEvent.click(screen.getByRole("button", { name: /打开原平台回复/ }));
+    await waitFor(() => expect(backend.commandCalls("job_open_source")).toHaveLength(1));
+    expect(backend.state.openedExternalUrls).toEqual([
+      "https://www.zhipin.com/job_detail/copy-open.html",
+    ]);
+
+    fireEvent.click(await screen.findByRole("button", { name: "标记为已约面" }));
+    await waitFor(() => expect(backend.commandCalls("job_update_crm")).toHaveLength(1));
+    expect(backend.state.jobs[0]?.pipeline_stage).toBe("interview_scheduled");
+    expect(onJobUpdated).toHaveBeenCalledWith(
+      expect.objectContaining({ pipeline_stage: "interview_scheduled" }),
+    );
+
+    // 2. 切换至 polite_decline -> 复制 -> 标记为已婉拒
+    fireEvent.click(screen.getByRole("button", { name: "礼貌婉拒" }));
+    await waitFor(() => expect(textarea.value).not.toBe(confirmDraft));
+    fireEvent.click(screen.getByRole("button", { name: /复制话术/ }));
+
+    fireEvent.click(await screen.findByRole("button", { name: "标记为已婉拒" }));
+    await waitFor(() => expect(backend.commandCalls("job_update_crm")).toHaveLength(2));
+    expect(backend.state.jobs[0]?.pipeline_stage).toBe("rejected");
+  });
+
+  it("T2-CF14-01 & T2-CF14-02: 手工编辑触发覆盖保护（取消保留/确认覆盖），遍历全部 4 种话术+复制+打开原平台+阶段同步，callLog 零自动发送/RPA", async () => {
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: writeTextMock },
+      configurable: true,
+    });
+
+    const jobItem: JobListItem = {
+      ...job,
+      id: "boss:readonly-all",
+      source_url: "https://www.zhipin.com/job_detail/readonly-all.html",
+      communication_status: "replied",
+      effective_stage: "replied",
+      pipeline_stage: "replied",
+    };
+    setupBackend({ jobs: [jobItem] });
+
+    render(<ChatThreadPanel job={jobItem} inline />);
+
+    // 生成补充亮点并手工编辑「自定义补充」
+    fireEvent.click(screen.getByRole("button", { name: "补充亮点" }));
+    await waitFor(() => expect(screen.getByText("本地模板")).toBeInTheDocument());
+
+    const textarea = screen.getByPlaceholderText("选择上方场景生成话术，或直接输入") as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "自定义补充" } });
+
+    // 点击「礼貌跟进」-> 触发覆盖保护 -> 取消（「保留编辑」）保留「自定义补充」
+    fireEvent.click(screen.getByRole("button", { name: "礼貌跟进" }));
+    expect(screen.getByRole("button", { name: "确认覆盖" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "保留编辑" }));
+    expect(textarea.value).toBe("自定义补充");
+
+    // 再次点击「礼貌跟进」-> 点击「确认覆盖」替换草稿
+    fireEvent.click(screen.getByRole("button", { name: "礼貌跟进" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认覆盖" }));
+    await waitFor(() => expect(textarea.value).not.toBe("自定义补充"));
+
+    // 遍历确认面试 + 复制 + 打开原平台 + 标记为已约面 + 礼貌婉拒
+    fireEvent.click(screen.getByRole("button", { name: "确认面试" }));
+    await waitFor(() => expect(backend.commandCalls("draft_followup_result")).toHaveLength(3));
+    fireEvent.click(screen.getByRole("button", { name: /复制话术/ }));
+    fireEvent.click(screen.getByRole("button", { name: /打开原平台回复/ }));
+    await waitFor(() => expect(backend.commandCalls("job_open_source")).toHaveLength(1));
+    fireEvent.click(await screen.findByRole("button", { name: "标记为已约面" }));
+    await waitFor(() => expect(backend.commandCalls("job_update_crm")).toHaveLength(1));
+
+    fireEvent.click(screen.getByRole("button", { name: "礼貌婉拒" }));
+    await waitFor(() => expect(backend.commandCalls("draft_followup_result")).toHaveLength(4));
+
+    const commands = backend.callLog.map((entry) => entry.command);
+    const allowed = new Set([
+      "chat_messages_by_job",
+      "draft_followup_result",
+      "job_open_source",
+      "job_update_crm",
+    ]);
+    for (const cmd of commands) {
+      expect(allowed.has(cmd)).toBe(true);
+    }
+    expect(commands).not.toContain("start_job_task");
   });
 });

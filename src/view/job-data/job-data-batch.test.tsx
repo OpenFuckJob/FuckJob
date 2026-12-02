@@ -1,25 +1,55 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("@tauri-apps/api/core", () => ({
-  invoke: vi.fn(),
-  isTauri: () => false,
-}));
+vi.mock("@tauri-apps/api/core", async () => {
+  const { tauriCoreMock } = await import("@/test/fakeTauriBackend");
+  return {
+    invoke: vi.fn((cmd: string, args?: unknown) =>
+      tauriCoreMock.invoke(cmd, args as Record<string, unknown>),
+    ),
+    isTauri: () => tauriCoreMock.isTauri(),
+  };
+});
 
-vi.mock("@tauri-apps/api/event", () => ({
-  listen: vi.fn(() => Promise.resolve(() => {})),
-}));
+vi.mock("@tauri-apps/api/event", async () => {
+  const { tauriEventMock } = await import("@/test/fakeTauriBackend");
+  return tauriEventMock;
+});
 
-vi.mock("@tauri-apps/plugin-dialog", () => ({
-  save: vi.fn(),
-}));
+vi.mock("@tauri-apps/plugin-dialog", async () => {
+  const { tauriDialogMock } = await import("@/test/fakeTauriBackend");
+  return tauriDialogMock;
+});
 
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { Modal, message as antdMessage } from "antd";
 import { invoke } from "@tauri-apps/api/core";
+import {
+  bindFakeTauriBackend,
+  createFakeTauriBackend,
+  tauriCoreMock,
+  type FakeBackendInit,
+  type FakeTauriBackend,
+} from "@/test/fakeTauriBackend";
 import JobDataPage, { parseSalaryMonthlyK } from "./index";
 import type { JobListItem } from "../../types/job-detail";
 import type { InterviewJobAnalysis } from "../../types/analysis";
 
-afterEach(cleanup);
+let backend: FakeTauriBackend;
+
+function setupBackend(init: FakeBackendInit = {}): FakeTauriBackend {
+  backend = bindFakeTauriBackend(createFakeTauriBackend(init));
+  vi.mocked(invoke).mockImplementation((cmd, args) =>
+    tauriCoreMock.invoke(cmd, args as Record<string, unknown>),
+  );
+  return backend;
+}
+
+afterEach(() => {
+  Modal.destroyAll();
+  antdMessage.destroy();
+  cleanup();
+  vi.restoreAllMocks();
+});
 
 const now = Date.now();
 const HOUR = 3_600_000;
@@ -88,7 +118,7 @@ const sampleAnalyses: InterviewJobAnalysis[] = [
 
 describe("JobDataPage Kanban batch CRM & sorting", () => {
   beforeEach(() => {
-    vi.mocked(invoke).mockReset();
+    setupBackend();
   });
 
   it("支持看板多选批量改阶段、批量归档、批量拉黑公司（刷新配置）以及一键归档 14 天未回复", async () => {
@@ -222,5 +252,82 @@ describe("JobDataPage Kanban batch CRM & sorting", () => {
 
     expect(parseSalaryMonthlyK("40-60K·16薪")).toBeGreaterThan(parseSalaryMonthlyK("20-30K"));
     expect(parseSalaryMonthlyK("薪资面议")).toBe(-1);
+  });
+
+  it("T1-CF11-01: 选中 3 个岗位并批量改阶段为 rejected 调用 job_batch_update_stage 并移动泳道", async () => {
+    const threeJobs: JobListItem[] = [
+      ...sampleJobs,
+      {
+        id: "boss:3",
+        platform: "boss",
+        title: "平台基础架构师",
+        company_name: "丙公司",
+        detail: "",
+        salary: "35-45K",
+        location: "杭州",
+        is_reply: false,
+        is_send_resume: true,
+        created_at: "2026-12-01 07:00:00",
+        resume_sent_at: "2026-12-01 07:05:00",
+        updated_at: "2026-12-01 07:05:00",
+        communication_status: "no_reply",
+        effective_stage: "applied",
+        unread_count: 0,
+      },
+    ];
+    setupBackend({ jobs: threeJobs });
+
+    render(<JobDataPage aiConfigured llmConfigured onConfigureAi={() => {}} />);
+    await waitFor(() => expect(screen.getByText("平台基础架构师")).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole("button", { name: /批量选择/ }));
+    fireEvent.click(screen.getByLabelText("选择 后端研发专家"));
+    fireEvent.click(screen.getByLabelText("选择 AI 系统架构师"));
+    fireEvent.click(screen.getByLabelText("选择 平台基础架构师"));
+
+    expect(screen.getByText("已选 · 3")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /批量改阶段/ }));
+    fireEvent.click(await screen.findByText("已婉拒"));
+
+    await waitFor(() =>
+      expect(backend.commandCalls("job_batch_update_stage")).toHaveLength(1),
+    );
+    expect(backend.commandCalls("job_batch_update_stage")[0]?.args).toEqual({
+      jobIds: expect.arrayContaining(["boss:1", "boss:2", "boss:3"]),
+      stage: "rejected",
+    });
+    expect(backend.state.jobs.every((j) => j.pipeline_stage === "rejected")).toBe(true);
+    await waitFor(() =>
+      expect(screen.getByText("已将 3 条岗位更新为「已婉拒」")).toBeInTheDocument(),
+    );
+  });
+
+  it("T1-CF11-03: 选中 2 个岗位点击「批量分析 · 2」调用 job_analyze_batch 并展示分析/跳过汇总", async () => {
+    setupBackend({
+      jobs: sampleJobs,
+      analyses: { "boss:1": sampleAnalyses[0] },
+    });
+
+    render(<JobDataPage aiConfigured llmConfigured onConfigureAi={() => {}} />);
+    await waitFor(() => expect(screen.getByText("后端研发专家")).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole("button", { name: /批量选择/ }));
+    fireEvent.click(screen.getByLabelText("选择 后端研发专家"));
+    fireEvent.click(screen.getByLabelText("选择 AI 系统架构师"));
+
+    const batchAnalyzeBtn = screen.getByRole("button", { name: /批量分析 · 2/ });
+    fireEvent.click(batchAnalyzeBtn);
+
+    await waitFor(() =>
+      expect(backend.commandCalls("job_analyze_batch")).toHaveLength(1),
+    );
+    expect(backend.commandCalls("job_analyze_batch")[0]?.args).toEqual({
+      jobIds: expect.arrayContaining(["boss:1", "boss:2"]),
+      skipAnalyzed: true,
+    });
+    await waitFor(() =>
+      expect(screen.getByText("已分析 1 个 · 跳过 1 个")).toBeInTheDocument(),
+    );
   });
 });

@@ -144,18 +144,36 @@ pub fn setup_tray(app: &App) -> tauri::Result<()> {
     Ok(())
 }
 
-/// 关闭主窗口时是否隐藏到系统托盘（退出中不拦截；任务运行中或开启 close_to_tray 时隐藏）。
-pub fn should_hide_on_close(app_handle: &AppHandle) -> bool {
-    if is_quitting() {
+fn should_hide_on_close_state(
+    quitting: bool,
+    has_active_tasks: bool,
+    close_to_tray: Option<bool>,
+) -> bool {
+    if quitting {
         return false;
     }
+    has_active_tasks || close_to_tray.unwrap_or(true)
+}
+
+#[cfg(test)]
+fn should_hide_window_on_close_state(
+    window_label: &str,
+    quitting: bool,
+    has_active_tasks: bool,
+    close_to_tray: Option<bool>,
+) -> bool {
+    window_label == "main" && should_hide_on_close_state(quitting, has_active_tasks, close_to_tray)
+}
+
+/// 关闭主窗口时是否隐藏到系统托盘（退出中不拦截；任务运行中或开启 close_to_tray 时隐藏）。
+pub fn should_hide_on_close(app_handle: &AppHandle) -> bool {
+    let quitting = is_quitting();
     let overview = crate::task::JOB_TASK_MANAGER.overview();
-    if overview.running_count > 0 || overview.queued_count > 0 {
-        return true;
-    }
-    crate::config::load_app_config_inner(app_handle.clone())
-        .map(|cfg| cfg.close_to_tray)
-        .unwrap_or(true)
+    let has_active_tasks = overview.running_count > 0 || overview.queued_count > 0;
+    let close_to_tray = crate::config::load_app_config_inner(app_handle.clone())
+        .ok()
+        .map(|cfg| cfg.close_to_tray);
+    should_hide_on_close_state(quitting, has_active_tasks, close_to_tray)
 }
 
 fn format_tray_texts(
@@ -342,5 +360,29 @@ mod tests {
             Duration::from_millis(10),
             || 1,
         ));
+    }
+
+    #[test]
+    fn should_hide_on_close_state_respects_quitting_active_tasks_config_and_window_label() {
+        // T1-CF02-01: not quitting + close_to_tray Some(true)/None or active tasks -> true
+        assert!(should_hide_on_close_state(false, false, Some(true)));
+        assert!(should_hide_on_close_state(false, false, None));
+        assert!(should_hide_on_close_state(false, true, Some(false)));
+        assert!(!should_hide_on_close_state(false, false, Some(false)));
+        assert!(!should_hide_on_close_state(true, true, Some(true)));
+        assert!(!should_hide_on_close_state(true, false, None));
+
+        // T2-CF02-04: secondary windows (!= "main") never intercept close
+        assert!(should_hide_window_on_close_state("main", false, false, Some(true)));
+        assert!(!should_hide_window_on_close_state("settings", false, true, Some(true)));
+        assert!(!should_hide_window_on_close_state("main", true, true, Some(true)));
+    }
+
+    #[test]
+    fn tray_status_single_platform_running_with_unread_formats_exact_counts() {
+        // T1-CF02-02: (1, 0, 12, 1, 40, 4) -> includes "12/40" and "4 未读" with `·`
+        let (status, title) = format_tray_texts(1, 0, 12, 1, 40, 4);
+        assert_eq!(status, "运行中 · 今日已投 12/40 · 4 未读");
+        assert_eq!(title, "12/40 · 4 未读");
     }
 }

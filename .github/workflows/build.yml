@@ -24,11 +24,11 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Run frontend tests
-        run: pnpm test:run
-
       - name: Build frontend
         run: pnpm build
+
+      - name: Run frontend tests
+        run: pnpm test:run
 
       - name: Check runtime network boundary
         run: pnpm check:network
@@ -36,27 +36,17 @@ jobs:
       - name: Run Node script tests
         run: node --test scripts/*.node-test.mjs
 
-      - name: Check tracked embedded prompts
-        run: |
-          node -e '
-            const fs = require("node:fs");
-            const { execFileSync } = require("node:child_process");
-            const mod = fs.readFileSync("src-tauri/src/agent/prompts/mod.rs", "utf8");
-            const refs = [...mod.matchAll(/include_str!\("([^"]+\.md)"\)/g)].map((m) => `src-tauri/src/agent/prompts/${m[1]}`);
-            if (refs.length === 0) throw new Error("No include_str!(\"*.md\") prompts found in mod.rs");
-            const tracked = new Set(
-              execFileSync("git", ["ls-files", "--", "src-tauri/src/agent/prompts"], { encoding: "utf8" })
-                .split(/\r?\n/)
-                .map((s) => s.trim())
-                .filter(Boolean)
-            );
-            const untracked = refs.filter((p) => !tracked.has(p));
-            if (untracked.length > 0) {
-              console.error("Untracked embedded prompts (use git add -f):", untracked);
-              process.exit(1);
-            }
-            console.log(`Tracked embedded prompts OK (${refs.length} checked).`);
-          '
+      - name: Check Clean UI copy compliance
+        run: node scripts/check-clean-ui-copy.mjs
+
+      - name: Check tracked embedded prompts and assets
+        run: node scripts/check-tracked-prompts.mjs
+
+      - name: Check read-only silent follow-up invariant
+        run: node scripts/check-readonly-followup.mjs
+
+      - name: Check release version pin
+        run: node scripts/check-release-version.mjs v0.2.1
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable

@@ -528,8 +528,11 @@ pub fn read_log_file(lines: Option<usize>) -> CommandResult<String> {
 mod tests {
     use super::*;
 
+    static SYNC_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn sync_guard_enforces_single_flight_and_releases_on_drop() {
+        let _lock = SYNC_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let boss_guard = try_acquire_sync_guard(PlatformKind::Boss).expect("first boss sync ok");
         assert!(try_acquire_sync_guard(PlatformKind::Boss).is_err());
 
@@ -543,6 +546,55 @@ mod tests {
 
         drop(liepin_guard);
         assert!(try_acquire_sync_guard(PlatformKind::Liepin).is_ok());
+    }
+
+    #[test]
+    fn sync_guard_rejects_job51_and_unknown_platform_string_fails_parse() {
+        let _lock = SYNC_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        // T2-CF07-03
+        let err = match try_acquire_sync_guard(PlatformKind::Job51) {
+            Ok(_) => panic!("51job sync guard must reject"),
+            Err(err) => err,
+        };
+        assert_eq!(err, "前程无忧暂不支持聊天状态同步");
+
+        // T2-CF12-01
+        assert!(serde_json::from_str::<PlatformKind>("\"unknown\"").is_err());
+    }
+
+    #[test]
+    fn sync_guard_releases_on_panic_unwind() {
+        let _lock = SYNC_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        // T2-CF12-02
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = try_acquire_sync_guard(PlatformKind::Boss).expect("acquire before panic");
+            assert!(try_acquire_sync_guard(PlatformKind::Boss).is_err());
+            panic!("simulated sync panic");
+        }));
+        assert!(panicked.is_err());
+        assert!(!SYNC_BOSS_RUNNING.load(Ordering::SeqCst));
+        let reacquired = try_acquire_sync_guard(PlatformKind::Boss);
+        assert!(reacquired.is_ok());
+    }
+
+    #[test]
+    fn sync_status_summary_projects_unread_and_interview_counts() {
+        // T1-CF12-01
+        let summary = SyncStatusSummary {
+            platforms: vec!["boss".to_string()],
+            scanned: 10,
+            updated: 3,
+            unread_total: 2,
+            interview_detected: 1,
+            warnings: Vec::new(),
+            synced_at: "2026-12-02 10:00:00".to_string(),
+        };
+        let value = serde_json::to_value(&summary).unwrap();
+        assert_eq!(value["platforms"], serde_json::json!(["boss"]));
+        assert_eq!(value["unread_total"], 2);
+        assert_eq!(value["interview_detected"], 1);
+        assert_eq!(value["scanned"], 10);
+        assert_eq!(value["updated"], 3);
     }
 
     #[test]

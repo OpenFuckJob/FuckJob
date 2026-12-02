@@ -1,11 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { Modal, message as antdMessage } from "antd";
 
-vi.mock("@tauri-apps/api/core", () => ({
-  invoke: vi.fn(),
-}));
+vi.mock("@tauri-apps/api/core", async () => (await import("@/test/fakeTauriBackend")).tauriCoreMock);
+vi.mock("@tauri-apps/api/event", async () => (await import("@/test/fakeTauriBackend")).tauriEventMock);
 
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { invoke } from "@tauri-apps/api/core";
+import {
+  bindFakeTauriBackend,
+  createFakeTauriBackend,
+  type FakeBackendInit,
+  type FakeTauriBackend,
+} from "@/test/fakeTauriBackend";
 import WorkspacePage, {
   buildProgressSkipChips,
   describePendingReview,
@@ -32,11 +37,21 @@ import WorkspacePage, {
   sortTasksForQueue,
   sortTasksNewestFirst,
 } from ".";
-import type { AppRuntimeConfig } from "../../types/app-config";
+import { DEFAULT_PERIODIC_DELIVERY_CONFIG, type AppRuntimeConfig } from "../../types/app-config";
 import type { JobListItem } from "../../types/job-detail";
 import type { JobTaskInfo, JobTaskState, PlatformKind } from "../../types/rpa";
 
-afterEach(cleanup);
+function setupBackend(init: FakeBackendInit = {}): FakeTauriBackend {
+  return bindFakeTauriBackend(createFakeTauriBackend(init));
+}
+
+afterEach(() => {
+  Modal.destroyAll();
+  antdMessage.destroy();
+  cleanup();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
 
 function task(
   taskId: string,
@@ -57,15 +72,19 @@ function task(
 }
 
 describe("workspace task API", () => {
-  beforeEach(() => vi.clearAllMocks());
+  beforeEach(() => {
+    setupBackend();
+  });
 
   it("passes the selected task id when stopping a task", async () => {
-    vi.mocked(invoke).mockResolvedValue({ success: true, data: null, error: null });
+    const backend = setupBackend({
+      tasks: [task("liepin-task-42", "liepin", "running", "2026-08-13T12:00:00Z")],
+    });
 
     await requestStopJobTask("liepin-task-42");
 
-    expect(invoke).toHaveBeenCalledOnce();
-    expect(invoke).toHaveBeenCalledWith("stop_job_task", {
+    expect(backend.commandCalls("stop_job_task")).toHaveLength(1);
+    expect(backend.commandCalls("stop_job_task")[0].args).toEqual({
       taskId: "liepin-task-42",
     });
   });
@@ -377,14 +396,19 @@ function createWorkspaceConfig(multiProfile = false): AppRuntimeConfig {
 }
 
 describe("paused_for_auth, quota status, and periodic profile rotation", () => {
-  beforeEach(() => vi.clearAllMocks());
+  beforeEach(() => {
+    setupBackend();
+  });
 
   it("invokes resume_auth_paused_task with taskId", async () => {
-    vi.mocked(invoke).mockResolvedValue({ success: true, data: null, error: null });
+    const backend = setupBackend({
+      tasks: [task("boss-paused-1", "boss", "paused_for_auth", "2026-08-13T12:00:00Z")],
+    });
 
     await requestResumeAuthPausedTask("boss-paused-1");
 
-    expect(invoke).toHaveBeenCalledWith("resume_auth_paused_task", {
+    expect(backend.commandCalls("resume_auth_paused_task")).toHaveLength(1);
+    expect(backend.commandCalls("resume_auth_paused_task")[0].args).toEqual({
       taskId: "boss-paused-1",
     });
   });
@@ -471,88 +495,32 @@ describe("paused_for_auth, quota status, and periodic profile rotation", () => {
       profile_name: "前端主力",
     };
 
-    vi.mocked(invoke).mockImplementation(async (command) => {
-      if (command === "job_list_with_status") {
-        return { success: true, data: [], error: null };
-      }
-      if (command === "job_today_greet_counts") {
-        return { success: true, data: { boss: 50, liepin: 0, job51: 0 }, error: null };
-      }
-      if (command === "job_sync_status") {
-        return {
-          success: true,
-          data: [
-            {
-              platform: "boss",
-              watermark_ms: 0,
-              last_scanned: 0,
-              last_updated: 0,
-              last_unread_total: 0,
-              daily_cap_hit_date: today,
-              cooldown_until_ms: null,
-            },
-          ],
-          error: null,
-        };
-      }
-      if (command === "get_job_task_status") {
-        return {
-          success: true,
-          data: {
-            tasks: [pausedTask],
-            running_count: 0,
-            queued_count: 0,
-            max_parallel_tasks: 3,
-          },
-          error: null,
-        };
-      }
-      if (command === "check_env") {
-        return {
-          success: true,
-          data: {
-            platform: "boss",
-            current_step: "platform_login",
-            status: "login_required",
-            qr_code_base64: null,
-            message: "请扫码登录",
-          },
-          error: null,
-        };
-      }
-      if (command === "resume_auth_paused_task") {
-        return { success: true, data: { ...pausedTask, status: "running" }, error: null };
-      }
-      if (command === "clear_platform_guard_state") {
-        return {
-          success: true,
-          data: {
-            platform: "boss",
-            watermark_ms: 0,
-            last_scanned: 0,
-            last_updated: 0,
-            last_unread_total: 0,
-            daily_cap_hit_date: null,
-            cooldown_until_ms: null,
-          },
-          error: null,
-        };
-      }
-      if (command === "get_readiness_report") {
-        return {
-          success: true,
-          data: { ready: true, platform: "boss", mode: "periodic_job_hunting", items: [], summary: [] },
-          error: null,
-        };
-      }
-      if (command === "start_job_task") {
-        return {
-          success: true,
-          data: { ...pausedTask, task_id: "boss-new-1", status: "queued" },
-          error: null,
-        };
-      }
-      return { success: true, data: null, error: null };
+    const backend = setupBackend({
+      todayGreetCounts: { boss: 50, liepin: 0, job51: 0 },
+      syncMeta: [
+        {
+          platform: "boss",
+          watermark_ms: 0,
+          last_scanned: 0,
+          last_updated: 0,
+          last_unread_total: 0,
+          daily_cap_hit_date: today,
+          cooldown_until_ms: null,
+        },
+      ],
+      tasks: [pausedTask],
+      envCheckByPlatform: {
+        boss: {
+          platform: "boss",
+          current_step: "platform_login",
+          status: "login_required",
+          qr_code_base64: null,
+          message: "请扫码登录",
+        },
+      },
+      readinessByPlatform: {
+        boss: { ready: true, platform: "boss", mode: "periodic_job_hunting", items: [], summary: [] },
+      },
     });
 
     render(<WorkspacePage config={createWorkspaceConfig(true)} pendingReviewCount={0} />);
@@ -564,7 +532,9 @@ describe("paused_for_auth, quota status, and periodic profile rotation", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "解除限制" }));
     await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith("clear_platform_guard_state", { platform: "boss" }),
+      expect(backend.commandCalls("clear_platform_guard_state")[0]?.args).toEqual({
+        platform: "boss",
+      }),
     );
 
     // PausedForAuth turns Hero CTA directly into 「已扫码，继续运行」 alongside the task card action
@@ -573,13 +543,17 @@ describe("paused_for_auth, quota status, and periodic profile rotation", () => {
     expect(screen.queryByRole("button", { name: /开始 BOSS/ })).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "重新扫码" }));
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith("check_env", { platform: "boss" }));
+    await waitFor(() =>
+      expect(backend.commandCalls("check_env")[0]?.args).toEqual({ platform: "boss" }),
+    );
 
     const resumeButtons = screen.getAllByRole("button", { name: "已扫码，继续运行" });
     expect(resumeButtons.length).toBeGreaterThanOrEqual(2);
     fireEvent.click(resumeButtons[0]);
     await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith("resume_auth_paused_task", { taskId: "boss-auth-1" }),
+      expect(backend.commandCalls("resume_auth_paused_task")[0]?.args).toEqual({
+        taskId: "boss-auth-1",
+      }),
     );
 
     // Open periodic modal and verify multi-profile rotation selector submits profile_ids
@@ -588,8 +562,7 @@ describe("paused_for_auth, quota status, and periodic profile rotation", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "立即开始" }));
     await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith(
-        "start_job_task",
+      expect(backend.commandCalls("start_job_task")[0]?.args).toEqual(
         expect.objectContaining({
           platform: "boss",
           mode: "periodic_job_hunting",
@@ -880,97 +853,51 @@ describe("workspace ergonomics, telemetry, and 1-click launch", () => {
       },
     };
 
-    vi.mocked(invoke).mockImplementation(async (command) => {
-      if (command === "job_list_with_status") {
-        return {
-          success: true,
-          data: [
-            sampleJob({
-              id: "boss:iv",
-              platform: "boss",
-              is_reply: true,
-              communication_status: "interview_invited",
-              interview_at: tomorrowStr,
-            }),
-          ],
-          error: null,
-        };
-      }
-      if (command === "job_today_greet_counts") {
-        return { success: true, data: { boss: 18, liepin: 0, job51: 0 }, error: null };
-      }
-      if (command === "job_sync_status") {
-        return { success: true, data: [], error: null };
-      }
-      if (command === "get_job_task_status") {
-        return {
-          success: true,
-          data: {
-            tasks: [runningTask],
-            running_count: 1,
-            queued_count: 0,
-            max_parallel_tasks: 3,
-          },
-          error: null,
-        };
-      }
-      if (command === "get_readiness_report") {
-        return {
-          success: true,
-          data: { ready: true, platform: "boss", mode: "job_hunting", items: [], summary: [] },
-          error: null,
-        };
-      }
-      if (command === "start_job_task") {
-        return {
-          success: true,
-          data: { ...runningTask, task_id: "boss-quick-1" },
-          error: null,
-        };
-      }
-      if (command === "list_decision_audit") {
-        return {
-          success: true,
-          data: [
-            {
-              id: "audit-salary-1",
-              job_id: "boss:skip-1",
-              platform: "boss",
-              title: "初级前端开发",
-              company_name: "低薪示例",
-              salary: "8-12K",
-              outcome: "skipped",
-              category: "salary",
-              reason: "薪资低于设定下限",
-              matched_rule: "min_salary_k:20",
-              created_at: Date.now() - 60_000,
-            },
-          ],
-          error: null,
-        };
-      }
-      if (command === "get_llm_usage_summary") {
-        return {
-          success: true,
-          data: {
-            days: 7,
-            total_calls: 12,
-            total_prompt_tokens: 20_000,
-            total_completion_tokens: 5_000,
-            total_tokens: 25_000,
-            total_cost_cny: 1.8,
-            today_tokens: 15_000,
-            today_cost_cny: 1.25,
-            daily_budget_cny: 1.0,
-            budget_exceeded: true,
-            daily: [],
-            by_task: [],
-            by_model: [],
-          },
-          error: null,
-        };
-      }
-      return { success: true, data: null, error: null };
+    const backend = setupBackend({
+      jobs: [
+        sampleJob({
+          id: "boss:iv",
+          platform: "boss",
+          is_reply: true,
+          communication_status: "interview_invited",
+          interview_at: tomorrowStr,
+        }),
+      ],
+      todayGreetCounts: { boss: 18, liepin: 0, job51: 0 },
+      tasks: [runningTask],
+      readinessByPlatform: {
+        boss: { ready: true, platform: "boss", mode: "job_hunting", items: [], summary: [] },
+      },
+      decisionAudits: [
+        {
+          id: "audit-salary-1",
+          job_id: "boss:skip-1",
+          platform: "boss",
+          title: "初级前端开发",
+          company_name: "低薪示例",
+          salary: "8-12K",
+          outcome: "skipped",
+          category: "salary",
+          reason: "薪资低于设定下限",
+          matched_rule: "min_salary_k:20",
+          created_at: Date.now() - 60_000,
+        },
+      ],
+      llmUsage: {
+        days: 7,
+        total_calls: 12,
+        total_prompt_tokens: 20_000,
+        total_completion_tokens: 5_000,
+        total_tokens: 25_000,
+        total_cost_cny: 1.8,
+        today_tokens: 15_000,
+        today_cost_cny: 1.25,
+        daily_budget_cny: 1.0,
+        budget_exceeded: true,
+        daily: [],
+        by_task: [],
+        by_model: [],
+      },
     });
 
     render(
@@ -998,11 +925,12 @@ describe("workspace ergonomics, telemetry, and 1-click launch", () => {
     // Clicking a telemetry skip chip opens DecisionAuditDrawer pre-filtered to (task.platform, chip.key)
     fireEvent.click(screen.getByRole("button", { name: "薪资 14" }));
     await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith("list_decision_audit", {
-        platform: "boss",
-        category: "salary",
-        limit: 200,
-      }),
+      expect(
+        backend.commandCalls("list_decision_audit").some((c) => {
+          const a = c.args as Record<string, unknown>;
+          return a.platform === "boss" && a.category === "salary" && a.limit === 200;
+        }),
+      ).toBe(true),
     );
     expect(await screen.findByText("初级前端开发")).toBeInTheDocument();
 
@@ -1014,11 +942,12 @@ describe("workspace ergonomics, telemetry, and 1-click launch", () => {
     // Secondary action bar 「决策记录」 opens the audit drawer anytime
     fireEvent.click(screen.getByRole("button", { name: /决策记录/ }));
     await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith("list_decision_audit", {
-        platform: "boss",
-        category: null,
-        limit: 200,
-      }),
+      expect(
+        backend.commandCalls("list_decision_audit").some((c) => {
+          const a = c.args as Record<string, unknown>;
+          return a.platform === "boss" && a.category === null && a.limit === 200;
+        }),
+      ).toBe(true),
     );
 
     // Clicking reply-rate tile triggers onOpenInsights
@@ -1027,17 +956,21 @@ describe("workspace ergonomics, telemetry, and 1-click launch", () => {
 
     // 1-Click primary launch fires start_job_task directly when readiness is ready
     await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith(
-        "get_readiness_report",
-        expect.objectContaining({ platform: "boss", mode: "job_hunting" }),
-      ),
+      expect(
+        backend.commandCalls("get_readiness_report").some((c) => {
+          const a = c.args as Record<string, unknown>;
+          return a.platform === "boss" && a.mode === "job_hunting";
+        }),
+      ).toBe(true),
     );
     fireEvent.click(screen.getByRole("button", { name: /开始 BOSS · 单轮自动投递/ }));
     await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith(
-        "start_job_task",
-        expect.objectContaining({ platform: "boss", mode: "job_hunting" }),
-      ),
+      expect(
+        backend.commandCalls("start_job_task").some((c) => {
+          const a = c.args as Record<string, unknown>;
+          return a.platform === "boss" && a.mode === "job_hunting";
+        }),
+      ).toBe(true),
     );
   });
 
@@ -1045,45 +978,24 @@ describe("workspace ergonomics, telemetry, and 1-click launch", () => {
     const onPlatformChange = vi.fn();
     const onSelectProfile = vi.fn();
 
-    vi.mocked(invoke).mockImplementation(async (command) => {
-      if (command === "job_list_with_status") {
-        return { success: true, data: [], error: null };
-      }
-      if (command === "job_today_greet_counts") {
-        return { success: true, data: { boss: 0, liepin: 0, job51: 0 }, error: null };
-      }
-      if (command === "job_sync_status") {
-        return { success: true, data: [], error: null };
-      }
-      if (command === "get_job_task_status") {
-        return {
-          success: true,
-          data: { tasks: [], running_count: 0, queued_count: 0, max_parallel_tasks: 3 },
-          error: null,
-        };
-      }
-      if (command === "get_readiness_report") {
-        return {
-          success: true,
-          data: {
-            ready: false,
-            platform: "liepin",
-            mode: "job_hunting",
-            items: [
-              {
-                key: "greet",
-                label: "打招呼话术",
-                level: "blocked",
-                message: "请先配置打招呼话术",
-                config_group: "greet",
-              },
-            ],
-            summary: ["请先配置打招呼话术"],
-          },
-          error: null,
-        };
-      }
-      return { success: true, data: null, error: null };
+    const backend = setupBackend({
+      readinessByPlatform: {
+        liepin: {
+          ready: false,
+          platform: "liepin",
+          mode: "job_hunting",
+          items: [
+            {
+              key: "greet",
+              label: "打招呼话术",
+              level: "blocked",
+              message: "请先配置打招呼话术",
+              config_group: "greet",
+            },
+          ],
+          summary: ["请先配置打招呼话术"],
+        },
+      },
     });
 
     render(
@@ -1122,46 +1034,24 @@ describe("workspace ergonomics, telemetry, and 1-click launch", () => {
 
     // Clicking primary launch when not ready opens modal instead of calling start_job_task
     await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith(
-        "get_readiness_report",
-        expect.objectContaining({ platform: "liepin", mode: "job_hunting", profileId: "p2" }),
-      ),
+      expect(
+        backend.commandCalls("get_readiness_report").some((c) => {
+          const a = c.args as Record<string, unknown>;
+          return a.platform === "liepin" && a.mode === "job_hunting" && a.profileId === "p2";
+        }),
+      ).toBe(true),
     );
     fireEvent.click(screen.getByRole("button", { name: /开始 猎聘 · 单轮自动投递/ }));
     await waitFor(() => expect(screen.getByText("启动 猎聘 任务")).toBeInTheDocument());
-    expect(invoke).not.toHaveBeenCalledWith("start_job_task", expect.anything());
+    expect(backend.commandCalls("start_job_task")).toHaveLength(0);
   });
 
   it("refreshes job_sync_status even when externalTasks is provided", async () => {
     const onRefreshExternalTasks = vi.fn().mockResolvedValue(undefined);
-    let syncCalls = 0;
-
-    vi.mocked(invoke).mockImplementation(async (command) => {
-      if (command === "job_list_with_status") {
-        return { success: true, data: [], error: null };
-      }
-      if (command === "job_today_greet_counts") {
-        return { success: true, data: { boss: 0, liepin: 0, job51: 0 }, error: null };
-      }
-      if (command === "job_sync_status") {
-        syncCalls += 1;
-        return { success: true, data: [], error: null };
-      }
-      if (command === "get_readiness_report") {
-        return {
-          success: true,
-          data: { ready: true, platform: "boss", mode: "job_hunting", items: [], summary: [] },
-          error: null,
-        };
-      }
-      if (command === "start_job_task") {
-        return {
-          success: true,
-          data: task("boss-ext-1", "boss", "queued", "2026-12-02T05:00:00Z"),
-          error: null,
-        };
-      }
-      return { success: true, data: null, error: null };
+    const backend = setupBackend({
+      readinessByPlatform: {
+        boss: { ready: true, platform: "boss", mode: "job_hunting", items: [], summary: [] },
+      },
     });
 
     render(
@@ -1173,17 +1063,451 @@ describe("workspace ergonomics, telemetry, and 1-click launch", () => {
       />,
     );
 
-    await waitFor(() => expect(syncCalls).toBe(1));
+    await waitFor(() => expect(backend.commandCalls("job_sync_status")).toHaveLength(1));
     await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith(
-        "get_readiness_report",
-        expect.objectContaining({ platform: "boss", mode: "job_hunting" }),
-      ),
+      expect(
+        backend.commandCalls("get_readiness_report").some((c) => {
+          const a = c.args as Record<string, unknown>;
+          return a.platform === "boss" && a.mode === "job_hunting";
+        }),
+      ).toBe(true),
     );
 
     fireEvent.click(screen.getByRole("button", { name: /开始 BOSS · 单轮自动投递/ }));
 
     await waitFor(() => expect(onRefreshExternalTasks).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(syncCalls).toBeGreaterThanOrEqual(2));
+    await waitFor(() =>
+      expect(backend.commandCalls("job_sync_status").length).toBeGreaterThanOrEqual(2),
+    );
+  });
+});
+
+describe("Layer B: Workspace readiness, modes, controls & log panel", () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+  });
+
+  it("T1-CF06-01 & T1-CF06-02: switches platform tabs updating today KPIs and renders 3 green readiness lamps when ready", async () => {
+    const cfg = createWorkspaceConfig(false);
+    cfg.periodic_delivery_config = {
+      ...DEFAULT_PERIODIC_DELIVERY_CONFIG,
+      max_greets_per_day: 40,
+    };
+    setupBackend({
+      todayGreetCounts: { boss: 18, liepin: 5, job51: 0 },
+      readinessByPlatform: {
+        boss: { ready: true, platform: "boss", mode: "job_hunting", items: [], summary: [] },
+        liepin: { ready: true, platform: "liepin", mode: "job_hunting", items: [], summary: [] },
+      },
+    });
+
+    const { container } = render(
+      <WorkspacePage
+        config={cfg}
+        environmentStates={{
+          boss: {
+            phase: "done",
+            result: {
+              platform: "boss",
+              current_step: "completed",
+              status: "completed",
+              qr_code_base64: null,
+              message: "已登录",
+            },
+            message: "",
+          },
+          liepin: { phase: "idle", result: null, message: "" },
+          "51job": { phase: "idle", result: null, message: "" },
+        }}
+        pendingReviewCount={0}
+      />,
+    );
+
+    await waitFor(() => expect(screen.getByText("18 / 40")).toBeInTheDocument());
+    expect(container.querySelectorAll(".ws-lamp.is-ready")).toHaveLength(3);
+    expect(screen.getByRole("button", { name: /开始 BOSS · 单轮自动投递/ })).not.toBeDisabled();
+
+    fireEvent.click(screen.getByRole("tab", { name: /猎聘/ }));
+    await waitFor(() => expect(screen.getByText("5 / 40")).toBeInTheDocument());
+  });
+
+  it("T1-CF06-03 & T2-CF06-01: surfaces scheduled multi-round interview hint even when interview_at is null and hides past/terminated rounds", async () => {
+    const future = new Date(Date.now() + 2 * 3_600_000);
+    const futureStr = `${formatLocalDateYmd(future)} ${String(future.getHours()).padStart(2, "0")}:${String(future.getMinutes()).padStart(2, "0")}`;
+
+    setupBackend({
+      jobs: [
+        sampleJob({
+          id: "boss:round-live",
+          pipeline_stage: "interview_scheduled",
+          interview_at: null,
+          interview_rounds: [
+            { id: "r1", round_name: "二面", scheduled_at: futureStr, outcome: "scheduled" },
+          ],
+        }),
+      ],
+    });
+
+    const { unmount } = render(
+      <WorkspacePage config={createWorkspaceConfig(false)} pendingReviewCount={0} />,
+    );
+    await waitFor(() => expect(screen.getByText(/下一场 · .* · 二面/)).toBeInTheDocument());
+    unmount();
+
+    setupBackend({
+      jobs: [
+        sampleJob({
+          id: "boss:round-done",
+          pipeline_stage: "interviewing",
+          interview_at: null,
+          interview_rounds: [
+            { id: "r1", round_name: "一面", scheduled_at: "2026-12-01 10:00", outcome: "passed" },
+            { id: "r2", round_name: "二面", scheduled_at: "2026-12-02 10:00", outcome: "rejected" },
+            { id: "r3", round_name: "三面", scheduled_at: "2020-01-01 10:00", outcome: "scheduled" },
+          ],
+        }),
+      ],
+    });
+
+    render(<WorkspacePage config={createWorkspaceConfig(false)} pendingReviewCount={0} />);
+    await waitFor(() => expect(screen.getByText("沟通与进度")).toBeInTheDocument());
+    expect(screen.queryByText(/下一场/)).not.toBeInTheDocument();
+  });
+
+  it("T1-CF06-05: displays reply-rate KPI and pending review tile triggering onOpenManualReview", async () => {
+    const onOpenManualReview = vi.fn();
+    const jobs = Array.from({ length: 10 }, (_, idx) =>
+      sampleJob({
+        id: `boss:j-${idx}`,
+        is_reply: idx < 3,
+        communication_status: idx < 3 ? "replied" : "no_reply",
+      }),
+    );
+    setupBackend({ jobs });
+
+    render(
+      <WorkspacePage
+        config={createWorkspaceConfig(false)}
+        pendingReviewCount={2}
+        onOpenManualReview={onOpenManualReview}
+      />,
+    );
+
+    await waitFor(() => expect(screen.getByText("3 / 10")).toBeInTheDocument());
+    expect(screen.getByText("回复率 30% · 转化复盘")).toBeInTheDocument();
+    expect(screen.getByText("点击查看并接手")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByText("点击查看并接手"));
+    expect(onOpenManualReview).toHaveBeenCalledTimes(1);
+  });
+
+  it("T1-CF07-02: overrides periodic interval, round limit, and multi-profile rotation in Start modal drawer", async () => {
+    const backend = setupBackend({
+      readinessByPlatform: {
+        boss: { ready: true, platform: "boss", mode: "periodic_job_hunting", items: [], summary: [] },
+      },
+    });
+
+    render(
+      <WorkspacePage config={createWorkspaceConfig(true)} activeProfileId="p1" pendingReviewCount={0} />,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: /周期挂机/ }));
+    await waitFor(() => expect(screen.getByText("轮转求职方案")).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole("button", { name: "微调本次参数" }));
+    const intervalInput = await screen.findByRole("spinbutton", { name: "投递间隔（输入数值）" });
+    fireEvent.change(intervalInput, { target: { value: "25" } });
+    fireEvent.blur(intervalInput);
+
+    const roundLimitInput = screen.getByRole("spinbutton", { name: "单轮最多打招呼（输入数值）" });
+    fireEvent.change(roundLimitInput, { target: { value: "20" } });
+    fireEvent.blur(roundLimitInput);
+
+    fireEvent.click(screen.getByRole("button", { name: /完\s*成/ }));
+
+    // Add second profile p2 to rotation selector (keep p1 selected)
+    const rotationCombo = screen.getByRole("combobox", { name: "轮转求职方案" });
+    fireEvent.mouseDown(rotationCombo);
+    await waitFor(() => {
+      const opt = document.querySelector('.ant-select-item-option[title*="全栈备选"]');
+      expect(opt).not.toBeNull();
+      fireEvent.click(opt!);
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "立即开始" }));
+    await waitFor(() =>
+      expect(backend.commandCalls("start_job_task")).toHaveLength(1),
+    );
+    expect(backend.commandCalls("start_job_task")[0].args).toEqual(
+      expect.objectContaining({
+        platform: "boss",
+        mode: "periodic_job_hunting",
+        plan: expect.objectContaining({
+          interval_minutes: 25,
+          max_greets_per_round: 20,
+          profile_ids: ["p1", "p2"],
+        }),
+      }),
+    );
+  });
+
+  it("T1-CF07-03: starts reply_unread, polling_reply, and sync_chat_history modes cleanly", async () => {
+    const backend = setupBackend({
+      readinessByPlatform: {
+        boss: { ready: true, platform: "boss", mode: "job_hunting", items: [], summary: [] },
+      },
+    });
+
+    render(<WorkspacePage config={createWorkspaceConfig(false)} pendingReviewCount={0} />);
+
+    // 1. reply_unread via secondary CTA
+    fireEvent.click(await screen.findByRole("button", { name: /处理未读回复/ }));
+    await waitFor(() => expect(screen.getByText("立即开始")).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: "立即开始" }));
+    await waitFor(() =>
+      expect(
+        backend.commandCalls("start_job_task").some((c) => (c.args as { mode?: string }).mode === "reply_unread"),
+      ).toBe(true),
+    );
+
+    // 2. polling_reply via 周期挂机 / 更多模式 modal
+    fireEvent.click(screen.getByRole("button", { name: /周期挂机/ }));
+    fireEvent.click(await screen.findByText("持续盯回复"));
+    fireEvent.click(screen.getByRole("button", { name: "立即开始" }));
+    await waitFor(() =>
+      expect(
+        backend.commandCalls("start_job_task").some((c) => (c.args as { mode?: string }).mode === "polling_reply"),
+      ).toBe(true),
+    );
+
+    // 3. sync_chat_history via 周期挂机 / 更多模式 modal
+    fireEvent.click(screen.getByRole("button", { name: /周期挂机/ }));
+    fireEvent.click(await screen.findByText("零点击同步状态"));
+    fireEvent.click(screen.getByRole("button", { name: "立即开始" }));
+    await waitFor(() =>
+      expect(
+        backend.commandCalls("start_job_task").some((c) => (c.args as { mode?: string }).mode === "sync_chat_history"),
+      ).toBe(true),
+    );
+  });
+
+  it("T1-CF07-04 & T1-CF07-05: stops a running task to 已取消 and renders QR image for paused_for_auth resume", async () => {
+    const backend = setupBackend({
+      tasks: [
+        task("boss-run-1", "boss", "running", "2026-12-02T03:00:00Z"),
+        {
+          ...task("boss-auth-qr", "boss", "paused_for_auth", "2026-12-02T03:05:00Z"),
+          auth_pause_reason: "登录已失效，请重新扫码",
+        },
+      ],
+    });
+
+    render(
+      <WorkspacePage
+        config={createWorkspaceConfig(false)}
+        environmentStates={{
+          boss: {
+            phase: "done",
+            result: {
+              platform: "boss",
+              current_step: "platform_login",
+              status: "login_required",
+              qr_code_base64: "iVBORw0KGgo=",
+              message: "请扫码登录",
+            },
+            message: "",
+          },
+          liepin: { phase: "idle", result: null, message: "" },
+          "51job": { phase: "idle", result: null, message: "" },
+        }}
+        pendingReviewCount={0}
+      />,
+    );
+
+    // QR image rendered for paused_for_auth login_required
+    const qrImg = await screen.findByAltText("BOSS 直聘登录二维码");
+    expect(qrImg).toHaveAttribute("src", "data:image/png;base64,iVBORw0KGgo=");
+
+    // Stop running task (boss-run-1 in queue)
+    const stopButtons = screen.getAllByRole("button", { name: /^停\s*止$/ });
+    fireEvent.click(stopButtons[stopButtons.length - 1]);
+    await waitFor(() =>
+      expect(backend.commandCalls("stop_job_task")[0]?.args).toEqual({ taskId: "boss-run-1" }),
+    );
+    await waitFor(() => expect(screen.getByText("已取消")).toBeInTheDocument());
+
+    // Resume paused_for_auth task
+    const resumeBtns = screen.getAllByRole("button", { name: "已扫码，继续运行" });
+    fireEvent.click(resumeBtns[0]);
+    await waitFor(() =>
+      expect(backend.commandCalls("resume_auth_paused_task")[0]?.args).toEqual({
+        taskId: "boss-auth-qr",
+      }),
+    );
+  });
+
+  it("T1-CF08-01 & T2-CF08-02: expands log terminal, filters by severity/keyword, and handles empty log output", async () => {
+    const backend = setupBackend({
+      logLines: [
+        "[INFO] 页面加载正常",
+        "[WARN] 跳过低薪岗位",
+        "[ERROR] 请求 timeout 重试中",
+      ],
+    });
+
+    const { unmount } = render(
+      <WorkspacePage config={createWorkspaceConfig(false)} pendingReviewCount={0} />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /展开日志/ }));
+    await waitFor(() => expect(backend.commandCalls("read_log_file")).toHaveLength(1));
+    expect(backend.commandCalls("read_log_file")[0].args).toEqual({ lines: 500 });
+
+    expect(await screen.findByText(/页面加载正常/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /仅看警告\/错误/ }));
+    fireEvent.change(screen.getByPlaceholderText("过滤日志关键字"), {
+      target: { value: "timeout" },
+    });
+
+    expect(screen.getByText(/请求 timeout 重试中/)).toBeInTheDocument();
+    expect(screen.queryByText(/跳过低薪岗位/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/页面加载正常/)).not.toBeInTheDocument();
+    unmount();
+
+    // T2-CF08-02: empty log output
+    setupBackend({ logLines: [] });
+    render(<WorkspacePage config={createWorkspaceConfig(false)} pendingReviewCount={0} />);
+    fireEvent.click(screen.getByRole("button", { name: /展开日志/ }));
+    expect(await screen.findByText(/暂无运行日志/)).toBeInTheDocument();
+  });
+
+  it("T2-CF06-02, T2-CF06-03 & T2-CF06-04: handles daily cap, unlimited daily limit (0 -> no NaN), and active vs expired cooldown", async () => {
+    const today = formatLocalDateYmd(new Date());
+    const cfg = createWorkspaceConfig(false);
+    cfg.periodic_delivery_config = {
+      ...DEFAULT_PERIODIC_DELIVERY_CONFIG,
+      max_greets_per_day: 40,
+    };
+
+    // Daily cap + expired cooldown
+    setupBackend({
+      todayGreetCounts: { boss: 40, liepin: 0, job51: 0 },
+      syncMeta: [
+        {
+          platform: "boss",
+          watermark_ms: 0,
+          last_scanned: 0,
+          last_updated: 0,
+          last_unread_total: 0,
+          daily_cap_hit_date: today,
+          cooldown_until_ms: Date.now() - 60_000,
+        },
+      ],
+    });
+
+    const { unmount } = render(<WorkspacePage config={cfg} pendingReviewCount={0} />);
+    await waitFor(() => expect(screen.getByText("40 / 40")).toBeInTheDocument());
+    expect(screen.getByText("BOSS 已达平台今日上限")).toBeInTheDocument();
+    expect(screen.queryByText(/风控冷却至/)).not.toBeInTheDocument();
+    unmount();
+
+    // Unlimited daily limit (0) + active future cooldown
+    const unlimitedCfg = createWorkspaceConfig(false);
+    unlimitedCfg.periodic_delivery_config = {
+      ...DEFAULT_PERIODIC_DELIVERY_CONFIG,
+      max_greets_per_day: 0,
+    };
+    setupBackend({
+      todayGreetCounts: { boss: 15, liepin: 0, job51: 0 },
+      syncMeta: [
+        {
+          platform: "boss",
+          watermark_ms: 0,
+          last_scanned: 0,
+          last_updated: 0,
+          last_unread_total: 0,
+          daily_cap_hit_date: null,
+          cooldown_until_ms: Date.now() + 600_000,
+        },
+      ],
+    });
+
+    render(<WorkspacePage config={unlimitedCfg} pendingReviewCount={0} />);
+    await waitFor(() => expect(screen.getByText("15 条")).toBeInTheDocument());
+    expect(screen.getByText("未设日上限")).toBeInTheDocument();
+    expect(screen.getByText(/BOSS 风控冷却至/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "解除冷却" })).toBeInTheDocument();
+    expect(document.body.textContent).not.toContain("NaN");
+    expect(document.body.textContent).not.toContain("Infinity");
+  });
+
+  it("T2-CF06-05, T2-CF07-01, T2-CF07-02 & T2-CF07-04: handles readiness failure, empty window guard, and queuing behind a running task", async () => {
+    // 1. T2-CF06-05: readiness command fails gracefully; T2-CF07-02: empty window blocks periodic start
+    const badWindowCfg = createWorkspaceConfig(false);
+    badWindowCfg.periodic_delivery_config = {
+      ...DEFAULT_PERIODIC_DELIVERY_CONFIG,
+      window_enabled: true,
+      windows: [],
+    };
+    const backend1 = setupBackend();
+    backend1.failNextCommand("get_readiness_report", "readiness service unavailable");
+
+    const { unmount } = render(
+      <WorkspacePage config={badWindowCfg} pendingReviewCount={0} />,
+    );
+    await waitFor(() => expect(screen.getByText("目标岗位：前端开发")).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole("button", { name: /周期挂机/ }));
+    expect(
+      await screen.findByText("投递时段一格都没选，任务不会投递，请先修正后再启动"),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "立即开始" })).toBeDisabled();
+    unmount();
+
+    // 2. T2-CF07-01: blocked readiness disables modal launch
+    setupBackend({
+      readinessByPlatform: {
+        boss: {
+          ready: false,
+          platform: "boss",
+          mode: "job_hunting",
+          items: [
+            {
+              key: "resume",
+              label: "简历",
+              level: "blocked",
+              message: "请先上传简历",
+              config_group: "resume",
+            },
+          ],
+          summary: ["请先上传简历"],
+        },
+      },
+    });
+    const r2 = render(<WorkspacePage config={createWorkspaceConfig(false)} pendingReviewCount={0} />);
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /开始 BOSS · 单轮自动投递/ })).toBeInTheDocument(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /开始 BOSS · 单轮自动投递/ }));
+    expect(await screen.findByText("简历：请先上传简历")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "立即开始" })).toBeDisabled();
+    r2.unmount();
+
+    // 3. T2-CF07-04: starting second boss job_hunting while one is running creates queued task
+    const backend3 = setupBackend({
+      tasks: [task("boss-first", "boss", "running", "2026-12-02T04:00:00Z")],
+      readinessByPlatform: {
+        boss: { ready: true, platform: "boss", mode: "job_hunting", items: [], summary: [] },
+      },
+    });
+    render(<WorkspacePage config={createWorkspaceConfig(false)} pendingReviewCount={0} />);
+    await waitFor(() => expect(screen.getByText(/运行中/)).toBeInTheDocument());
+    await waitFor(() =>
+      expect(backend3.commandCalls("get_readiness_report").length).toBeGreaterThanOrEqual(1),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /开始 BOSS · 单轮自动投递/ }));
+    await waitFor(() => expect(backend3.commandCalls("start_job_task")).toHaveLength(1));
+    await waitFor(() => expect(screen.getByText("排队中 · #1")).toBeInTheDocument());
   });
 });

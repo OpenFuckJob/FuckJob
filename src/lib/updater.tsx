@@ -1,4 +1,14 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type MouseEvent, type ReactNode } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent,
+  type ReactNode,
+} from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type Update } from "@tauri-apps/plugin-updater";
@@ -6,6 +16,10 @@ import { Alert, Modal, Progress, Typography, message } from "antd";
 import { openExternalUrl } from "./external-link";
 
 let automaticCheckStarted = false;
+
+export function resetUpdaterAutoCheckForTest(): void {
+  automaticCheckStarted = false;
+}
 
 type DownloadState = {
   downloaded: number;
@@ -31,40 +45,59 @@ export function UpdaterProvider({ children }: { children: ReactNode }) {
   const [downloading, setDownloading] = useState(false);
   const [progress, setProgress] = useState<DownloadState>({ downloaded: 0 });
   const [error, setError] = useState("");
+  const [messageApi, messageContextHolder] = message.useMessage();
+  const checkingPromiseRef = useRef<Promise<Update | null> | null>(null);
+  const manualCheckPendingRef = useRef(false);
+  const downloadingRef = useRef(false);
 
   const checkForUpdates = useCallback(async (manual = false): Promise<Update | null> => {
     if (!isTauri()) {
       if (manual) {
-        void message.info("当前处于 Web 开发模式，更新功能仅在桌面客户端可用");
+        void messageApi.info("当前处于 Web 开发模式，更新功能仅在桌面客户端可用");
       }
       return null;
+    }
+
+    if (manual) {
+      manualCheckPendingRef.current = true;
+    }
+    if (checkingPromiseRef.current) {
+      return checkingPromiseRef.current;
     }
 
     setChecking(true);
     setError("");
 
-    try {
-      const availableUpdate = await check({ timeout: 15_000 });
-      setUpdate(availableUpdate);
-      if (manual) {
-        if (availableUpdate) {
-          void message.success(`发现新版本 v${availableUpdate.version}`);
-        } else {
-          void message.success("当前已是最新版本");
+    const run = (async (): Promise<Update | null> => {
+      try {
+        const availableUpdate = await check({ timeout: 15_000 });
+        setUpdate(availableUpdate);
+        if (manualCheckPendingRef.current) {
+          if (availableUpdate) {
+            void messageApi.success(`发现新版本 v${availableUpdate.version}`);
+          } else {
+            void messageApi.success("当前已是最新版本");
+          }
         }
+        return availableUpdate;
+      } catch (reason) {
+        const errMsg = reason instanceof Error ? reason.message : String(reason);
+        console.warn("检查更新失败", reason);
+        setError(errMsg);
+        if (manualCheckPendingRef.current) {
+          void messageApi.error(`检查更新失败：${errMsg}`);
+        }
+        return null;
+      } finally {
+        checkingPromiseRef.current = null;
+        manualCheckPendingRef.current = false;
+        setChecking(false);
       }
-      return availableUpdate;
-    } catch (reason) {
-      const errMsg = reason instanceof Error ? reason.message : String(reason);
-      console.warn("检查更新失败", reason);
-      if (manual) {
-        void message.error(`检查更新失败：${errMsg}`);
-      }
-      return null;
-    } finally {
-      setChecking(false);
-    }
-  }, []);
+    })();
+
+    checkingPromiseRef.current = run;
+    return run;
+  }, [messageApi]);
 
   useEffect(() => {
     if (!isTauri() || automaticCheckStarted) return;
@@ -74,7 +107,8 @@ export function UpdaterProvider({ children }: { children: ReactNode }) {
   }, [checkForUpdates]);
 
   const install = useCallback(async () => {
-    if (!update || downloading) return;
+    if (!update || downloadingRef.current) return;
+    downloadingRef.current = true;
     setDownloading(true);
     setError("");
     setProgress({ downloaded: 0 });
@@ -93,15 +127,16 @@ export function UpdaterProvider({ children }: { children: ReactNode }) {
       await relaunch();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
+      downloadingRef.current = false;
       setDownloading(false);
     }
-  }, [downloading, update]);
+  }, [update]);
 
   const dismissUpdate = useCallback(() => {
-    if (!downloading) {
+    if (!downloadingRef.current) {
       setUpdate(null);
     }
-  }, [downloading]);
+  }, []);
 
   const value = useMemo(
     () => ({
@@ -117,7 +152,12 @@ export function UpdaterProvider({ children }: { children: ReactNode }) {
     [checking, update, downloading, progress, error, checkForUpdates, install, dismissUpdate]
   );
 
-  return <UpdaterContext.Provider value={value}>{children}</UpdaterContext.Provider>;
+  return (
+    <UpdaterContext.Provider value={value}>
+      {messageContextHolder}
+      {children}
+    </UpdaterContext.Provider>
+  );
 }
 
 export function useUpdater() {

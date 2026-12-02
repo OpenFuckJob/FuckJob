@@ -55,3 +55,37 @@ it("keeps event listener subscribed across intervalMs changes and respects enabl
   });
   expect(refresh).toHaveBeenCalledTimes(1);
 });
+it("coalesces overlapping focus/visibility triggers into bounded serial execution and skips while hidden (T1-CF23-05)", async () => {
+  let resolveFirst!: () => void;
+  const refresh = vi
+    .fn()
+    .mockImplementationOnce(() => new Promise<void>((resolve) => { resolveFirst = resolve; }))
+    .mockResolvedValue(undefined);
+
+  renderHook(() => useJobDataRefresh(refresh, 20000));
+
+  // Two focus events 200ms apart while the first refresh is still in-flight coalesce to 1 dirty rerun
+  await act(async () => {
+    window.dispatchEvent(new Event("focus"));
+    vi.advanceTimersByTime(200);
+    window.dispatchEvent(new Event("focus"));
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  expect(refresh).toHaveBeenCalledTimes(1);
+
+  await act(async () => {
+    resolveFirst();
+  });
+  expect(refresh).toHaveBeenCalledTimes(2);
+
+  // When document is hidden, focus events do not invoke refresh
+  Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
+  try {
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(refresh).toHaveBeenCalledTimes(2);
+  } finally {
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
+  }
+});

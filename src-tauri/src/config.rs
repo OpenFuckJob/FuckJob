@@ -3922,4 +3922,25 @@ notification_config:
             );
         }
     }
+
+    #[test]
+    fn read_config_file_rejects_missing_and_malformed_yaml_without_touching_existing_file() {
+        // T2-CF20-05
+        let dir = tempfile::tempdir().unwrap();
+        let missing_path = dir.path().join("does_not_exist.yaml");
+        let missing_err = read_config_file(&missing_path).unwrap_err();
+        assert_eq!(missing_err.code, crate::error::AppErrorCode::Storage);
+
+        let existing_path = dir.path().join("config.yaml");
+        let valid_yaml = serde_yaml::to_string(&default_app_config()).unwrap();
+        fs::write(&existing_path, &valid_yaml).unwrap();
+
+        let malformed_path = dir.path().join("malformed.yaml");
+        fs::write(&malformed_path, "llm_config: [:::").unwrap();
+        let parse_err = read_config_file(&malformed_path).unwrap_err();
+        assert_eq!(parse_err.code, crate::error::AppErrorCode::Configuration);
+
+        assert!(parse_config_content("llm_config: [:::").is_err());
+        assert_eq!(fs::read_to_string(&existing_path).unwrap(), valid_yaml);
+    }
 }
