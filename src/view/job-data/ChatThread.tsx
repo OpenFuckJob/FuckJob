@@ -4,7 +4,7 @@ import { CopyOutlined, LinkOutlined, LoadingOutlined, ReloadOutlined } from "@an
 import { invoke } from "@tauri-apps/api/core";
 import type { CommandResult } from "../../types/command";
 import { commandErrorMessage } from "../../types/command";
-import type { ChatMessageRecord, JobDetail } from "../../types/job-detail";
+import type { ChatMessageRecord, JobDetail, JobPipelineStage } from "../../types/job-detail";
 import { copyTextToClipboard } from "../../lib/clipboard";
 import {
   FOLLOW_UP_STYLES,
@@ -104,10 +104,11 @@ const ChatBubble = ({ message: msg }: { message: ChatMessageRecord }) => {
 };
 
 export interface ChatThreadPanelProps {
-  job: JobDetail;
+  job: JobDetail & { effective_stage?: JobPipelineStage };
   active?: boolean;
   inline?: boolean;
   showFollowUpBar?: boolean;
+  onJobUpdated?: (updated: JobDetail) => void;
 }
 
 /**
@@ -119,6 +120,7 @@ export const ChatThreadPanel = ({
   active = true,
   inline = false,
   showFollowUpBar = true,
+  onJobUpdated,
 }: ChatThreadPanelProps) => {
   const [messages, setMessages] = useState<ChatMessageRecord[]>([]);
   const [loading, setLoading] = useState(false);
@@ -126,6 +128,10 @@ export const ChatThreadPanel = ({
   const [draftText, setDraftText] = useState("");
   const [draftSource, setDraftSource] = useState<FollowUpDraftSource | null>(null);
   const [draftLoading, setDraftLoading] = useState(false);
+  const [draftDirty, setDraftDirty] = useState(false);
+  const [pendingOverwriteStyle, setPendingOverwriteStyle] = useState<FollowUpStyle | null>(null);
+  const [stageCue, setStageCue] = useState<{ stage: JobPipelineStage; label: string } | null>(null);
+  const [updatingStage, setUpdatingStage] = useState(false);
   const [openingSource, setOpeningSource] = useState(false);
   const [messageApi, contextHolder] = message.useMessage();
 
@@ -138,6 +144,10 @@ export const ChatThreadPanel = ({
     setDraftText("");
     setDraftSource(null);
     setDraftLoading(false);
+    setDraftDirty(false);
+    setPendingOverwriteStyle(null);
+    setStageCue(null);
+    setUpdatingStage(false);
     draftRequestRef.current += 1;
   }, [job.id]);
 
@@ -181,18 +191,40 @@ export const ChatThreadPanel = ({
       const requestId = ++draftRequestRef.current;
       setActiveStyle(style);
       setDraftSource(null);
+      setDraftDirty(false);
+      setPendingOverwriteStyle(null);
+      setStageCue(null);
       setDraftLoading(true);
       try {
-        const result = await invoke<CommandResult<DraftFollowUpPayload>>(
-          "draft_followup_message",
-          {
-            jobId: job.id,
-            style,
-          },
-        );
+        let finalResult: CommandResult<DraftFollowUpPayload> | null = null;
+        try {
+          const primary = await invoke<CommandResult<DraftFollowUpPayload>>(
+            "draft_followup_result",
+            {
+              jobId: job.id,
+              style,
+            },
+          );
+          if (primary?.success && primary.data != null) {
+            finalResult = primary;
+          }
+        } catch {
+          // Fall back to legacy draft_followup_message below
+        }
+
+        if (!finalResult) {
+          finalResult = await invoke<CommandResult<DraftFollowUpPayload>>(
+            "draft_followup_message",
+            {
+              jobId: job.id,
+              style,
+            },
+          );
+        }
+
         if (requestId !== draftRequestRef.current) return;
-        if (result?.success) {
-          const resolved = resolveFollowUpDraftPayload(result.data, style, job);
+        if (finalResult?.success) {
+          const resolved = resolveFollowUpDraftPayload(finalResult.data, style, job);
           setDraftText(resolved.text);
           setDraftSource(resolved.source);
         } else {
@@ -212,16 +244,65 @@ export const ChatThreadPanel = ({
     [job],
   );
 
+  const requestGenerateDraft = useCallback(
+    (style: FollowUpStyle) => {
+      if (draftDirty && draftText.trim()) {
+        setPendingOverwriteStyle(style);
+        return;
+      }
+      void handleGenerateDraft(style);
+    },
+    [draftDirty, draftText, handleGenerateDraft],
+  );
+
   const handleCopyDraft = useCallback(async () => {
     const text = draftText.trim();
     if (!text) return;
     const ok = await copyTextToClipboard(text);
     if (ok) {
       messageApi.success("已复制话术");
+      const currentStage = job.effective_stage ?? job.pipeline_stage ?? null;
+      if (
+        activeStyle === "confirm_interview" &&
+        currentStage !== "interview_scheduled" &&
+        currentStage !== "interviewing" &&
+        currentStage !== "offer"
+      ) {
+        setStageCue({ stage: "interview_scheduled", label: "已约面" });
+      } else if (activeStyle === "polite_decline" && currentStage !== "rejected") {
+        setStageCue({ stage: "rejected", label: "已婉拒" });
+      } else {
+        setStageCue(null);
+      }
     } else {
       messageApi.warning("复制失败，请手动选中复制");
     }
-  }, [draftText, messageApi]);
+  }, [activeStyle, draftText, job.effective_stage, job.pipeline_stage, messageApi]);
+
+  const handleApplyStageCue = useCallback(async () => {
+    if (!stageCue || updatingStage) return;
+    setUpdatingStage(true);
+    try {
+      const result = await invoke<CommandResult<JobDetail>>("job_update_crm", {
+        id: job.id,
+        patch: { pipeline_stage: stageCue.stage },
+      });
+      if (!result?.success) {
+        messageApi.error(commandErrorMessage(result?.error ?? null, "更新推进阶段失败"));
+        return;
+      }
+      if (result.data) {
+        onJobUpdated?.(result.data);
+      }
+      const label = stageCue.label;
+      setStageCue(null);
+      messageApi.success(`已更新为「${label}」`);
+    } catch (error: unknown) {
+      messageApi.error(error instanceof Error ? error.message : "更新推进阶段失败");
+    } finally {
+      setUpdatingStage(false);
+    }
+  }, [job.id, messageApi, onJobUpdated, stageCue, updatingStage]);
 
   const handleOpenSource = useCallback(async () => {
     if (!job.source_url) return;
@@ -304,7 +385,7 @@ export const ChatThreadPanel = ({
                       size="small"
                       type="link"
                       icon={<ReloadOutlined />}
-                      onClick={() => void handleGenerateDraft(activeStyle)}
+                      onClick={() => requestGenerateDraft(activeStyle)}
                       style={{ padding: "0 4px", height: 20, fontSize: 12 }}
                     >
                       换一版
@@ -320,7 +401,7 @@ export const ChatThreadPanel = ({
                   type="button"
                   className={`chat-followup-pill${activeStyle === styleOpt.key ? " is-active" : ""}`}
                   disabled={draftLoading}
-                  onClick={() => void handleGenerateDraft(styleOpt.key)}
+                  onClick={() => requestGenerateDraft(styleOpt.key)}
                 >
                   {draftLoading && activeStyle === styleOpt.key && (
                     <LoadingOutlined style={{ fontSize: 11 }} />
@@ -339,11 +420,54 @@ export const ChatThreadPanel = ({
             onChange={(event) => {
               const nextValue = event.target.value;
               setDraftText(nextValue);
+              setDraftDirty(Boolean(nextValue.trim()));
               if (!nextValue.trim()) {
                 setDraftSource(null);
+                setPendingOverwriteStyle(null);
               }
             }}
           />
+
+          {pendingOverwriteStyle !== null && (
+            <div className="chat-followup-inline-cue">
+              <span>
+                {pendingOverwriteStyle === activeStyle
+                  ? "已编辑当前草稿，重新生成将覆盖内容"
+                  : `已编辑当前草稿，切换为「${FOLLOW_UP_STYLES.find((opt) => opt.key === pendingOverwriteStyle)?.label ?? ""}」将覆盖内容`}
+              </span>
+              <div className="chat-followup-inline-cue-actions">
+                <Button
+                  size="small"
+                  type="primary"
+                  onClick={() => void handleGenerateDraft(pendingOverwriteStyle)}
+                >
+                  确认覆盖
+                </Button>
+                <Button size="small" onClick={() => setPendingOverwriteStyle(null)}>
+                  保留编辑
+                </Button>
+              </div>
+            </div>
+          )}
+
+          {stageCue !== null && (
+            <div className="chat-followup-inline-cue">
+              <span>已复制话术，是否同步更新进度？</span>
+              <div className="chat-followup-inline-cue-actions">
+                <Button
+                  size="small"
+                  type="primary"
+                  loading={updatingStage}
+                  onClick={() => void handleApplyStageCue()}
+                >
+                  {`标记为${stageCue.label}`}
+                </Button>
+                <Button size="small" type="text" onClick={() => setStageCue(null)}>
+                  暂不
+                </Button>
+              </div>
+            </div>
+          )}
 
           <div className="chat-followup-actions">
             <Button
@@ -376,10 +500,12 @@ const ChatThreadModal = ({
   job,
   open,
   onClose,
+  onJobUpdated,
 }: {
-  job: JobDetail;
+  job: JobDetail & { effective_stage?: JobPipelineStage };
   open: boolean;
   onClose: () => void;
+  onJobUpdated?: (updated: JobDetail) => void;
 }) => {
   return (
     <Modal
@@ -390,7 +516,7 @@ const ChatThreadModal = ({
       width={680}
       styles={{ body: { padding: "12px 20px 20px" } }}
     >
-      <ChatThreadPanel job={job} active={open} />
+      <ChatThreadPanel job={job} active={open} onJobUpdated={onJobUpdated} />
     </Modal>
   );
 };

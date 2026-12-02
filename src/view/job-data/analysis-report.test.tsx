@@ -8,6 +8,7 @@ vi.mock("@tauri-apps/api/core", () => ({
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import AnalysisReport, {
+  buildPrepPackFilename,
   formatAnalysisMarkdown,
   formatPrepPackMarkdown,
 } from "./AnalysisReport";
@@ -285,5 +286,57 @@ describe("AnalysisReport", () => {
 
     const md = formatAnalysisMarkdown(job, sampleAnalysis, samplePrepPack);
     expect(md).toContain(formatPrepPackMarkdown(job, samplePrepPack));
+  });
+
+  it("支持 requestedTab 直达面试冲刺包并导出 Markdown 文件", async () => {
+    vi.mocked(invoke).mockResolvedValue({
+      success: true,
+      data: { ...sampleAnalysis, prep_pack: samplePrepPack },
+      error: null,
+    });
+
+    const createObjectURL = vi.fn(() => "blob:prep-md-url");
+    const revokeObjectURL = vi.fn();
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = createObjectURL;
+    URL.revokeObjectURL = revokeObjectURL;
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    const appendSpy = vi.spyOn(document.body, "appendChild");
+
+    try {
+      render(
+        <AnalysisReport
+          job={job}
+          aiConfigured
+          llmConfigured
+          onConfigureAi={() => {}}
+          requestedTab={{ tab: "prep", seq: 1 }}
+        />,
+      );
+
+      await waitFor(() =>
+        expect(screen.getByText("已结合历史轮次复盘")).toBeInTheDocument(),
+      );
+
+      const exportBtn = screen.getByRole("button", { name: /导出 Markdown 文件/ });
+      fireEvent.click(exportBtn);
+
+      await waitFor(() => expect(clickSpy).toHaveBeenCalledTimes(1));
+      const appendedAnchor = appendSpy.mock.calls.find(
+        ([node]) => node instanceof HTMLAnchorElement,
+      )?.[0] as HTMLAnchorElement | undefined;
+      expect(appendedAnchor?.download).toBe(
+        buildPrepPackFilename(job, samplePrepPack),
+      );
+      expect(appendedAnchor?.download).toBe(
+        "面试冲刺包-星辰智能-高级全栈架构师-二面.md",
+      );
+    } finally {
+      clickSpy.mockRestore();
+      appendSpy.mockRestore();
+      URL.createObjectURL = originalCreate;
+      URL.revokeObjectURL = originalRevoke;
+    }
   });
 });

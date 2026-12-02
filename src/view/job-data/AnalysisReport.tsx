@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Button,
   Card,
@@ -19,6 +19,7 @@ import {
 import {
   ArrowLeftOutlined,
   CopyOutlined,
+  DownloadOutlined,
   ThunderboltOutlined,
 } from "@ant-design/icons";
 import { invoke } from "@tauri-apps/api/core";
@@ -31,6 +32,7 @@ import type {
 import type { JobDetail } from "../../types/job-detail";
 import { AiFeatureGate } from "@/components/AiFeatureGate";
 import { copyTextToClipboard } from "@/lib/clipboard";
+import { exportTextFile } from "@/lib/export-file";
 import { isSafeExternalUrl, openExternalUrl } from "@/lib/external-link";
 
 const scoreColor = (s: number): string => {
@@ -54,6 +56,25 @@ function inferDefaultTargetRound(job: JobDetail, existingPack?: InterviewPrepPac
   const passedCount = rounds.filter((r) => r.outcome === "passed").length;
   const sequence = ["一面", "二面", "HR 面", "终面"];
   return sequence[Math.min(passedCount, sequence.length - 1)];
+}
+
+function sanitizePrepPackSegment(value: string | undefined | null, fallback: string): string {
+  const cleaned = (value ?? "")
+    .trim()
+    .replace(/[/\\:*?"<>|\s]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "");
+  return cleaned.slice(0, 32) || fallback;
+}
+
+export function buildPrepPackFilename(
+  job: Pick<JobDetail, "company_name" | "title">,
+  pack: Pick<InterviewPrepPack, "target_round">,
+): string {
+  const companySeg = sanitizePrepPackSegment(job.company_name, "公司");
+  const titleSeg = sanitizePrepPackSegment(job.title, "岗位");
+  const roundSeg = sanitizePrepPackSegment(pack.target_round, "面试");
+  return `面试冲刺包-${companySeg}-${titleSeg}-${roundSeg}.md`;
 }
 
 export function formatPrepPackMarkdown(
@@ -176,6 +197,8 @@ export function formatAnalysisMarkdown(
   return lines.join("\n").trim();
 }
 
+export type AnalysisReportTab = "overview" | "skills" | "questions" | "prep";
+
 interface AnalysisReportProps {
   job: JobDetail;
   /** 整页形态下的返回入口。放在弹窗里时不传，标题与关闭都交给弹窗 */
@@ -185,6 +208,8 @@ interface AnalysisReportProps {
   onConfigureAi: () => void;
   /** 分析完成后通知外部刷新列表上的匹配度 */
   onAnalyzed?: (analysis: InterviewJobAnalysis) => void;
+  initialTab?: AnalysisReportTab;
+  requestedTab?: { tab: AnalysisReportTab; seq: number } | null;
 }
 
 const AnalysisReport = ({
@@ -194,6 +219,8 @@ const AnalysisReport = ({
   llmConfigured,
   onConfigureAi,
   onAnalyzed,
+  initialTab,
+  requestedTab,
 }: AnalysisReportProps) => {
   const [analysis, setAnalysis] = useState<InterviewJobAnalysis | null>(null);
   const [prepPack, setPrepPack] = useState<InterviewPrepPack | null>(null);
@@ -201,8 +228,23 @@ const AnalysisReport = ({
   const [analysisLoading, setAnalysisLoading] = useState(false);
   const [prepLoading, setPrepLoading] = useState(false);
   const [analysisChecking, setAnalysisChecking] = useState(false);
-  const [activeTab, setActiveTab] = useState<string>("overview");
+  const [activeTab, setActiveTab] = useState<string>(
+    () => requestedTab?.tab ?? initialTab ?? "overview",
+  );
   const [messageApi, contextHolder] = message.useMessage();
+  const lastConsumedSeqRef = useRef<number>(requestedTab?.seq ?? 0);
+  const prevJobIdRef = useRef<string>(job.id);
+
+  useEffect(() => {
+    const jobChanged = prevJobIdRef.current !== job.id;
+    prevJobIdRef.current = job.id;
+    if (requestedTab && requestedTab.seq !== lastConsumedSeqRef.current) {
+      lastConsumedSeqRef.current = requestedTab.seq;
+      setActiveTab(requestedTab.tab);
+    } else if (jobChanged) {
+      setActiveTab(initialTab ?? "overview");
+    }
+  }, [initialTab, job.id, requestedTab]);
 
   const loadAnalysis = useCallback(async (jobId: string, currentJob: JobDetail) => {
     setAnalysisChecking(true);
@@ -330,6 +372,23 @@ const AnalysisReport = ({
     },
     [messageApi],
   );
+
+  const handleExportPrepPack = useCallback(async () => {
+    if (!prepPack) return;
+    try {
+      const status = await exportTextFile({
+        defaultFilename: buildPrepPackFilename(job, prepPack),
+        content: formatPrepPackMarkdown(job, prepPack),
+        mimeType: "text/markdown;charset=utf-8",
+        filters: [{ name: "Markdown 文件", extensions: ["md"] }],
+      });
+      if (status === "saved") {
+        messageApi.success("已导出冲刺包 Markdown");
+      }
+    } catch (error: unknown) {
+      messageApi.error(error instanceof Error ? error.message : "导出冲刺包失败");
+    }
+  }, [job, messageApi, prepPack]);
 
   const analyzeButton = (
     <AiFeatureGate active={aiConfigured} configured={llmConfigured} onConfigure={onConfigureAi}>
@@ -462,6 +521,7 @@ const AnalysisReport = ({
                   onConfigureAi={onConfigureAi}
                   onGenerate={() => void handleGeneratePrepPack()}
                   onCopyText={handleCopyText}
+                  onExportMarkdown={() => void handleExportPrepPack()}
                 />
               ),
             },
@@ -753,6 +813,7 @@ const InterviewPrepPackTab = ({
   onConfigureAi,
   onGenerate,
   onCopyText,
+  onExportMarkdown,
 }: {
   job: JobDetail;
   prepPack: InterviewPrepPack | null;
@@ -764,6 +825,7 @@ const InterviewPrepPackTab = ({
   onConfigureAi: () => void;
   onGenerate: () => void;
   onCopyText: (text: string, successLabel: string) => Promise<void>;
+  onExportMarkdown: () => void;
 }) => {
   const [starActiveKeys, setStarActiveKeys] = useState<string[]>(["0"]);
 
@@ -796,15 +858,24 @@ const InterviewPrepPackTab = ({
           </AiFeatureGate>
         </div>
         {prepPack && (
-          <Button
-            size="small"
-            icon={<CopyOutlined />}
-            onClick={() =>
-              void onCopyText(formatPrepPackMarkdown(job, prepPack), "已复制冲刺包 Markdown")
-            }
-          >
-            复制冲刺包 Markdown
-          </Button>
+          <Space size={6} wrap>
+            <Button
+              size="small"
+              icon={<CopyOutlined />}
+              onClick={() =>
+                void onCopyText(formatPrepPackMarkdown(job, prepPack), "已复制冲刺包 Markdown")
+              }
+            >
+              复制冲刺包 Markdown
+            </Button>
+            <Button
+              size="small"
+              icon={<DownloadOutlined />}
+              onClick={onExportMarkdown}
+            >
+              导出 Markdown 文件
+            </Button>
+          </Space>
         )}
       </div>
 

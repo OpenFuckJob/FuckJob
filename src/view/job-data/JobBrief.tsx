@@ -38,6 +38,7 @@ import {
 } from "../../lib/ics";
 import type {
   InterviewRound,
+  JobCrmPatch,
   JobDetail,
   JobListItem,
   JobPipelineStage,
@@ -587,18 +588,48 @@ const JobBrief = ({
 
       const isCurrentJob = prevJobIdRef.current === targetJob.id;
       const snap = savedSnapshotRef.current;
-      if (isCurrentJob) {
-        if (
-          snap.jobId === targetJob.id &&
-          snap.pipeline_stage === nextStage &&
-          snap.interview_at === nextInterviewAt &&
-          snap.notes === nextNotes &&
-          snap.rounds_json === nextRoundsJson &&
-          snap.offer_json === nextOfferJson
-        ) {
+      const baseline: SavedCrmSnapshot = isCurrentJob
+        ? snap
+        : {
+            jobId: targetJob.id,
+            pipeline_stage: targetJob.pipeline_stage ?? null,
+            interview_at: (targetJob.interview_at ?? "").trim(),
+            notes: (targetJob.notes ?? "").trim(),
+            rounds_json: serializeRounds(targetJob.interview_rounds),
+            offer_json: serializeOfferPackage(targetJob.offer_package),
+          };
+
+      const patch: JobCrmPatch = {};
+      let hasPatch = false;
+      if (baseline.pipeline_stage !== nextStage) {
+        patch.pipeline_stage = nextStage;
+        hasPatch = true;
+      }
+      if (baseline.interview_at !== nextInterviewAt) {
+        patch.interview_at = nextInterviewAt || null;
+        hasPatch = true;
+      }
+      if (baseline.notes !== nextNotes) {
+        patch.notes = nextNotes || null;
+        hasPatch = true;
+      }
+      if (baseline.rounds_json !== nextRoundsJson) {
+        patch.interview_rounds = nextRounds;
+        hasPatch = true;
+      }
+      if (baseline.offer_json !== nextOfferJson) {
+        patch.offer_package = nextOffer;
+        hasPatch = true;
+      }
+
+      if (!hasPatch) {
+        if (isCurrentJob) {
           pendingPersistRef.current = null;
-          return;
         }
+        return;
+      }
+
+      if (isCurrentJob) {
         // Advance snapshot immediately so unmount, job switch, or concurrent saves never double-fire
         savedSnapshotRef.current = {
           jobId: targetJob.id,
@@ -615,21 +646,9 @@ const JobBrief = ({
       }
 
       try {
-        const updated: JobDetail = {
-          ...targetJob,
-          pipeline_stage: nextStage,
-          interview_at: nextInterviewAt || null,
-          notes: nextNotes || null,
-          ...(nextRounds.length > 0 || targetJob.interview_rounds !== undefined
-            ? { interview_rounds: nextRounds }
-            : {}),
-          ...(nextOffer !== null || targetJob.offer_package !== undefined
-            ? { offer_package: nextOffer }
-            : {}),
-        };
-        const result = await invoke<CommandResult<void>>("job_update", {
+        const result = await invoke<CommandResult<JobDetail>>("job_update_crm", {
           id: targetJob.id,
-          job: updated,
+          patch,
         });
         if (!result.success) {
           if (mountedRef.current && prevJobIdRef.current === targetJob.id) {
@@ -644,7 +663,15 @@ const JobBrief = ({
         if (mountedRef.current && prevJobIdRef.current === targetJob.id) {
           setSaveState("saved");
         }
-        onJobUpdatedRef.current?.(updated);
+        const authoritativeUpdated: JobDetail = result.data ?? {
+          ...targetJob,
+          pipeline_stage: nextStage,
+          interview_at: nextInterviewAt || null,
+          notes: nextNotes || null,
+          interview_rounds: nextRounds,
+          offer_package: nextOffer,
+        };
+        onJobUpdatedRef.current?.(authoritativeUpdated);
       } catch (error) {
         if (mountedRef.current && prevJobIdRef.current === targetJob.id) {
           savedSnapshotRef.current = snap;
@@ -798,16 +825,26 @@ const JobBrief = ({
     return null;
   }, [offerDraft.base_monthly_k, offerDraft.months]);
 
-  const extractedHint =
-    job.extracted_interview_hint?.suggested_time?.trim() && !interviewAtCombined.trim()
-      ? job.extracted_interview_hint
-      : null;
+  const rawHint = job.extracted_interview_hint;
+  const hintTime = rawHint?.suggested_time?.trim() || "";
+  const hintLink = rawHint?.meeting_link?.trim() || "";
+  const hintLinkApplied = Boolean(
+    hintLink && roundsDraft.some((round) => (round.meeting_link ?? "").trim() === hintLink),
+  );
+  const needsHintTime = Boolean(hintTime && !interviewAtCombined.trim());
+  const needsHintLink = Boolean(hintLink && !hintLinkApplied);
+  const extractedHint = rawHint && (needsHintTime || needsHintLink) ? rawHint : null;
 
   const handleApplyInterviewHint = () => {
     if (!extractedHint) return;
     const suggested = extractedHint.suggested_time.trim();
-    const split = splitInterviewDraft(suggested);
-    const nextInterviewAt = combineInterviewAt(split.date, split.note).trim() || suggested;
+    let nextInterviewAt = interviewAtCombined.trim();
+    if (suggested && !nextInterviewAt) {
+      const split = splitInterviewDraft(suggested);
+      nextInterviewAt = combineInterviewAt(split.date, split.note).trim() || suggested;
+      setInterviewDateDraft(split.date);
+      setInterviewNoteDraft(split.note);
+    }
 
     let nextRounds = roundsDraft;
     const meetingLink = extractedHint.meeting_link?.trim() || "";
@@ -824,7 +861,7 @@ const JobBrief = ({
             index === firstRoundIdx
               ? {
                   ...round,
-                  scheduled_at: round.scheduled_at?.trim() || nextInterviewAt,
+                  scheduled_at: round.scheduled_at?.trim() || (nextInterviewAt || null),
                   meeting_link: meetingLink,
                 }
               : round,
@@ -835,7 +872,7 @@ const JobBrief = ({
             {
               id: createRoundId(),
               round_name: "一面",
-              scheduled_at: nextInterviewAt,
+              scheduled_at: nextInterviewAt || null,
               interviewer: null,
               meeting_link: meetingLink,
               outcome: "scheduled",
@@ -848,12 +885,20 @@ const JobBrief = ({
       setRoundsExpanded(true);
     }
 
-    setInterviewDateDraft(split.date);
-    setInterviewNoteDraft(split.note);
+    const earlyStages = new Set<JobPipelineStage>(["pending", "applied", "replied"]);
+    const currentEffective = stageDraft ?? job.effective_stage ?? job.pipeline_stage ?? null;
+    const nextStage: JobPipelineStage | null =
+      currentEffective === null || earlyStages.has(currentEffective)
+        ? "interview_scheduled"
+        : (stageDraft ?? null);
+    if (nextStage !== (stageDraft ?? null)) {
+      setStageDraft(nextStage ?? undefined);
+    }
 
     const normalizedNextRounds = normalizeRounds(nextRounds);
     draftRef.current = {
       ...draftRef.current,
+      stageDraft: nextStage ?? undefined,
       interviewAtCombined: nextInterviewAt,
       normalizedRounds: normalizedNextRounds,
       roundsJson: JSON.stringify(normalizedNextRounds),
@@ -861,7 +906,7 @@ const JobBrief = ({
 
     void persistCrm(false, {
       job,
-      pipeline_stage: stageDraft ?? null,
+      pipeline_stage: nextStage,
       interview_at: nextInterviewAt,
       notes: notesDraft.trim(),
       interview_rounds: normalizedNextRounds,
@@ -941,6 +986,24 @@ const JobBrief = ({
     if (!resolvedInterview) return;
     try {
       const status = await exportInterviewIcsFile(job, resolvedInterview.date, resolvedInterview.note);
+      if (status === "saved") {
+        message.success("已导出日程文件");
+      }
+    } catch (error: unknown) {
+      message.error(error instanceof Error ? error.message : "导出日程文件失败");
+    }
+  };
+
+  const handleExportRoundIcs = async (round: InterviewRound) => {
+    const parsedRound = parseInterviewDateTime(round.scheduled_at);
+    if (!parsedRound) return;
+    try {
+      const status = await exportInterviewIcsFile(
+        job,
+        parsedRound.date,
+        parsedRound.note || undefined,
+        { round },
+      );
       if (status === "saved") {
         message.success("已导出日程文件");
       }
@@ -1107,7 +1170,7 @@ const JobBrief = ({
             <Input
               size="small"
               allowClear
-              placeholder="例如：本周四 14:30 一面（腾讯会议）"
+              placeholder="例如：本周四 14:30 一面 · 腾讯会议"
               value={interviewNoteDraft}
               onChange={(event) => setInterviewNoteDraft(event.target.value)}
               style={{ flex: 1, minWidth: 140 }}
@@ -1128,14 +1191,16 @@ const JobBrief = ({
               title={extractedHint.source_excerpt}
             >
               <span className="brief-interview-hint-text">
-                识别到约面 · {extractedHint.suggested_time}
+                {extractedHint.suggested_time.trim()
+                  ? `识别到约面 · ${extractedHint.suggested_time.trim()}`
+                  : "识别到会议链接"}
               </span>
               <Button
                 size="small"
                 type="primary"
                 onClick={handleApplyInterviewHint}
               >
-                填入面试时间
+                {extractedHint.suggested_time.trim() ? "填入面试时间" : "填入会议链接"}
               </Button>
             </div>
           )}
@@ -1227,6 +1292,7 @@ const JobBrief = ({
                   const linkValid = Boolean(
                     round.meeting_link && isSafeExternalUrl(round.meeting_link),
                   );
+                  const roundParsed = parseInterviewDateTime(round.scheduled_at);
                   return (
                     <div className="brief-round-card" key={round.id}>
                       <div className="brief-round-row">
@@ -1256,6 +1322,16 @@ const JobBrief = ({
                             handleUpdateRound(round.id, { scheduled_at: event.target.value })
                           }
                         />
+                        {roundParsed && (
+                          <Button
+                            size="small"
+                            type="text"
+                            icon={<DownloadOutlined />}
+                            title="导出本轮日程"
+                            aria-label="导出本轮日程"
+                            onClick={() => void handleExportRoundIcs(round)}
+                          />
+                        )}
                         <Button
                           size="small"
                           type="text"

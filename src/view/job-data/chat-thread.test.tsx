@@ -196,4 +196,117 @@ describe("ChatThreadModal", () => {
     });
     expect(draftCall).toBe(2);
   });
+
+  it("优先调用 draft_followup_result，保留编辑/确认覆盖保护手工修改，并在复制后提供只读1-click阶段同步提示", async () => {
+    vi.mocked(invoke).mockClear();
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: writeTextMock },
+      configurable: true,
+    });
+    const onJobUpdated = vi.fn();
+
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "chat_messages_by_job") {
+        return { success: true, data: [], error: null };
+      }
+      if (command === "draft_followup_result") {
+        const style = (args as { style?: string } | undefined)?.style;
+        if (style === "confirm_interview") {
+          return {
+            success: true,
+            data: { text: "您好，确认参加面试。", used_llm: true, source: "llm" },
+            error: null,
+          };
+        }
+        if (style === "polite_decline") {
+          return {
+            success: true,
+            data: { text: "感谢邀请，本次暂不推进。", used_llm: false, source: "template" },
+            error: null,
+          };
+        }
+        return {
+          success: true,
+          data: { text: "默认高亮跟进", used_llm: true, source: "llm" },
+          error: null,
+        };
+      }
+      if (command === "job_update_crm") {
+        const patch = (args as { patch: { pipeline_stage?: string } }).patch;
+        return {
+          success: true,
+          data: { ...job, pipeline_stage: patch.pipeline_stage },
+          error: null,
+        };
+      }
+      return { success: true, data: null, error: null };
+    });
+
+    render(<ChatThreadPanel job={job} inline onJobUpdated={onJobUpdated} />);
+
+    // 1. 生成 confirm_interview
+    fireEvent.click(screen.getByRole("button", { name: "确认面试" }));
+    await waitFor(() =>
+      expect(screen.getByDisplayValue("您好，确认参加面试。")).toBeInTheDocument(),
+    );
+    expect(screen.getByText("AI 起草")).toBeInTheDocument();
+
+    // 2. 手工修改草稿后点击其他风格 -> 弹出内联覆盖确认，不立即覆盖
+    const textarea = screen.getByPlaceholderText("选择上方场景生成话术，或直接输入");
+    fireEvent.change(textarea, { target: { value: "我的手工定制约面回复" } });
+    fireEvent.click(screen.getByRole("button", { name: "礼貌跟进" }));
+
+    expect(screen.getByText(/确认覆盖/)).toBeInTheDocument();
+    expect(screen.getByDisplayValue("我的手工定制约面回复")).toBeInTheDocument();
+
+    // 点击「保留编辑」
+    fireEvent.click(screen.getByRole("button", { name: "保留编辑" }));
+    expect(screen.getByDisplayValue("我的手工定制约面回复")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "确认覆盖" })).not.toBeInTheDocument();
+
+    // 点击「换一版」也触发覆盖保护
+    fireEvent.click(screen.getByRole("button", { name: /换一版/ }));
+    expect(screen.getByRole("button", { name: "确认覆盖" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "保留编辑" }));
+
+    // 3. 复制 confirm_interview 话术 -> 显示「标记为已约面」1-click cue
+    fireEvent.click(screen.getByRole("button", { name: /复制话术/ }));
+    await waitFor(() => expect(writeTextMock).toHaveBeenCalledWith("我的手工定制约面回复"));
+    const markInterviewBtn = await screen.findByRole("button", { name: "标记为已约面" });
+    fireEvent.click(markInterviewBtn);
+
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("job_update_crm", {
+        id: job.id,
+        patch: { pipeline_stage: "interview_scheduled" },
+      }),
+    );
+    expect(onJobUpdated).toHaveBeenCalledWith(
+      expect.objectContaining({ pipeline_stage: "interview_scheduled" }),
+    );
+
+    // 4. 确认覆盖切换至 polite_decline 并复制 -> 显示「标记为已婉拒」
+    fireEvent.click(screen.getByRole("button", { name: "礼貌婉拒" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认覆盖" }));
+    await waitFor(() =>
+      expect(screen.getByDisplayValue("感谢邀请，本次暂不推进。")).toBeInTheDocument(),
+    );
+    expect(screen.getByText("本地模板")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /复制话术/ }));
+    const markRejectedBtn = await screen.findByRole("button", { name: "标记为已婉拒" });
+    fireEvent.click(markRejectedBtn);
+
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("job_update_crm", {
+        id: job.id,
+        patch: { pipeline_stage: "rejected" },
+      }),
+    );
+
+    // 严格只读：绝不调用任何自动发送命令
+    const invokedCommands = vi.mocked(invoke).mock.calls.map(([cmd]) => cmd);
+    expect(invokedCommands.some((cmd) => /send|reply/i.test(String(cmd)))).toBe(false);
+  });
 });

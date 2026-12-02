@@ -166,8 +166,8 @@ export type DraftFollowUpPayload =
 
 /**
  * Mirrors Rust `render_followup_fallback` so the UI can distinguish a backend static
- * fallback string from a genuinely LLM-generated draft when `draft_followup_message`
- * returns a plain string.
+ * fallback string from a genuinely LLM-generated draft when `draft_followup_result` or
+ * `draft_followup_message` returns a plain string.
  */
 export function buildBackendFallbackDraft(
   style: FollowUpStyle,
@@ -198,8 +198,8 @@ function normalizeDraftText(text: string): string {
 
 /**
  * Resolves both structured (`{ text/draft, source/used_llm }`) and legacy plain-string
- * payloads from `draft_followup_message`, reporting truthfully whether AI or local template
- * produced the draft.
+ * payloads from `draft_followup_result` / `draft_followup_message`, reporting truthfully
+ * whether AI or local template produced the draft.
  */
 export function resolveFollowUpDraftPayload(
   payload: DraftFollowUpPayload | null | undefined,

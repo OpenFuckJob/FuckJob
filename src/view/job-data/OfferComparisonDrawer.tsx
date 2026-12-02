@@ -1,0 +1,517 @@
+import { useMemo, useState } from "react";
+import { Button, Drawer, Empty, Segmented, Table, Tag } from "antd";
+import type { ColumnsType } from "antd/es/table";
+import type { InterviewJobAnalysis } from "../../types/analysis";
+import type { JobListItem, JobPipelineStage, OfferPackage } from "../../types/job-detail";
+
+export interface OfferComparisonDrawerProps {
+  open: boolean;
+  onClose: () => void;
+  jobs: JobListItem[];
+  analyses: Record<string, InterviewJobAnalysis>;
+  onInspectJob: (job: JobListItem) => void;
+}
+
+export type OfferComparisonSortMode = "annual_desc" | "match_desc" | "deadline_asc";
+
+export interface OfferDeadlineInfo {
+  raw: string;
+  timestampMs: number | null;
+  daysLeft: number | null;
+  urgency: "overdue" | "urgent" | "normal" | "none";
+  label: string;
+}
+
+export interface OfferComparisonRow {
+  key: string;
+  job: JobListItem;
+  baseMonthlyK: number | null;
+  months: number | null;
+  annualWan: number | null;
+  bonusNote: string;
+  equityNote: string;
+  signOnNote: string;
+  commuteNote: string;
+  deadline: OfferDeadlineInfo;
+  matchScore: number | null;
+  isPreliminaryMatch: boolean;
+}
+
+const DAY_MS = 86_400_000;
+
+const SORT_OPTIONS: Array<{ label: string; value: OfferComparisonSortMode }> = [
+  { label: "年包优先", value: "annual_desc" },
+  { label: "匹配优先", value: "match_desc" },
+  { label: "截止优先", value: "deadline_asc" },
+];
+
+function resolveEffectiveStageLocal(job: JobListItem): JobPipelineStage {
+  if (job.effective_stage) return job.effective_stage;
+  if (job.pipeline_stage) return job.pipeline_stage;
+  if (job.communication_status === "rejected") return "rejected";
+  if (job.communication_status === "interview_invited") return "interview_scheduled";
+  if (
+    job.communication_status === "replied" ||
+    job.is_reply ||
+    (job.unread_count ?? 0) > 0
+  ) {
+    return "replied";
+  }
+  if (job.is_send_resume) return "applied";
+  return "pending";
+}
+
+export function hasOfferPackage(pkg?: OfferPackage | null): boolean {
+  if (!pkg) return false;
+  if (typeof pkg.base_monthly_k === "number" && Number.isFinite(pkg.base_monthly_k) && pkg.base_monthly_k > 0) {
+    return true;
+  }
+  if (typeof pkg.months === "number" && Number.isFinite(pkg.months) && pkg.months > 0) {
+    return true;
+  }
+  return Boolean(
+    pkg.bonus_note?.trim() ||
+      pkg.equity_note?.trim() ||
+      pkg.sign_on_note?.trim() ||
+      pkg.commute_note?.trim() ||
+      pkg.deadline?.trim(),
+  );
+}
+
+export function calcAnnualPackageWan(pkg?: OfferPackage | null): number | null {
+  if (!pkg) return null;
+  const base = pkg.base_monthly_k;
+  const months = pkg.months;
+  if (
+    typeof base === "number" &&
+    Number.isFinite(base) &&
+    base > 0 &&
+    typeof months === "number" &&
+    Number.isFinite(months) &&
+    months > 0
+  ) {
+    return Number(((base * months) / 10).toFixed(1));
+  }
+  return null;
+}
+
+export function getJobMatchScore(
+  job: JobListItem,
+  analysis?: InterviewJobAnalysis,
+): { score: number | null; isPreliminary: boolean } {
+  if (analysis && !analysis.parse_error && Number.isFinite(analysis.match_score)) {
+    return { score: analysis.match_score, isPreliminary: false };
+  }
+  if (typeof job.pre_match_score === "number" && Number.isFinite(job.pre_match_score)) {
+    return { score: job.pre_match_score, isPreliminary: true };
+  }
+  return { score: null, isPreliminary: false };
+}
+
+function parseLocalCalendarDate(raw: string): Date | null {
+  const ymd = /^(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})[日号]?$/.exec(raw);
+  if (ymd) {
+    const year = Number(ymd[1]);
+    const month = Number(ymd[2]);
+    const day = Number(ymd[3]);
+    const dt = new Date(year, month - 1, day, 0, 0, 0, 0);
+    if (
+      !Number.isNaN(dt.getTime()) &&
+      dt.getFullYear() === year &&
+      dt.getMonth() === month - 1 &&
+      dt.getDate() === day
+    ) {
+      return dt;
+    }
+    return null;
+  }
+  const parsedMs = Date.parse(raw);
+  if (!Number.isFinite(parsedMs)) return null;
+  const dt = new Date(parsedMs);
+  return new Date(dt.getFullYear(), dt.getMonth(), dt.getDate(), 0, 0, 0, 0);
+}
+
+export function getOfferDeadlineInfo(
+  deadline?: string | null,
+  now: Date = new Date(),
+): OfferDeadlineInfo {
+  const raw = (deadline ?? "").trim();
+  if (!raw) {
+    return { raw: "", timestampMs: null, daysLeft: null, urgency: "none", label: "-" };
+  }
+
+  const targetDay = parseLocalCalendarDate(raw);
+  if (!targetDay) {
+    return { raw, timestampMs: null, daysLeft: null, urgency: "none", label: raw };
+  }
+
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+  const daysLeft = Math.round((targetDay.getTime() - todayStart.getTime()) / DAY_MS);
+
+  if (daysLeft < 0) {
+    return {
+      raw,
+      timestampMs: targetDay.getTime(),
+      daysLeft,
+      urgency: "overdue",
+      label: `已逾期 ${Math.abs(daysLeft)} 天`,
+    };
+  }
+  if (daysLeft === 0) {
+    return {
+      raw,
+      timestampMs: targetDay.getTime(),
+      daysLeft,
+      urgency: "urgent",
+      label: "今日截止",
+    };
+  }
+  if (daysLeft <= 3) {
+    return {
+      raw,
+      timestampMs: targetDay.getTime(),
+      daysLeft,
+      urgency: "urgent",
+      label: `剩余 ${daysLeft} 天`,
+    };
+  }
+  return {
+    raw,
+    timestampMs: targetDay.getTime(),
+    daysLeft,
+    urgency: "normal",
+    label: `剩余 ${daysLeft} 天`,
+  };
+}
+
+export function buildOfferComparisonRows(
+  jobs: JobListItem[],
+  analyses: Record<string, InterviewJobAnalysis>,
+  sortMode: OfferComparisonSortMode,
+  now: Date = new Date(),
+): OfferComparisonRow[] {
+  const rows: OfferComparisonRow[] = jobs
+    .filter(
+      (job) =>
+        resolveEffectiveStageLocal(job) === "offer" || hasOfferPackage(job.offer_package),
+    )
+    .map((job) => {
+      const pkg = job.offer_package ?? null;
+      const baseMonthlyK =
+        typeof pkg?.base_monthly_k === "number" &&
+        Number.isFinite(pkg.base_monthly_k) &&
+        pkg.base_monthly_k > 0
+          ? pkg.base_monthly_k
+          : null;
+      const months =
+        typeof pkg?.months === "number" && Number.isFinite(pkg.months) && pkg.months > 0
+          ? pkg.months
+          : null;
+      const annualWan = calcAnnualPackageWan(pkg);
+      const match = getJobMatchScore(job, analyses[job.id]);
+      return {
+        key: job.id,
+        job,
+        baseMonthlyK,
+        months,
+        annualWan,
+        bonusNote: pkg?.bonus_note?.trim() || "",
+        equityNote: pkg?.equity_note?.trim() || "",
+        signOnNote: pkg?.sign_on_note?.trim() || "",
+        commuteNote: pkg?.commute_note?.trim() || "",
+        deadline: getOfferDeadlineInfo(pkg?.deadline, now),
+        matchScore: match.score,
+        isPreliminaryMatch: match.isPreliminary,
+      };
+    });
+
+  rows.sort((a, b) => {
+    if (sortMode === "annual_desc") {
+      const diff = (b.annualWan ?? -1) - (a.annualWan ?? -1);
+      if (diff !== 0) return diff;
+      const matchDiff = (b.matchScore ?? -1) - (a.matchScore ?? -1);
+      if (matchDiff !== 0) return matchDiff;
+      return (a.deadline.timestampMs ?? Infinity) - (b.deadline.timestampMs ?? Infinity);
+    }
+    if (sortMode === "match_desc") {
+      const matchDiff = (b.matchScore ?? -1) - (a.matchScore ?? -1);
+      if (matchDiff !== 0) return matchDiff;
+      return (b.annualWan ?? -1) - (a.annualWan ?? -1);
+    }
+    const deadlineDiff =
+      (a.deadline.timestampMs ?? Infinity) - (b.deadline.timestampMs ?? Infinity);
+    if (deadlineDiff !== 0) return deadlineDiff;
+    return (b.annualWan ?? -1) - (a.annualWan ?? -1);
+  });
+
+  return rows;
+}
+
+export default function OfferComparisonDrawer({
+  open,
+  onClose,
+  jobs,
+  analyses,
+  onInspectJob,
+}: OfferComparisonDrawerProps) {
+  const [sortMode, setSortMode] = useState<OfferComparisonSortMode>("annual_desc");
+
+  const rows = useMemo(
+    () => buildOfferComparisonRows(jobs, analyses, sortMode),
+    [analyses, jobs, sortMode],
+  );
+
+  const summary = useMemo(() => {
+    const annualValues = rows
+      .map((row) => row.annualWan)
+      .filter((val): val is number => val !== null);
+    const matchValues = rows
+      .map((row) => row.matchScore)
+      .filter((val): val is number => val !== null);
+    const deadlineRows = rows
+      .filter((row) => row.deadline.timestampMs !== null)
+      .sort((a, b) => (a.deadline.timestampMs ?? Infinity) - (b.deadline.timestampMs ?? Infinity));
+
+    const maxAnnualRow =
+      rows
+        .filter((row) => row.annualWan !== null)
+        .sort((a, b) => (b.annualWan ?? -1) - (a.annualWan ?? -1))[0] ?? null;
+    const maxAnnualWan = maxAnnualRow?.annualWan ?? null;
+    const maxMatchRow =
+      rows
+        .filter((row) => row.matchScore !== null)
+        .sort((a, b) => (b.matchScore ?? -1) - (a.matchScore ?? -1))[0] ?? null;
+    const maxMatchScore = maxMatchRow?.matchScore ?? null;
+    const nearestDeadline = deadlineRows[0] ?? null;
+
+    return {
+      maxAnnualWan,
+      maxAnnualCompany: maxAnnualRow?.job.company_name || "",
+      comparableAnnualCount: annualValues.length,
+      maxMatchScore,
+      maxMatchCompany: maxMatchRow?.job.company_name || "",
+      comparableMatchCount: matchValues.length,
+      nearestDeadline,
+    };
+  }, [rows]);
+
+  const columns: ColumnsType<OfferComparisonRow> = [
+    {
+      title: "岗位",
+      key: "job",
+      fixed: "left",
+      width: 210,
+      render: (_: unknown, row: OfferComparisonRow) => (
+        <div className="offer-compare-job-cell">
+          <div className="offer-compare-company">{row.job.company_name || "未知公司"}</div>
+          <div className="offer-compare-title" title={row.job.title}>
+            {row.job.title}
+          </div>
+        </div>
+      ),
+    },
+    {
+      title: "匹配度",
+      key: "match",
+      width: 120,
+      render: (_: unknown, row: OfferComparisonRow) => {
+        if (row.matchScore === null) return "-";
+        const isBest =
+          summary.comparableMatchCount >= 2 && row.matchScore === summary.maxMatchScore;
+        const color =
+          row.matchScore >= 80 ? "green" : row.matchScore >= 60 ? "gold" : "red";
+        return (
+          <div className="offer-compare-metric-cell">
+            <Tag color={color} style={{ margin: 0 }}>
+              {row.isPreliminaryMatch ? `初筛 ${row.matchScore}` : `${row.matchScore} 分`}
+            </Tag>
+            {isBest && (
+              <Tag color="green" style={{ margin: 0 }}>
+                最高匹配
+              </Tag>
+            )}
+          </div>
+        );
+      },
+    },
+    {
+      title: "月薪",
+      key: "base",
+      width: 84,
+      render: (_: unknown, row: OfferComparisonRow) =>
+        row.baseMonthlyK !== null ? `${row.baseMonthlyK}K` : "-",
+    },
+    {
+      title: "薪资月数",
+      key: "months",
+      width: 92,
+      render: (_: unknown, row: OfferComparisonRow) =>
+        row.months !== null ? `${row.months} 个月` : "-",
+    },
+    {
+      title: "预估年包",
+      key: "annual",
+      width: 132,
+      render: (_: unknown, row: OfferComparisonRow) => {
+        if (row.annualWan === null) return "-";
+        const isBest =
+          summary.comparableAnnualCount >= 2 && row.annualWan === summary.maxAnnualWan;
+        return (
+          <div className="offer-compare-metric-cell">
+            <span className="offer-compare-annual">{row.annualWan.toFixed(1)} 万</span>
+            {isBest && (
+              <Tag color="gold" style={{ margin: 0 }}>
+                最高年包
+              </Tag>
+            )}
+          </div>
+        );
+      },
+    },
+    {
+      title: "年终奖",
+      dataIndex: "bonusNote",
+      key: "bonusNote",
+      width: 130,
+      render: (val: string) => val || "-",
+    },
+    {
+      title: "期权股票",
+      dataIndex: "equityNote",
+      key: "equityNote",
+      width: 130,
+      render: (val: string) => val || "-",
+    },
+    {
+      title: "签字费",
+      dataIndex: "signOnNote",
+      key: "signOnNote",
+      width: 120,
+      render: (val: string) => val || "-",
+    },
+    {
+      title: "通勤情况",
+      dataIndex: "commuteNote",
+      key: "commuteNote",
+      width: 130,
+      render: (val: string) => val || "-",
+    },
+    {
+      title: "截止日期",
+      key: "deadline",
+      width: 138,
+      render: (_: unknown, row: OfferComparisonRow) => {
+        if (!row.deadline.raw) return "-";
+        const tagColor =
+          row.deadline.urgency === "overdue"
+            ? "red"
+            : row.deadline.urgency === "urgent"
+              ? "orange"
+              : row.deadline.urgency === "normal"
+                ? "blue"
+                : undefined;
+        return (
+          <div className="offer-compare-metric-cell">
+            <span>{row.deadline.raw}</span>
+            {row.deadline.daysLeft !== null && (
+              <Tag color={tagColor} style={{ margin: 0 }}>
+                {row.deadline.label}
+              </Tag>
+            )}
+          </div>
+        );
+      },
+    },
+    {
+      title: "操作",
+      key: "action",
+      fixed: "right",
+      width: 92,
+      render: (_: unknown, row: OfferComparisonRow) => (
+        <Button type="link" size="small" onClick={() => onInspectJob(row.job)}>
+          查看详情
+        </Button>
+      ),
+    },
+  ];
+
+  return (
+    <Drawer
+      title={rows.length > 0 ? `Offer 对比 · ${rows.length}` : "Offer 对比"}
+      width={840}
+      open={open}
+      onClose={onClose}
+      destroyOnHidden
+      extra={
+        rows.length > 0 ? (
+          <Segmented<OfferComparisonSortMode>
+            size="small"
+            value={sortMode}
+            onChange={setSortMode}
+            options={SORT_OPTIONS}
+          />
+        ) : null
+      }
+    >
+      <div className="offer-compare-body">
+        {rows.length === 0 ? (
+          <Empty
+            image={Empty.PRESENTED_IMAGE_SIMPLE}
+            description="暂无 Offer 方案"
+            style={{ padding: "48px 0" }}
+          />
+        ) : (
+          <>
+            <div className="insights-kpi-grid">
+              <div className="insights-kpi-card">
+                <span className="insights-kpi-label">Offer 数量</span>
+                <span className="insights-kpi-value">{rows.length}</span>
+                <span className="insights-kpi-sub">
+                  已填年包 {summary.comparableAnnualCount} 份
+                </span>
+              </div>
+              <div className="insights-kpi-card">
+                <span className="insights-kpi-label">最高年包</span>
+                <span className="insights-kpi-value">
+                  {summary.maxAnnualWan !== null ? `${summary.maxAnnualWan.toFixed(1)} 万` : "-"}
+                </span>
+                <span className="insights-kpi-sub">
+                  {summary.maxAnnualCompany || "-"}
+                </span>
+              </div>
+              <div className="insights-kpi-card">
+                <span className="insights-kpi-label">最高匹配</span>
+                <span className="insights-kpi-value">
+                  {summary.maxMatchScore !== null ? `${summary.maxMatchScore} 分` : "-"}
+                </span>
+                <span className="insights-kpi-sub">
+                  {summary.maxMatchCompany || `已评估 ${summary.comparableMatchCount} 份`}
+                </span>
+              </div>
+              <div className="insights-kpi-card">
+                <span className="insights-kpi-label">最近截止</span>
+                <span className="insights-kpi-value">
+                  {summary.nearestDeadline ? summary.nearestDeadline.deadline.label : "-"}
+                </span>
+                <span className="insights-kpi-sub">
+                  {summary.nearestDeadline
+                    ? `${summary.nearestDeadline.job.company_name} · ${summary.nearestDeadline.deadline.raw}`
+                    : "-"}
+                </span>
+              </div>
+            </div>
+
+            <Table<OfferComparisonRow>
+              size="small"
+              rowKey="key"
+              columns={columns}
+              dataSource={rows}
+              pagination={false}
+              scroll={{ x: "max-content" }}
+            />
+          </>
+        )}
+      </div>
+    </Drawer>
+  );
+}
