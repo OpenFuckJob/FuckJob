@@ -73,7 +73,7 @@ pub async fn reply_unread_on_page(
 ) -> Result<Vec<ChatMessage>, anyhow::Error> {
     let config = config.clone();
     logger::info("正在打开猎聘沟通面板")?;
-    page.get(LIEPIN_USER_HOME_URL)?;
+    browser::navigate_with_retry(page, LIEPIN_USER_HOME_URL, 2)?;
 
     // 会话列表是抽屉打开那一刻才拉的，记录器必须赶在那次点击之前挂上
     let mut since = open_chat_drawer(page)?;
@@ -1064,6 +1064,8 @@ mod tests {
             pipeline_stage: None,
             notes: None,
             interview_at: None,
+            search_query: None,
+            greet_mode: None,
             created_at: String::new(),
             resume_sent_at: None,
             updated_at: String::new(),

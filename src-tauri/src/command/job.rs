@@ -416,6 +416,8 @@ mod communication_status_tests {
             profile_id: None,
             profile_name: None,
             profile_snapshot_id: None,
+            search_query: None,
+            greet_mode: None,
             title: format!("{id} title"),
             company_name: format!("{id} company"),
             detail: String::new(),

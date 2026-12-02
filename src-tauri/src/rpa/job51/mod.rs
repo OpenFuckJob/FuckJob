@@ -13,7 +13,7 @@ use crate::{
     rpa::{
         common::RpaJob,
         human_pace::GreetPacer,
-        run_flow::{current_job_task_id, is_job_task_stop_requested},
+        run_flow::{current_job_task_id, is_job_task_stop_requested, PLATFORM_DAILY_CAP_PREFIX},
         schedule::{BudgetVerdict, RoundBudget},
     },
     verify,
@@ -71,6 +71,46 @@ impl QueryRoundCursor {
 }
 thread_local! { static QUERY_ROUND_CURSOR: RefCell<QueryRoundCursor> = RefCell::new(QueryRoundCursor::default()); }
 
+fn build_search_pairs(
+    job_filter_config: &crate::config::JobFilterConfig,
+) -> Vec<(String, Option<i64>)> {
+    let mut seen_queries = HashSet::new();
+    let mut queries = Vec::new();
+    for raw in job_filter_config.effective_queries() {
+        for q in search_queries(&raw) {
+            if seen_queries.insert(q.to_lowercase()) {
+                queries.push(q);
+            }
+        }
+    }
+    let cities = job_filter_config.effective_cities();
+    let cities = if cities.is_empty() {
+        vec![None]
+    } else {
+        cities
+    };
+    let mut pairs = Vec::with_capacity(queries.len() * cities.len());
+    for query in &queries {
+        for &city in &cities {
+            pairs.push((query.clone(), city));
+        }
+    }
+    pairs
+}
+
+fn search_url_for_pair(
+    config: &AppRuntimeConfig,
+    query: &str,
+    city: Option<i64>,
+) -> Result<String> {
+    if config.job_filter_config.city == city {
+        return filters::search_url(config, query);
+    }
+    let mut scoped = config.clone();
+    scoped.job_filter_config.city = city;
+    filters::search_url(&scoped, query)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApplyPreview { pub job: RpaJob, pub confidence: u8, pub reason: String }
 thread_local! { static PREVIEWS: RefCell<Option<(usize, Vec<ApplyPreview>)>> = const { RefCell::new(None) }; }
@@ -85,8 +125,8 @@ pub async fn prepare_public_jobs(config: &AppRuntimeConfig, limit: usize) -> Res
         let mut result=Vec::new();
         let mut seen=HashSet::new();
         let mut pacer=GreetPacer::new(&config.humanize_config,limit.try_into().context("读取岗位数量超出范围")?);
-        for query in search_queries(config.job_filter_config.query.as_deref().unwrap_or_default()) {
-            list.get(&filters::search_url(&config,&query)?)?;
+        for (query, city) in build_search_pairs(&config.job_filter_config) {
+            browser::navigate_with_retry(list, &search_url_for_pair(&config, &query, city)?, 2)?;
             wait_list(list).await?;
             let jobs:Vec<RpaJob>=serde_json::from_value(js(list,"collectJobs51(document)")?)?;
             for mut job in jobs {
@@ -94,30 +134,44 @@ pub async fn prepare_public_jobs(config: &AppRuntimeConfig, limit: usize) -> Res
                 let id=format!("51job:{}",job.platform_job_id);
                 if job_detail_dao::get_by_id(&id)?.is_some_and(|job|job.is_send_resume || job.resume_delivery_pending) { continue; }
                 read_detail_url(list,&mut job)?;
-                let page=browser::new_stealth_tab(connection)?;
-                let read=async {
-                    page.get(&job.detail_url)?;
-                    for _ in 0..40 {
-                        let state=js(&page,&format!("applyState51(document,{})",json!(job.platform_job_id)))?;
-                        if matches!(state["kind"].as_str(), Some("blocked" | "blocked_timeout")) {
-                            if !resolve_slider(&page).await? {
-                                let _ = browser::retain_task_tab(&page);
-                                bail!("51job公开详情需要完成滑动验证，已保留页面");
+                let read = {
+                    let mut scoped = browser::ScopedTab::new(browser::new_stealth_tab(connection)?);
+                    let mut should_retain = false;
+                    let outcome = {
+                        let page = scoped.page();
+                        async {
+                            page.get(&job.detail_url)?;
+                            for _ in 0..40 {
+                                let state=js(page,&format!("applyState51(document,{})",json!(job.platform_job_id)))?;
+                                if matches!(state["kind"].as_str(), Some("blocked" | "blocked_timeout")) {
+                                    if !resolve_slider(page).await? {
+                                        let _ = browser::retain_task_tab(page);
+                                        should_retain = true;
+                                        bail!("51job公开详情需要完成滑动验证，已保留页面");
+                                    }
+                                    continue;
+                                }
+                                if matches!(state["kind"].as_str(),Some("login" | "limit")) {
+                                    let _ = browser::retain_task_tab(page);
+                                    should_retain = true;
+                                    if state["kind"].as_str() == Some("limit") {
+                                        bail!("{} 51job公开详情需要处理limit，已保留页面", PLATFORM_DAILY_CAP_PREFIX);
+                                    }
+                                    bail!("51job公开详情需要处理{}，已保留页面",state["kind"]);
+                                }
+                                let detail=js(page,"text51(document.querySelector('.job_msg'))")?;
+                                job.detail=detail.as_str().unwrap_or_default().to_string();
+                                if !job.detail.is_empty(){break;}
+                                tokio::time::sleep(Duration::from_millis(250)).await;
                             }
-                            continue;
-                        }
-                        if matches!(state["kind"].as_str(),Some("login" | "limit")) {
-                            let _ = browser::retain_task_tab(&page);
-                            bail!("51job公开详情需要处理{}，已保留页面",state["kind"]);
-                        }
-                        let detail=js(&page,"text51(document.querySelector('.job_msg'))")?;
-                        job.detail=detail.as_str().unwrap_or_default().to_string();
-                        if !job.detail.is_empty(){break;}
-                        tokio::time::sleep(Duration::from_millis(250)).await;
+                            Ok::<_,anyhow::Error>(!job.detail.trim().is_empty() && verify::filter_decision(&job,&config).matched)
+                        }.await
+                    };
+                    if should_retain || is_job_task_stop_requested() {
+                        scoped.retain();
                     }
-                    Ok::<_,anyhow::Error>(!job.detail.trim().is_empty() && verify::filter_decision(&job,&config).matched)
-                }.await;
-                if read.is_ok() && !is_job_task_stop_requested() { let _=page.close(); }
+                    outcome
+                };
                 if read? { result.push(job); }
                 if result.len()>=limit.max(1) { return Ok(result); }
                 if !pacer.after_greet(false).await { return Ok(result); }
@@ -521,18 +575,32 @@ pub async fn login_check() -> Result<Value> {
 pub async fn login() -> Result<String> {
     browser::with_browser(|connection| Box::pin(async move {
         // Leave the QR page alive for phone authentication without replacing an existing job tab.
-        let login_page=browser::new_stealth_tab(connection)?;
-        let page=&login_page;
-        page.get(LOGIN)?;
-        let mut qr_requested = false;
-        for _ in 0..30 {
-            if !qr_requested && js(page,"markQrEntry51(document)")? == true {
-                page.click("[data-fj-51-qr='1']")?;
-                qr_requested = true;
+        let mut login_tab = browser::ScopedTab::new(browser::new_stealth_tab(connection)?);
+        let encoded_qr = {
+            let page = login_tab.page();
+            page.get(LOGIN)?;
+            let mut qr_requested = false;
+            let mut found = None;
+            for _ in 0..30 {
+                if !qr_requested && js(page, "markQrEntry51(document)")? == true {
+                    page.click("[data-fj-51-qr='1']")?;
+                    qr_requested = true;
+                }
+                let value = js(page, "qrDataUrl51(document)")?;
+                if let Some(encoded) = value
+                    .as_str()
+                    .and_then(|s| s.split_once(";base64,").map(|(_, b)| b))
+                {
+                    found = Some(encoded.to_string());
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
             }
-            let value=js(page,"qrDataUrl51(document)")?;
-            if let Some(encoded)=value.as_str().and_then(|s|s.split_once(";base64,").map(|(_,b)|b)) { return Ok(encoded.into()); }
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            found
+        };
+        if let Some(encoded) = encoded_qr {
+            login_tab.retain();
+            return Ok(encoded);
         }
         bail!("未读取到51job登录二维码，请在浏览器完成登录后重新检查")
     })).await
@@ -614,13 +682,8 @@ pub async fn deliver_on_page(
         if acceptance_scope_finished(Some(ids),&seen) { return Ok(()); }
     }
     let mut pacer = GreetPacer::new(&config.humanize_config, budget.max_greets);
-    let query = config
-        .job_filter_config
-        .query
-        .as_deref()
-        .unwrap_or_default()
-        .trim();
-    if query.is_empty() {
+    let mut search_pairs = build_search_pairs(&config.job_filter_config);
+    if search_pairs.is_empty() {
         bail!("请设置岗位关键词");
     }
     if !config.llm_active()
@@ -635,19 +698,28 @@ pub async fn deliver_on_page(
         bail!("51job直接投递需要配置模型与简历正文");
     }
     refresh_stale_slider_pages(connection).await?;
-    let mut queries = search_queries(query);
-    if queries.is_empty() {
-        bail!("岗位关键词为空，请填写至少一个关键词");
-    }
-    // A short periodic round must not always spend its budget on the first keyword.
-    let task_id=current_job_task_id();
-    let start=QUERY_ROUND_CURSOR.with(|cursor|cursor.borrow_mut().start_index(task_id.as_deref(),queries.len()));
-    queries.rotate_left(start);
-    for query in queries {
+    // A short periodic round must not always spend its budget on the first keyword/city pair.
+    let task_id = current_job_task_id();
+    let start = QUERY_ROUND_CURSOR
+        .with(|cursor| cursor.borrow_mut().start_index(task_id.as_deref(), search_pairs.len()));
+    search_pairs.rotate_left(start);
+    for (pair_idx, (query, city)) in search_pairs.iter().enumerate() {
         if round_finished(&budget, delivered, started, failures)? {
             return Ok(());
         }
-        page.get(&filters::search_url(config, &query)?)?;
+        if search_pairs.len() > 1 {
+            let city_label = city
+                .and_then(crate::utils::site::get_name_by_code)
+                .unwrap_or_else(|| "不限".to_string());
+            logger::info(format!(
+                "51job 切换搜索条件（{}/{}）：关键词「{}」· 城市「{}」",
+                pair_idx + 1,
+                search_pairs.len(),
+                query,
+                city_label
+            ))?;
+        }
+        browser::navigate_with_retry(page, &search_url_for_pair(config, query, *city)?, 2)?;
         wait_list(page).await?;
         let mut page_signatures = HashSet::new();
         for _ in 0..50 {
@@ -674,11 +746,12 @@ pub async fn deliver_on_page(
                 {
                     continue;
                 }
-                let pre_decision = verify::pre_filter_decision(
+                let pre_decision = verify::pre_filter_decision_with_global(
                     &job.title,
                     &job.company_name,
                     &job.salary,
                     &config.job_filter_config,
+                    &config.global_company_blacklist,
                 );
                 if !pre_decision.matched {
                     logger::info(format!(
@@ -708,7 +781,7 @@ pub async fn deliver_on_page(
                     continue;
                 }
                 let result = abort_round_on_browser_disconnect(
-                    process_job(connection, page, &mut job, config).await,
+                    process_job(connection, page, &mut job, config, query.as_str()).await,
                 )?;
                 let result = match result {
                     Err(error) if is_fatal_access_error(&error) => return Err(error),
@@ -825,7 +898,8 @@ async fn wait_list(page: &Page) -> Result<()> {
 
 fn is_fatal_access_error(error: &anyhow::Error) -> bool {
     let msg = error.to_string();
-    msg.contains("51job详情页要求处理")
+    msg.contains(PLATFORM_DAILY_CAP_PREFIX)
+        || msg.contains("51job详情页要求处理")
         || msg.contains("51job 页面要求处理")
         || msg.contains("51job投递中断")
         || msg.contains("51job 需要完成网页验证")
@@ -846,6 +920,10 @@ async fn check_list_access(page: &Page) -> Result<()> {
             browser::retain_task_tab(page)?;
             bail!("51job 登录已失效，请重新登录");
         }
+        Some("limit") => {
+            browser::retain_task_tab(page)?;
+            bail!("{} 51job 页面要求处理：limit", PLATFORM_DAILY_CAP_PREFIX);
+        }
         _ => Ok(()),
     }
 }
@@ -855,6 +933,7 @@ async fn process_job(
     list: &Page,
     job: &mut RpaJob,
     config: &AppRuntimeConfig,
+    active_query: &str,
 ) -> Result<bool> {
     if !acceptance_allows(ACCEPTANCE_JOB_IDS.get(), &job.platform_job_id) {
         return Ok(false);
@@ -866,21 +945,37 @@ async fn process_job(
         tab.tab_id()!=list.tab_id() && tab.url().ok().is_some_and(|url|same_detail_job(&url,&job.platform_job_id))
     });
     let reused=existing.is_some();
-    let tab = match existing { Some(tab)=>tab, None=>browser::new_stealth_tab(connection)? };
     if reused { logger::info(format!("51job复用已打开的岗位详情：{}",job.title))?; }
-    let result = process_detail(&tab, job, config, !reused).await;
+    let mut owned_tab = if existing.is_none() {
+        Some(browser::ScopedTab::new(browser::new_stealth_tab(connection)?))
+    } else {
+        None
+    };
+    let result = {
+        let tab = owned_tab
+            .as_ref()
+            .map(browser::ScopedTab::page)
+            .or(existing.as_ref())
+            .expect("51job detail tab present");
+        let res = process_detail(tab, job, config, !reused, active_query).await;
+        if res.as_ref().is_err_and(is_fatal_access_error) {
+            let _ = browser::retain_task_tab(tab);
+        }
+        res
+    };
     let retain_on_error = result.as_ref().is_err_and(is_fatal_access_error);
     if retain_on_error {
-        let _ = browser::retain_task_tab(&tab);
+        if let Some(mut scoped) = owned_tab.take() {
+            scoped.retain();
+        }
     }
     let pending=job_detail_dao::get_by_id(&format!("51job:{}",job.platform_job_id))?.is_some_and(|record|record.resume_delivery_pending);
-    if should_close_detail_tab(reused, is_job_task_stop_requested() || retain_on_error, pending) {
-        return preserve_job_result_after_cleanup(
-            result,
-            browser::close_task_target(&tab),
-            |message| logger::warning(message),
-        );
+    if !should_close_detail_tab(reused, is_job_task_stop_requested() || retain_on_error, pending) {
+        if let Some(mut scoped) = owned_tab.take() {
+            scoped.retain();
+        }
     }
+    drop(owned_tab);
     result
 }
 
@@ -888,6 +983,7 @@ fn should_close_detail_tab(reused: bool, stopped: bool, pending: bool) -> bool {
     !reused && !stopped && !pending
 }
 
+#[cfg(test)]
 fn preserve_job_result_after_cleanup(
     result: Result<bool>,
     cleanup: Result<()>,
@@ -929,7 +1025,13 @@ fn read_detail_url(list: &Page, job: &mut RpaJob) -> Result<()> {
     Ok(())
 }
 
-async fn process_detail(page: &Page, job: &mut RpaJob, config: &AppRuntimeConfig, navigate: bool) -> Result<bool> {
+async fn process_detail(
+    page: &Page,
+    job: &mut RpaJob,
+    config: &AppRuntimeConfig,
+    navigate: bool,
+    active_query: &str,
+) -> Result<bool> {
     if navigate { page.get(&job.detail_url)?; }
     for _ in 0..40 {
         if is_job_task_stop_requested() {
@@ -945,10 +1047,15 @@ async fn process_detail(page: &Page, job: &mut RpaJob, config: &AppRuntimeConfig
                 let _ = browser::retain_task_tab(page);
                 bail!("51job详情页要求处理：blocked");
             }
-            "login" | "limit" => {
-                logger::warning(format!("51job详情页需要处理{}，已停止当前任务并保留页面", state["kind"]))?;
+            "limit" => {
+                logger::warning("51job详情页达到每日投递上限，已停止当前任务并保留页面")?;
                 let _ = browser::retain_task_tab(page);
-                bail!("51job详情页要求处理：{}", state["kind"]);
+                bail!("{} 51job详情页要求处理：limit", PLATFORM_DAILY_CAP_PREFIX);
+            }
+            "login" => {
+                logger::warning("51job详情页需要处理login，已停止当前任务并保留页面")?;
+                let _ = browser::retain_task_tab(page);
+                bail!("51job详情页要求处理：login");
             }
             _ => {}
         }
@@ -986,7 +1093,7 @@ async fn process_detail(page: &Page, job: &mut RpaJob, config: &AppRuntimeConfig
         return Ok(false);
     }
     let id = format!("51job:{}", job.platform_job_id);
-    let mut record = build_record(job, config);
+    let mut record = build_record(job, config, active_query);
     auto_analysis::schedule(&record, AnalysisTrigger::FilterPassed, config);
     let state = js(
         page,
@@ -1001,9 +1108,13 @@ async fn process_detail(page: &Page, job: &mut RpaJob, config: &AppRuntimeConfig
                 bail!("51job 页面要求处理：blocked");
             }
         }
-        "login" | "limit" => {
+        "limit" => {
             let _ = browser::retain_task_tab(page);
-            bail!("51job 页面要求处理：{}", state["kind"]);
+            bail!("{} 51job 页面要求处理：limit", PLATFORM_DAILY_CAP_PREFIX);
+        }
+        "login" => {
+            let _ = browser::retain_task_tab(page);
+            bail!("51job 页面要求处理：login");
         }
         _ => return Ok(false),
     }
@@ -1070,9 +1181,13 @@ async fn process_detail(page: &Page, job: &mut RpaJob, config: &AppRuntimeConfig
                     bail!("51job投递中断：blocked");
                 }
             }
-            "login" | "limit" => {
+            "limit" => {
                 let _ = browser::retain_task_tab(page);
-                bail!("51job投递中断：{}", state["kind"]);
+                bail!("{} 51job投递中断：limit", PLATFORM_DAILY_CAP_PREFIX);
+            }
+            "login" => {
+                let _ = browser::retain_task_tab(page);
+                bail!("51job投递中断：login");
             }
             "failed" | "dialog" => bail!("51job未确认投递成功：{}", state),
             _ => {}
@@ -1174,9 +1289,28 @@ async fn select_resume(page: &Page) -> Result<()> {
     bail!("51job 简历提交后弹窗仍未关闭，保留待办防止重复提交");
 }
 
-fn build_record(job: &RpaJob, config: &AppRuntimeConfig) -> JobDetail {
+fn greet_mode_label(config: &AppRuntimeConfig) -> String {
+    if config.greet_config.enable_llm && config.llm_active() {
+        "llm".to_string()
+    } else {
+        "static".to_string()
+    }
+}
+
+fn build_record(job: &RpaJob, config: &AppRuntimeConfig, active_query: &str) -> JobDetail {
     let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let profile = config.active_job_profile.as_ref();
+    let search_query = (!active_query.trim().is_empty())
+        .then(|| active_query.trim().to_string())
+        .or_else(|| {
+            config
+                .job_filter_config
+                .query
+                .as_deref()
+                .map(str::trim)
+                .filter(|q| !q.is_empty())
+                .map(str::to_string)
+        });
     JobDetail {
         resume_delivery_pending: false,
         source_url: Some(job.detail_url.clone()),
@@ -1196,6 +1330,8 @@ fn build_record(job: &RpaJob, config: &AppRuntimeConfig) -> JobDetail {
         pipeline_stage: None,
         notes: None,
         interview_at: None,
+        search_query,
+        greet_mode: Some(greet_mode_label(config)),
         created_at: now.clone(),
         resume_sent_at: None,
         updated_at: now,
@@ -1398,5 +1534,51 @@ mod tests {
         assert!(prompt.contains("Java后端与AI工程师"));
         assert!(prompt.contains("开发"));
         assert!(prompt.contains("PRIVATE_RESUME"));
+    }
+
+    #[test]
+    fn job51_daily_cap_errors_are_fatal_and_carry_prefix() {
+        let err = anyhow::anyhow!("{} 51job详情页要求处理：limit", PLATFORM_DAILY_CAP_PREFIX);
+        assert!(is_fatal_access_error(&err));
+        assert!(err.to_string().contains(PLATFORM_DAILY_CAP_PREFIX));
+
+        let err2 = anyhow::anyhow!("{} 51job投递中断：limit", PLATFORM_DAILY_CAP_PREFIX);
+        assert!(is_fatal_access_error(&err2));
+    }
+
+    #[test]
+    fn job51_search_pairs_and_record_capture_active_query_and_city_urls() {
+        let mut config = crate::config::default_app_config();
+        config.job_filter_config.query = Some("Rust, Go".to_string());
+        config.job_filter_config.cities = vec![101280600, 101010100];
+        let pairs = build_search_pairs(&config.job_filter_config);
+        assert_eq!(
+            pairs,
+            vec![
+                ("Rust".to_string(), Some(101280600)),
+                ("Rust".to_string(), Some(101010100)),
+                ("Go".to_string(), Some(101280600)),
+                ("Go".to_string(), Some(101010100)),
+            ]
+        );
+
+        let url = search_url_for_pair(&config, "Go", Some(101010100)).unwrap();
+        assert!(url.contains("keyword=Go"));
+        assert!(url.contains("jobArea="));
+
+        let job: RpaJob = serde_json::from_value(json!({
+            "platform": "51job",
+            "platform_job_id": "87654321",
+            "title": "Rust 工程师",
+            "company_name": "示例科技",
+            "detail": "岗位职责",
+            "salary": "20-35K",
+            "location": "深圳",
+            "detail_url": "https://jobs.51job.com/shenzhen/87654321.html"
+        }))
+        .unwrap();
+        let record = build_record(&job, &config, "Go");
+        assert_eq!(record.search_query.as_deref(), Some("Go"));
+        assert_eq!(record.greet_mode.as_deref(), Some("static"));
     }
 }

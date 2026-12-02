@@ -59,6 +59,8 @@ export interface PlatformSyncMeta {
   last_updated: number;
   last_unread_total: number;
   last_error?: string | null;
+  daily_cap_hit_date?: string | null;
+  cooldown_until_ms?: number | null;
 }
 
 export interface SyncStatusSummary {

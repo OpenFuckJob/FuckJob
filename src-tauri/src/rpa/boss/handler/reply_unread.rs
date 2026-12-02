@@ -180,13 +180,12 @@ impl ChatPageDriver for BrowserChatPageDriver<'_> {
     }
 
     fn navigate(&mut self) -> Result<(), anyhow::Error> {
-        self.page
-            .get(BOSS_CHAT_URL)
+        browser::navigate_with_retry(self.page, BOSS_CHAT_URL, 2)
             .context("打开 BOSS 沟通页面失败")
     }
 
     fn wait_until_ready(&mut self) -> Result<(), anyhow::Error> {
-        chat_list::wait_for_chat_page(self.page, Duration::from_secs(20))
+        chat_list::wait_for_chat_page(self.page, Duration::from_secs(45))
     }
 
     fn info(&mut self, message: &str) -> Result<(), anyhow::Error> {

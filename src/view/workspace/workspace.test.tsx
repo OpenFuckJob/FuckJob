@@ -1,26 +1,34 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(),
 }));
 
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
-import {
+import WorkspacePage, {
   describePendingReview,
   describeReplyActiveHours,
   filterLogLines,
   filterTaskLogContent,
   filterTasksByPlatform,
+  findPlatformSyncMeta,
+  formatLocalDateYmd,
   getTaskProfileLabel,
   isGreetConfigReady,
   parseLogLineLevel,
+  requestResumeAuthPausedTask,
   requestStopJobTask,
+  resolvePlatformQuotaStatus,
   resolveStepStatus,
   resolveWorkspaceEffectiveStage,
   sortTasksForQueue,
   sortTasksNewestFirst,
 } from ".";
+import type { AppRuntimeConfig } from "../../types/app-config";
 import type { JobTaskInfo, JobTaskState, PlatformKind } from "../../types/rpa";
+
+afterEach(cleanup);
 
 function task(
   taskId: string,
@@ -255,5 +263,310 @@ describe("workspace readiness and env step status", () => {
         communication_status: "interview_invited",
       }),
     ).toBe("interview_scheduled");
+  });
+});
+
+function createWorkspaceConfig(multiProfile = false): AppRuntimeConfig {
+  const baseFilter = {
+    query: "前端开发",
+    city: 101010100,
+    cities: [101010100, 101020100],
+    job_type: 0,
+    salary: 0,
+    experience: [],
+    dgree: [],
+    industry: [],
+    scale: [],
+    stage: [],
+    keywords: [],
+    exclude_keywords: [],
+    company_keywords: [],
+    company_exclude_keywords: [],
+    enable_semantic_filter: false,
+    semantic_filter_intent: null,
+    regex_rules: [],
+  };
+  const basePlatform = {
+    boss: {
+      active_filter_enabled: true,
+      active_threshold: "this_week" as const,
+      exclude_headhunter_jobs: false,
+    },
+    liepin: {
+      dq: null,
+      salary_code: null,
+      pub_time: null,
+      work_year_code: null,
+      comp_tag: [],
+    },
+  };
+  const baseResume = {
+    inject_llm_context: false,
+    resume_path: null,
+    resume_content: "5年 React 前端开发经验",
+    liepin_attachment_resume_name: null,
+    boss_attachment_resume_name: null,
+  };
+  const baseGreet = {
+    enable_llm: false,
+    reply_prompt: null,
+    default_template: [{ resource_type: "Text" as const, content: "您好，期待沟通", enabled: true }],
+  };
+  const baseReplay = {
+    enable_template_reply: false,
+    templates: [],
+    enable_llm: false,
+    reply_prompt: null,
+    background_context: null,
+    enable_auto_send_resume: false,
+    max_auto_replies: 5,
+    max_reply_chars: 200,
+    dry_run: false,
+  };
+
+  return {
+    schema_version: 2,
+    onboarding_completed: true,
+    job_filter_config: baseFilter,
+    platform_filter_config: basePlatform,
+    llm_config: null,
+    llm_fallbacks: [],
+    llm_retry_config: {
+      network_retry_attempts: 2,
+      retry_base_delay_ms: 500,
+      request_timeout_seconds: 120,
+    },
+    greet_config: baseGreet,
+    replay_config: baseReplay,
+    browser_config: { user_data_dir: "profile", chrome_exe_path: null, max_parallel_tasks: 3 },
+    resume_config: baseResume,
+    default_job_profile_id: "p1",
+    job_profiles: multiProfile
+      ? [
+          {
+            id: "p1",
+            name: "前端主力",
+            archived: false,
+            job_filter_config: baseFilter,
+            platform_filter_config: basePlatform,
+            resume_config: baseResume,
+            greet_config: baseGreet,
+            replay_config: baseReplay,
+          },
+          {
+            id: "p2",
+            name: "全栈备选",
+            archived: false,
+            job_filter_config: { ...baseFilter, query: "全栈工程师" },
+            platform_filter_config: basePlatform,
+            resume_config: baseResume,
+            greet_config: baseGreet,
+            replay_config: baseReplay,
+          },
+        ]
+      : undefined,
+  };
+}
+
+describe("paused_for_auth, quota status, and periodic profile rotation", () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it("invokes resume_auth_paused_task with taskId", async () => {
+    vi.mocked(invoke).mockResolvedValue({ success: true, data: null, error: null });
+
+    await requestResumeAuthPausedTask("boss-paused-1");
+
+    expect(invoke).toHaveBeenCalledWith("resume_auth_paused_task", {
+      taskId: "boss-paused-1",
+    });
+  });
+
+  it("resolves daily cap and active cooldown status pills accurately", () => {
+    const now = new Date(2026, 11, 2, 14, 15, 0);
+    const today = formatLocalDateYmd(now);
+
+    expect(
+      resolvePlatformQuotaStatus(
+        {
+          platform: "boss",
+          watermark_ms: 0,
+          last_scanned: 0,
+          last_updated: 0,
+          last_unread_total: 0,
+          daily_cap_hit_date: today,
+          cooldown_until_ms: null,
+        },
+        now,
+      ),
+    ).toEqual({ kind: "daily_cap", label: "已达平台今日上限" });
+
+    const futureCooldown = new Date(2026, 11, 2, 15, 30, 0).getTime();
+    expect(
+      resolvePlatformQuotaStatus(
+        {
+          platform: "boss",
+          watermark_ms: 0,
+          last_scanned: 0,
+          last_updated: 0,
+          last_unread_total: 0,
+          daily_cap_hit_date: "2026-12-01",
+          cooldown_until_ms: futureCooldown,
+        },
+        now,
+      ),
+    ).toEqual({ kind: "cooldown", label: "风控冷却至 15:30" });
+
+    expect(
+      resolvePlatformQuotaStatus(
+        {
+          platform: "boss",
+          watermark_ms: 0,
+          last_scanned: 0,
+          last_updated: 0,
+          last_unread_total: 0,
+          daily_cap_hit_date: "2026-12-01",
+          cooldown_until_ms: now.getTime() - 1000,
+        },
+        now,
+      ),
+    ).toBeNull();
+
+    expect(
+      findPlatformSyncMeta(
+        [
+          {
+            platform: "job51",
+            watermark_ms: 0,
+            last_scanned: 0,
+            last_updated: 0,
+            last_unread_total: 0,
+          },
+        ],
+        "51job",
+      )?.platform,
+    ).toBe("job51");
+  });
+
+  it("renders paused_for_auth actions, daily-cap quota pill, and periodic rotation profile_ids", async () => {
+    const today = formatLocalDateYmd(new Date());
+    const pausedTask: JobTaskInfo = {
+      task_id: "boss-auth-1",
+      platform: "boss",
+      mode: "periodic_job_hunting",
+      status: "paused_for_auth",
+      created_at: "2026-12-02T03:00:00Z",
+      started_at: "2026-12-02T03:00:01Z",
+      finished_at: null,
+      error: null,
+      auth_pause_reason: "Cookie 已过期，请重新扫码",
+      profile_id: "p1",
+      profile_name: "前端主力",
+    };
+
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === "job_list_with_status") {
+        return { success: true, data: [], error: null };
+      }
+      if (command === "job_today_greet_counts") {
+        return { success: true, data: { boss: 50, liepin: 0, job51: 0 }, error: null };
+      }
+      if (command === "job_sync_status") {
+        return {
+          success: true,
+          data: [
+            {
+              platform: "boss",
+              watermark_ms: 0,
+              last_scanned: 0,
+              last_updated: 0,
+              last_unread_total: 0,
+              daily_cap_hit_date: today,
+              cooldown_until_ms: null,
+            },
+          ],
+          error: null,
+        };
+      }
+      if (command === "get_job_task_status") {
+        return {
+          success: true,
+          data: {
+            tasks: [pausedTask],
+            running_count: 0,
+            queued_count: 0,
+            max_parallel_tasks: 3,
+          },
+          error: null,
+        };
+      }
+      if (command === "check_env") {
+        return {
+          success: true,
+          data: {
+            platform: "boss",
+            current_step: "platform_login",
+            status: "login_required",
+            qr_code_base64: null,
+            message: "请扫码登录",
+          },
+          error: null,
+        };
+      }
+      if (command === "resume_auth_paused_task") {
+        return { success: true, data: { ...pausedTask, status: "running" }, error: null };
+      }
+      if (command === "get_readiness_report") {
+        return {
+          success: true,
+          data: { ready: true, platform: "boss", mode: "periodic_job_hunting", items: [], summary: [] },
+          error: null,
+        };
+      }
+      if (command === "start_job_task") {
+        return {
+          success: true,
+          data: { ...pausedTask, task_id: "boss-new-1", status: "queued" },
+          error: null,
+        };
+      }
+      return { success: true, data: null, error: null };
+    });
+
+    render(<WorkspacePage config={createWorkspaceConfig(true)} pendingReviewCount={0} />);
+
+    // Daily-cap inline status pill & multi-city summary rendered
+    await waitFor(() => expect(screen.getByText("已达平台今日上限")).toBeInTheDocument());
+    expect(screen.getByText("北京 · 上海")).toBeInTheDocument();
+
+    // PausedForAuth pill, reason, and actions rendered
+    expect(screen.getByText("登录已失效")).toBeInTheDocument();
+    expect(screen.getByText("Cookie 已过期，请重新扫码")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "重新扫码" }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("check_env", { platform: "boss" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "已扫码，继续运行" }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("resume_auth_paused_task", { taskId: "boss-auth-1" }),
+    );
+
+    // Open periodic modal and verify multi-profile rotation selector submits profile_ids
+    fireEvent.click(screen.getByRole("button", { name: /周期挂机/ }));
+    await waitFor(() => expect(screen.getByText("轮转求职方案")).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole("button", { name: "立即开始" }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith(
+        "start_job_task",
+        expect.objectContaining({
+          platform: "boss",
+          mode: "periodic_job_hunting",
+          profileId: "p1",
+          plan: expect.objectContaining({
+            profile_ids: ["p1"],
+          }),
+        }),
+      ),
+    );
   });
 });

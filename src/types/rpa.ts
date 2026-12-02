@@ -41,6 +41,7 @@ export type JobTaskState =
   | "queued"
   | "starting"
   | "running"
+  | "paused_for_auth"
   | "stopping"
   | "succeeded"
   | "failed"
@@ -64,6 +65,8 @@ export interface PeriodicPlan {
   max_greets_per_day?: number;
   /** 单轮最长跑多少分钟，0 表示不限 */
   max_round_minutes?: number;
+  /** 周期轮转的求职方案 ID 列表，按顺序轮流投递 */
+  profile_ids?: string[];
 }
 
 export interface JobTaskInfo {
@@ -75,6 +78,8 @@ export interface JobTaskInfo {
   started_at: string | null;
   finished_at: string | null;
   error: string | null;
+  /** 登录失效暂停原因；仅 paused_for_auth 状态有值 */
+  auth_pause_reason?: string | null;
   /** 求职任务绑定的方案快照；回复未读等路由任务为空。 */
   profile_id?: string | null;
   profile_name?: string | null;
@@ -93,7 +98,11 @@ export interface JobTaskInfo {
 export function buildPeriodicPlan(
   config: PeriodicDeliveryConfig,
   now: Date = new Date(),
+  profileIds?: string[],
 ): PeriodicPlan {
+  const normalizedProfileIds = profileIds
+    ? Array.from(new Set(profileIds.map((id) => id.trim()).filter(Boolean)))
+    : [];
   return {
     interval_minutes: config.interval_minutes,
     windows: config.window_enabled ? config.windows : [],
@@ -104,6 +113,7 @@ export function buildPeriodicPlan(
     max_greets_per_round: config.max_greets_per_round,
     max_greets_per_day: config.max_greets_per_day ?? DEFAULT_MAX_GREETS_PER_DAY,
     max_round_minutes: config.max_round_minutes,
+    profile_ids: normalizedProfileIds,
   };
 }
 
@@ -178,6 +188,9 @@ export function describePeriodicPlan(plan: PeriodicPlan): string {
   if (plan.max_round_minutes) {
     parts.push(`单轮至多 ${plan.max_round_minutes} 分钟`);
   }
+  if (plan.profile_ids && plan.profile_ids.length > 1) {
+    parts.push(`轮转 ${plan.profile_ids.length} 个方案`);
+  }
 
   return parts.join(" · ");
 }
@@ -193,6 +206,7 @@ export const ACTIVE_JOB_TASK_STATES: ReadonlySet<JobTaskState> = new Set([
   "queued",
   "starting",
   "running",
+  "paused_for_auth",
   "stopping",
 ]);
 
@@ -204,6 +218,10 @@ export const RUNNING_JOB_TASK_STATES: ReadonlySet<JobTaskState> = new Set([
 
 export function isActiveJobTask(task: Pick<JobTaskInfo, "status">): boolean {
   return ACTIVE_JOB_TASK_STATES.has(task.status);
+}
+
+export function countPausedAuthTasks(tasks: JobTaskInfo[]): number {
+  return tasks.filter((task) => task.status === "paused_for_auth").length;
 }
 
 export function getActiveTaskForPlatform(

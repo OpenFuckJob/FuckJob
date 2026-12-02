@@ -72,6 +72,15 @@ fn first_keyword_match(text: &str, keywords: &[String]) -> Option<String> {
         .find(|keyword| text.contains(keyword))
 }
 
+/// 全局公司屏蔽名单检查（跨求职方案、跨平台强制生效，优先级高于单方案筛选规则）。
+pub fn global_company_blacklist_reason(
+    company_name: &str,
+    global_blacklist: &[String],
+) -> Option<String> {
+    first_keyword_match(company_name, global_blacklist)
+        .map(|keyword| format!("公司名称命中全局屏蔽名单“{keyword}”"))
+}
+
 /// 真实薪资现实过滤：在零 LLM 成本、甚至未点击详情卡片前拦截低薪/面议/宽跨度虚标岗。
 pub fn salary_filter_reason(salary_text: &str, config: &JobFilterConfig) -> Option<String> {
     let wants_min = config.min_salary_k.filter(|value| *value > 0);
@@ -131,6 +140,20 @@ pub fn salary_filter_reason(salary_text: &str, config: &JobFilterConfig) -> Opti
     }
 
     None
+}
+
+/// 零点击前置过滤（附带全局公司屏蔽名单）：优先校验全局黑名单，再执行单方案前置规则。
+pub fn pre_filter_decision_with_global(
+    title: &str,
+    company_name: &str,
+    salary: &str,
+    config: &JobFilterConfig,
+    global_blacklist: &[String],
+) -> FilterDecision {
+    if let Some(reason) = global_company_blacklist_reason(company_name, global_blacklist) {
+        return FilterDecision::reject(reason);
+    }
+    pre_filter_decision(title, company_name, salary, config)
 }
 
 /// 零点击前置过滤：仅依赖列表卡片上已有的标题、公司名、薪资做确定性过滤。
@@ -217,6 +240,11 @@ fn regex_target_text(job: &RpaJob, target: &MatchTarget) -> String {
 }
 
 pub fn filter_decision(job: &RpaJob, config: &AppRuntimeConfig) -> FilterDecision {
+    if let Some(reason) =
+        global_company_blacklist_reason(&job.company_name, &config.global_company_blacklist)
+    {
+        return FilterDecision::reject(reason);
+    }
     filter_decision_with_config(job, &config.job_filter_config)
 }
 
@@ -405,5 +433,40 @@ mod tests {
         assert!(company_greet_limit_reason("示例科技", 5, 0).is_none());
         assert!(company_greet_limit_reason("示例科技", 0, 1).is_none());
         assert!(company_greet_limit_reason("示例科技", 1, 1).is_some());
+    }
+
+    #[test]
+    fn global_company_blacklist_blocks_across_profiles_even_when_profile_excludes_are_empty() {
+        let mut base = default_app_config();
+        base.global_company_blacklist = vec!["  ".to_string(), "SoftStone".to_string(), "中软国际".to_string()];
+        let mut second = base.job_profiles[0].clone();
+        second.id = "alt-profile".to_string();
+        second.name = "备用方案".to_string();
+        second.job_filter_config.company_exclude_keywords.clear();
+        base.job_profiles.push(second);
+
+        let resolved = crate::config::resolve_job_profile(&base, Some("alt-profile")).unwrap();
+        assert!(resolved
+            .config
+            .job_filter_config
+            .company_exclude_keywords
+            .is_empty());
+
+        let decision = filter_decision(&job("Rust 工程师", "中软国际科技服务", ""), &resolved.config);
+        assert!(!decision.matched);
+        assert_eq!(decision.reason, "公司名称命中全局屏蔽名单“中软国际”");
+
+        let pre = pre_filter_decision_with_global(
+            "Rust 工程师",
+            "softstone 信息技术",
+            "25-35K",
+            &resolved.config.job_filter_config,
+            &resolved.config.global_company_blacklist,
+        );
+        assert!(!pre.matched);
+        assert_eq!(pre.reason, "公司名称命中全局屏蔽名单“softstone”");
+
+        let allowed = filter_decision(&job("Rust 工程师", "示例创新科技", ""), &resolved.config);
+        assert!(allowed.matched);
     }
 }

@@ -104,6 +104,14 @@ pub struct JobDetail {
     #[serde(default)]
     pub profile_snapshot_id: Option<String>,
 
+    /// 命中的搜索关键词（多关键词搜索时用于归因分析）
+    #[serde(default)]
+    pub search_query: Option<String>,
+
+    /// 建联打招呼模式（例如 llm / template / direct）
+    #[serde(default)]
+    pub greet_mode: Option<String>,
+
     /// 岗位标题
     pub title: String,
 
@@ -424,5 +432,27 @@ mod tests {
                 .map(|value| value.snapshot_id.as_str()),
             Some(snapshot.snapshot_id.as_str())
         );
+    }
+
+    #[test]
+    fn job_detail_deserializes_without_search_query_or_greet_mode() {
+        let detail: JobDetail = serde_json::from_value(serde_json::json!({
+            "id": "boss-1",
+            "platform": "boss",
+            "title": "Rust 工程师",
+            "company_name": "示例科技",
+            "detail": "JD",
+            "salary": "25-35K",
+            "location": "上海",
+            "is_reply": false,
+            "is_send_resume": false,
+            "created_at": "2026-12-01 10:00:00",
+            "resume_sent_at": null,
+            "updated_at": "2026-12-01 10:00:00"
+        }))
+        .expect("旧格式 JobDetail 必须向后兼容");
+
+        assert!(detail.search_query.is_none());
+        assert!(detail.greet_mode.is_none());
     }
 }

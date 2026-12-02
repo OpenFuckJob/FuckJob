@@ -50,6 +50,7 @@ pub fn run() {
             command::rpa::run_flow::start_job_task,
             command::rpa::run_flow::get_job_task_status,
             command::rpa::run_flow::stop_job_task,
+            command::rpa::run_flow::resume_auth_paused_task,
             command::rpa::run_flow::sync_platform_status,
             command::rpa::run_flow::read_log_file,
             command::job::job_list,

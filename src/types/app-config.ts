@@ -22,6 +22,8 @@ export interface RegexRule {
 export interface JobFilterConfig {
   query: string | null;
   city: number | null;
+  /** 多目标城市代码列表；为空时兼容读取 city，均为空表示全国 */
+  cities?: number[];
   job_type: number;
   salary: number;
   experience: number[];
@@ -509,6 +511,28 @@ export interface AppRuntimeConfig {
   /** 旧配置/测试 mock 可能暂时不包含这两个字段，读取时请使用 getJobProfiles。 */
   job_profiles?: JobProfile[];
   default_job_profile_id?: string;
+  /** 全局公司黑名单，跨所有求职方案与平台生效 */
+  global_company_blacklist?: string[];
+}
+
+export function getGlobalCompanyBlacklist(
+  config: Pick<AppRuntimeConfig, "global_company_blacklist">,
+): string[] {
+  return config.global_company_blacklist ?? [];
+}
+
+export function getEffectiveCities(
+  filter: Pick<JobFilterConfig, "city" | "cities">,
+): number[] {
+  if (filter.cities && filter.cities.length > 0) {
+    return Array.from(
+      new Set(filter.cities.filter((code) => Number.isFinite(code) && code > 0)),
+    );
+  }
+  if (filter.city && filter.city > 0) {
+    return [filter.city];
+  }
+  return [];
 }
 
 /** 读取分析配置，旧配置缺这块时回落到「不自动分析」。 */

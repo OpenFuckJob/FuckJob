@@ -110,6 +110,8 @@ mod tests {
             profile_id: profile_id.map(str::to_string),
             profile_name: None,
             profile_snapshot_id: None,
+            search_query: None,
+            greet_mode: None,
             title: String::new(),
             company_name: String::new(),
             detail: String::new(),

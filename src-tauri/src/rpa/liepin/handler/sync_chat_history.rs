@@ -349,7 +349,7 @@ pub async fn sync_chat_status_on_page(page: &Page) -> Result<LiepinStatusSyncRes
     let prev_meta = sync_state_dao::get_platform_meta(PLATFORM);
     let watermark_ms = prev_meta.watermark_ms;
 
-    page.get(LIEPIN_USER_HOME_URL).context("打开猎聘个人中心失败")?;
+    browser::navigate_with_retry(page, LIEPIN_USER_HOME_URL, 2).context("打开猎聘个人中心失败")?;
     let mut since = open_chat_drawer(page)?;
 
     let local_jobs = job_detail_dao::list()?;
@@ -494,6 +494,7 @@ pub async fn sync_chat_status_on_page(page: &Page) -> Result<LiepinStatusSyncRes
         last_updated: result.jobs_updated,
         last_unread_total: result.unread_total,
         last_error: None,
+        ..Default::default()
     })?;
 
     logger::info(format!(
@@ -527,6 +528,8 @@ mod tests {
             pipeline_stage: None,
             notes: None,
             interview_at: None,
+            search_query: None,
+            greet_mode: None,
             created_at: String::new(),
             resume_sent_at: None,
             updated_at: String::new(),

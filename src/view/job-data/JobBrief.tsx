@@ -165,8 +165,8 @@ const JobBrief = ({
             )}
             {onBlacklistCompany && job.company_name.trim() && (
               <Popconfirm
-                title={`将「${job.company_name}」加入公司黑名单？`}
-                description="加入后，当前求职方案在后续投递中会自动跳过该公司的全部岗位。"
+                title={`将「${job.company_name}」加入全局屏蔽公司？`}
+                description="加入后，所有求职方案与平台都会自动跳过该公司的全部岗位。"
                 okText="确认拉黑"
                 cancelText="取消"
                 onConfirm={() => {
@@ -178,7 +178,7 @@ const JobBrief = ({
                   } else if (result && typeof result === "object" && !result.ok) {
                     if (result.warning) message.warning(result.warning);
                   } else {
-                    message.success(`已将「${job.company_name}」加入公司排除词`);
+                    message.success(`已将「${job.company_name}」加入全局屏蔽公司`);
                   }
                 }}
               >
