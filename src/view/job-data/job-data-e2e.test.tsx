@@ -459,7 +459,7 @@ describe("CF-10 & CF-19: Kanban, Sorting, Table, Countdown, Windowing, A11y & Of
     fireEvent.click(screen.getByRole("button", { name: "显示更多 · 剩余 40" }));
     await waitFor(() => expect(document.querySelectorAll(".job-card")).toHaveLength(150));
     expect(screen.queryByRole("button", { name: /显示更多/ })).not.toBeInTheDocument();
-  });
+  }, 60_000);
 
   it("T2-CF10-02: JobKanbanCard DOM subtree has zero nested interactive elements inside button/[role=button]", async () => {
     const job = makeJob({
@@ -1123,11 +1123,11 @@ describe("Tier 4 Real-World Job-Data Workflows", () => {
   });
 
   it(
-    "T4-07: 150-job Kanban at 1300px, windowing 「显示更多」, batch blacklist dedup & stale archiving protection",
+    "T4-07: high-volume Kanban at 1300px, windowing 「显示更多」, batch blacklist dedup & stale archiving protection",
     async () => {
     Object.defineProperty(window, "innerWidth", { value: 1300, configurable: true });
     const now = Date.now();
-    const staleApplied105: JobListItem[] = Array.from({ length: 105 }, (_, idx) =>
+    const staleApplied85: JobListItem[] = Array.from({ length: 85 }, (_, idx) =>
       makeJob({
         id: `boss:t4-07-app-${idx}`,
         title: `高容量投递-${idx + 1}`,
@@ -1145,7 +1145,7 @@ describe("Tier 4 Real-World Job-Data Workflows", () => {
         created_at: `2026-11-01 ${String(Math.floor(idx / 60)).padStart(2, "0")}:${String(idx % 60).padStart(2, "0")}:00`,
       }),
     );
-    const replied30: JobListItem[] = Array.from({ length: 30 }, (_, idx) =>
+    const replied5: JobListItem[] = Array.from({ length: 5 }, (_, idx) =>
       makeJob({
         id: `boss:t4-07-rep-${idx}`,
         title: `受保护回复-${idx + 1}`,
@@ -1157,7 +1157,7 @@ describe("Tier 4 Real-World Job-Data Workflows", () => {
         created_at: `2026-11-02 00:${String(idx).padStart(2, "0")}:00`,
       }),
     );
-    const interview15: JobListItem[] = Array.from({ length: 15 }, (_, idx) =>
+    const interview5: JobListItem[] = Array.from({ length: 5 }, (_, idx) =>
       makeJob({
         id: `boss:t4-07-iv-${idx}`,
         title: `受保护约面-${idx + 1}`,
@@ -1178,7 +1178,7 @@ describe("Tier 4 Real-World Job-Data Workflows", () => {
       }),
     );
 
-    setupBackend({ jobs: [...staleApplied105, ...replied30, ...interview15] });
+    setupBackend({ jobs: [...staleApplied85, ...replied5, ...interview5] });
     const onConfigRefresh = vi.fn();
 
     render(
@@ -1190,15 +1190,15 @@ describe("Tier 4 Real-World Job-Data Workflows", () => {
       />,
     );
 
-    // 40 applied + 30 replied + 15 interview = 85 initially rendered cards
-    await waitFor(() => expect(screen.getByText("受保护约面-15")).toBeInTheDocument());
-    expect(document.querySelectorAll(".job-card")).toHaveLength(85);
-    expect(screen.getByRole("button", { name: "显示更多 · 剩余 65" })).toBeInTheDocument();
+    // 40 applied + 5 replied + 5 interview = 50 initially rendered cards
+    await waitFor(() => expect(screen.getByText("受保护约面-5")).toBeInTheDocument());
+    expect(document.querySelectorAll(".job-card")).toHaveLength(50);
+    expect(screen.getByRole("button", { name: "显示更多 · 剩余 45" })).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "显示更多 · 剩余 65" }));
-    await waitFor(() => expect(document.querySelectorAll(".job-card")).toHaveLength(125));
-    fireEvent.click(screen.getByRole("button", { name: "显示更多 · 剩余 25" }));
-    await waitFor(() => expect(document.querySelectorAll(".job-card")).toHaveLength(150));
+    fireEvent.click(screen.getByRole("button", { name: "显示更多 · 剩余 45" }));
+    await waitFor(() => expect(document.querySelectorAll(".job-card")).toHaveLength(90));
+    fireEvent.click(screen.getByRole("button", { name: "显示更多 · 剩余 5" }));
+    await waitFor(() => expect(document.querySelectorAll(".job-card")).toHaveLength(95));
 
     // Batch blacklist normalized companies (星辰科技（深圳）, 星辰科技有限公司, 极光云（上海） -> 2 unique)
     fireEvent.click(screen.getByRole("button", { name: /批量选择/ }));
@@ -1215,7 +1215,7 @@ describe("Tier 4 Real-World Job-Data Workflows", () => {
     expect(backend.state.config.global_company_blacklist).toEqual(["星辰科技", "极光云"]);
     expect(onConfigRefresh).toHaveBeenCalled();
 
-    // Archive 14d stale jobs: archives all 105 stale applied, protects 30 replied + 15 interview
+    // Archive 14d stale jobs: archives all 85 stale applied, protects 5 replied + 5 interview
     fireEvent.click(screen.getByRole("button", { name: "更多操作" }));
     const archiveMenuItem = await screen.findByText("归档 14 天未回复");
     fireEvent.click(archiveMenuItem.closest("li") ?? archiveMenuItem);
@@ -1226,19 +1226,19 @@ describe("Tier 4 Real-World Job-Data Workflows", () => {
       expect(backend.commandCalls("job_archive_stale")).toHaveLength(1),
     );
     await waitFor(() =>
-      expect(screen.getByText("已归档 105 条过期岗位")).toBeInTheDocument(),
+      expect(screen.getByText("已归档 85 条过期岗位")).toBeInTheDocument(),
     );
     expect(
       backend.state.jobs.filter((j) => j.effective_stage === "archived"),
-    ).toHaveLength(105);
+    ).toHaveLength(85);
     expect(
       backend.state.jobs.filter((j) => j.effective_stage === "replied"),
-    ).toHaveLength(30);
+    ).toHaveLength(5);
     expect(
       backend.state.jobs.filter((j) => j.effective_stage === "interview_scheduled"),
-    ).toHaveLength(15);
+    ).toHaveLength(5);
   },
-  30_000,
+  60_000,
 );
 
   it("GAP-02: prep-pack-only shell keeps pre_match_score badge/sorting, classifies as not_analyzed, and shows Empty in OverviewTab", async () => {

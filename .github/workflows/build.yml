@@ -45,8 +45,8 @@ jobs:
       - name: Check read-only silent follow-up invariant
         run: node scripts/check-readonly-followup.mjs
 
-      - name: Check release version pin
-        run: node scripts/check-release-version.mjs v0.2.1
+      - name: Check application version consistency
+        run: node scripts/check-release-version.mjs --sync
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
