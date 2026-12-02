@@ -1,10 +1,11 @@
 use crate::command::base::CommandResult;
 use crate::dao::{
-    analysis_dao, auto_reply_log_dao, chat_message_dao, company_history_dao, job_detail_dao,
-    manual_review_dao, model::*, processed_job_dao, profile_snapshot_dao, store::BatchResult,
-    sync_state_dao,
+    analysis_dao, auto_reply_log_dao, chat_message_dao, company_history_dao, decision_audit_dao,
+    job_detail_dao, llm_usage_dao, manual_review_dao, model::*, processed_job_dao,
+    profile_snapshot_dao, store::BatchResult, sync_state_dao,
 };
-use crate::storage::atomic::atomic_write;
+use crate::storage::atomic::{atomic_write, atomic_write_with};
+use crate::storage::migration::UserResumes;
 use anyhow::{Context, Result};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -31,6 +32,10 @@ pub struct BackupStats {
     pub processed_job_ids_count: usize,
     #[serde(default)]
     pub company_history_count: usize,
+    #[serde(default)]
+    pub llm_usage_records_count: usize,
+    #[serde(default)]
+    pub decision_audit_records_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,6 +72,12 @@ pub struct ImportResultStats {
     pub company_history_added: usize,
     #[serde(default)]
     pub company_history_updated: usize,
+    #[serde(default)]
+    pub llm_usage_records_added: usize,
+    #[serde(default)]
+    pub llm_usage_records_updated: usize,
+    #[serde(default)]
+    pub decision_audit_records_added: usize,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -75,6 +86,8 @@ pub enum ImportStrategy {
     Merge,
     Overwrite,
 }
+
+pub(crate) const MAX_BACKUP_ENTRY_BYTES: usize = 64 * 1024 * 1024;
 
 fn user_resumes_path(data_dir: &Path) -> PathBuf {
     data_dir.join("data").join("user_resumes.json")
@@ -90,6 +103,8 @@ trait BackupStoreOps {
     fn list_auto_reply_logs(&self) -> Vec<AutoReplyLogRecord>;
     fn list_processed_jobs(&self) -> Vec<processed_job_dao::ProcessedJobId>;
     fn list_company_history(&self) -> Vec<company_history_dao::CompanyHistoryRecord>;
+    fn list_llm_usage(&self) -> Vec<llm_usage_dao::LlmUsageRecord>;
+    fn list_decision_audit(&self) -> Vec<decision_audit_dao::DecisionAuditRecord>;
 
     fn replace_jobs(&self, items: Vec<JobDetail>) -> Result<()>;
     fn merge_jobs(&self, items: Vec<JobDetail>) -> Result<BatchResult>;
@@ -118,6 +133,16 @@ trait BackupStoreOps {
         &self,
         items: Vec<company_history_dao::CompanyHistoryRecord>,
     ) -> Result<BatchResult>;
+    fn replace_llm_usage(&self, items: Vec<llm_usage_dao::LlmUsageRecord>) -> Result<()>;
+    fn merge_llm_usage(&self, items: Vec<llm_usage_dao::LlmUsageRecord>) -> Result<BatchResult>;
+    fn replace_decision_audit(
+        &self,
+        items: Vec<decision_audit_dao::DecisionAuditRecord>,
+    ) -> Result<()>;
+    fn merge_decision_audit(
+        &self,
+        items: Vec<decision_audit_dao::DecisionAuditRecord>,
+    ) -> Result<usize>;
 }
 
 struct GlobalDaoOps;
@@ -149,6 +174,12 @@ impl BackupStoreOps for GlobalDaoOps {
     }
     fn list_company_history(&self) -> Vec<company_history_dao::CompanyHistoryRecord> {
         company_history_dao::list().unwrap_or_default()
+    }
+    fn list_llm_usage(&self) -> Vec<llm_usage_dao::LlmUsageRecord> {
+        llm_usage_dao::list().unwrap_or_default()
+    }
+    fn list_decision_audit(&self) -> Vec<decision_audit_dao::DecisionAuditRecord> {
+        decision_audit_dao::list_all().unwrap_or_default()
     }
 
     fn replace_jobs(&self, items: Vec<JobDetail>) -> Result<()> {
@@ -225,6 +256,24 @@ impl BackupStoreOps for GlobalDaoOps {
                 || (existing.rejected_at.is_none() && incoming.rejected_at.is_some())
         })
     }
+    fn replace_llm_usage(&self, items: Vec<llm_usage_dao::LlmUsageRecord>) -> Result<()> {
+        llm_usage_dao::replace_all(items)
+    }
+    fn merge_llm_usage(&self, items: Vec<llm_usage_dao::LlmUsageRecord>) -> Result<BatchResult> {
+        llm_usage_dao::batch_upsert_records(items)
+    }
+    fn replace_decision_audit(
+        &self,
+        items: Vec<decision_audit_dao::DecisionAuditRecord>,
+    ) -> Result<()> {
+        decision_audit_dao::replace_all(items)
+    }
+    fn merge_decision_audit(
+        &self,
+        items: Vec<decision_audit_dao::DecisionAuditRecord>,
+    ) -> Result<usize> {
+        decision_audit_dao::merge_records(items)
+    }
 }
 
 #[tauri::command]
@@ -271,6 +320,14 @@ fn export_bundle_with_ops(
     target_path: &str,
     config_content: Option<String>,
 ) -> Result<ExportManifest> {
+    if target_path.contains('\0') {
+        anyhow::bail!("导出路径包含非法字符");
+    }
+    let trimmed_target = target_path.trim();
+    if trimmed_target.is_empty() {
+        anyhow::bail!("导出路径不能为空");
+    }
+
     let _exclusive = crate::storage::write_lock();
 
     let jobs = ops.list_jobs();
@@ -282,6 +339,8 @@ fn export_bundle_with_ops(
     let auto_reply_logs = ops.list_auto_reply_logs();
     let processed_jobs = ops.list_processed_jobs();
     let company_history = ops.list_company_history();
+    let llm_usage = ops.list_llm_usage();
+    let decision_audit = ops.list_decision_audit();
 
     let user_resumes_file = user_resumes_path(data_dir);
     let user_resumes_content = if user_resumes_file.exists() {
@@ -304,6 +363,8 @@ fn export_bundle_with_ops(
         auto_reply_logs_count: auto_reply_logs.len(),
         processed_job_ids_count: processed_jobs.len(),
         company_history_count: company_history.len(),
+        llm_usage_records_count: llm_usage.len(),
+        decision_audit_records_count: decision_audit.len(),
     };
 
     let manifest = ExportManifest {
@@ -314,49 +375,61 @@ fn export_bundle_with_ops(
         includes_config: config_content.is_some(),
     };
 
-    let file = File::create(target_path).context("无法创建导出文件")?;
-    let mut zip = ZipWriter::new(file);
-    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
+    let jobs_bytes = serde_json::to_vec_pretty(&jobs)?;
+    let chats_bytes = serde_json::to_vec_pretty(&chats)?;
+    let analyses_bytes = serde_json::to_vec_pretty(&analyses)?;
+    let snapshots_bytes = serde_json::to_vec_pretty(&profile_snapshots)?;
+    let sync_state_bytes = serde_json::to_vec_pretty(&sync_state)?;
+    let manual_reviews_bytes = serde_json::to_vec_pretty(&manual_reviews)?;
+    let auto_reply_bytes = serde_json::to_vec_pretty(&auto_reply_logs)?;
+    let processed_jobs_bytes = serde_json::to_vec_pretty(&processed_jobs)?;
+    let company_history_bytes = serde_json::to_vec_pretty(&company_history)?;
+    let llm_usage_bytes = serde_json::to_vec_pretty(&llm_usage)?;
+    let decision_audit_bytes = serde_json::to_vec_pretty(&decision_audit)?;
 
-    zip.start_file("manifest.json", options)?;
-    zip.write_all(serde_json::to_string_pretty(&manifest)?.as_bytes())?;
+    atomic_write_with(Path::new(trimmed_target), |temp_file| {
+        let mut zip = ZipWriter::new(temp_file);
+        let options =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
 
-    zip.start_file("data/job_details.json", options)?;
-    zip.write_all(serde_json::to_string_pretty(&jobs)?.as_bytes())?;
+        let write_entry =
+            |zip: &mut ZipWriter<&mut File>, name: &str, bytes: &[u8]| -> std::io::Result<()> {
+                zip.start_file(name, options)
+                    .map_err(std::io::Error::other)?;
+                zip.write_all(bytes)
+            };
 
-    zip.start_file("data/chat_messages.json", options)?;
-    zip.write_all(serde_json::to_string_pretty(&chats)?.as_bytes())?;
+        write_entry(&mut zip, "manifest.json", &manifest_bytes)?;
+        write_entry(&mut zip, "data/job_details.json", &jobs_bytes)?;
+        write_entry(&mut zip, "data/chat_messages.json", &chats_bytes)?;
+        write_entry(&mut zip, "data/interview_analyses.json", &analyses_bytes)?;
+        write_entry(
+            &mut zip,
+            "data/job_profile_snapshots.json",
+            &snapshots_bytes,
+        )?;
+        write_entry(&mut zip, "data/sync_state.json", &sync_state_bytes)?;
+        write_entry(&mut zip, "data/manual_review.json", &manual_reviews_bytes)?;
+        write_entry(&mut zip, "data/auto_reply_log.json", &auto_reply_bytes)?;
+        write_entry(&mut zip, "data/processed_job_ids.json", &processed_jobs_bytes)?;
+        write_entry(&mut zip, "data/company_history.json", &company_history_bytes)?;
+        write_entry(&mut zip, "data/llm_usage_ledger.json", &llm_usage_bytes)?;
+        write_entry(&mut zip, "data/decision_audit.json", &decision_audit_bytes)?;
+        write_entry(
+            &mut zip,
+            "data/user_resumes.json",
+            user_resumes_content.as_bytes(),
+        )?;
 
-    zip.start_file("data/interview_analyses.json", options)?;
-    zip.write_all(serde_json::to_string_pretty(&analyses)?.as_bytes())?;
+        if let Some(ref cfg_content) = config_content {
+            write_entry(&mut zip, "config.yaml", cfg_content.as_bytes())?;
+        }
 
-    zip.start_file("data/job_profile_snapshots.json", options)?;
-    zip.write_all(serde_json::to_string_pretty(&profile_snapshots)?.as_bytes())?;
+        zip.finish().map(|_| ()).map_err(std::io::Error::other)
+    })
+    .context("无法安全写入导出备份文件")?;
 
-    zip.start_file("data/sync_state.json", options)?;
-    zip.write_all(serde_json::to_string_pretty(&sync_state)?.as_bytes())?;
-
-    zip.start_file("data/manual_review.json", options)?;
-    zip.write_all(serde_json::to_string_pretty(&manual_reviews)?.as_bytes())?;
-
-    zip.start_file("data/auto_reply_log.json", options)?;
-    zip.write_all(serde_json::to_string_pretty(&auto_reply_logs)?.as_bytes())?;
-
-    zip.start_file("data/processed_job_ids.json", options)?;
-    zip.write_all(serde_json::to_string_pretty(&processed_jobs)?.as_bytes())?;
-
-    zip.start_file("data/company_history.json", options)?;
-    zip.write_all(serde_json::to_string_pretty(&company_history)?.as_bytes())?;
-
-    zip.start_file("data/user_resumes.json", options)?;
-    zip.write_all(user_resumes_content.as_bytes())?;
-
-    if let Some(cfg_content) = config_content {
-        zip.start_file("config.yaml", options)?;
-        zip.write_all(cfg_content.as_bytes())?;
-    }
-
-    zip.finish()?;
     Ok(manifest)
 }
 
@@ -368,6 +441,31 @@ pub fn inspect_data_bundle(path: String) -> CommandResult<ExportManifest> {
     }
 }
 
+fn read_zip_entry_bounded(
+    file: &mut zip::read::ZipFile<'_>,
+    name: &str,
+    max_bytes: usize,
+) -> Result<String> {
+    if file.size() > max_bytes as u64 {
+        anyhow::bail!(
+            "备份条目 {name} 超过大小限制（最大 {} MB）",
+            max_bytes / (1024 * 1024)
+        );
+    }
+    let mut buf = Vec::new();
+    file.by_ref()
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .with_context(|| format!("读取备份条目 {name} 失败"))?;
+    if buf.len() > max_bytes {
+        anyhow::bail!(
+            "备份条目 {name} 解压后超过大小限制（最大 {} MB）",
+            max_bytes / (1024 * 1024)
+        );
+    }
+    String::from_utf8(buf).with_context(|| format!("备份条目 {name} 不是有效的 UTF-8 文本"))
+}
+
 fn inspect_data_bundle_inner(archive_path: &str) -> Result<ExportManifest> {
     let file = File::open(archive_path).context("无法打开备份归档文件")?;
     let mut zip = ZipArchive::new(file).context("无效的备份压缩包格式")?;
@@ -375,8 +473,7 @@ fn inspect_data_bundle_inner(archive_path: &str) -> Result<ExportManifest> {
     let mut manifest_file = zip
         .by_name("manifest.json")
         .context("备份包缺少 manifest.json")?;
-    let mut content = String::new();
-    manifest_file.read_to_string(&mut content)?;
+    let content = read_zip_entry_bounded(&mut manifest_file, "manifest.json", MAX_BACKUP_ENTRY_BYTES)?;
 
     let manifest: ExportManifest = serde_json::from_str(&content).context("解析备份元数据失败")?;
     Ok(manifest)
@@ -397,12 +494,11 @@ pub fn import_data_bundle(
 
 fn read_optional_zip_entry(zip: &mut ZipArchive<File>, name: &str) -> Result<Option<String>> {
     match zip.by_name(name) {
-        Ok(mut file) => {
-            let mut content = String::new();
-            file.read_to_string(&mut content)
-                .with_context(|| format!("读取备份条目 {name} 失败"))?;
-            Ok(Some(content))
-        }
+        Ok(mut file) => Ok(Some(read_zip_entry_bounded(
+            &mut file,
+            name,
+            MAX_BACKUP_ENTRY_BYTES,
+        )?)),
         Err(zip::result::ZipError::FileNotFound) => Ok(None),
         Err(error) => Err(error).with_context(|| format!("打开备份条目 {name} 失败")),
     }
@@ -507,10 +603,28 @@ where
                     .context("解析备份中的公司冷却台账 (company_history.json) 失败")
             })
             .transpose()?;
+    let incoming_llm_usage =
+        read_optional_zip_entry(&mut zip, "data/llm_usage_ledger.json")?
+            .map(|content| {
+                serde_json::from_str::<Vec<llm_usage_dao::LlmUsageRecord>>(&content)
+                    .context("解析备份中的大模型用量账本 (llm_usage_ledger.json) 失败")
+            })
+            .transpose()?;
+    let incoming_decision_audit =
+        read_optional_zip_entry(&mut zip, "data/decision_audit.json")?
+            .map(|content| {
+                serde_json::from_str::<Vec<decision_audit_dao::DecisionAuditRecord>>(&content)
+                    .context("解析备份中的决策审计记录 (decision_audit.json) 失败")
+            })
+            .transpose()?;
     let incoming_resumes = read_optional_zip_entry(&mut zip, "data/user_resumes.json")?
         .map(|content| {
-            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&content)
-                .context("解析备份中的简历数据 (user_resumes.json) 失败")
+            if content.trim().is_empty() {
+                Ok(UserResumes::new())
+            } else {
+                serde_json::from_str::<UserResumes>(&content)
+                    .context("解析备份中的简历数据 (user_resumes.json) 失败")
+            }
         })
         .transpose()?;
     let incoming_config = if import_config {
@@ -692,18 +806,58 @@ where
         None => {}
     }
 
+    // 8.6 导入/合并大模型用量账本（老备份不含此文件，覆盖恢复时清空本地陈旧账本）
+    match incoming_llm_usage {
+        Some(incoming) => match strategy {
+            ImportStrategy::Overwrite => {
+                let count = incoming.len();
+                ops.replace_llm_usage(incoming)?;
+                result_stats.llm_usage_records_added = count;
+            }
+            ImportStrategy::Merge => {
+                let batch = ops.merge_llm_usage(incoming)?;
+                result_stats.llm_usage_records_added = batch.added;
+                result_stats.llm_usage_records_updated = batch.updated;
+            }
+        },
+        None if matches!(strategy, ImportStrategy::Overwrite) => {
+            ops.replace_llm_usage(Vec::new())?;
+        }
+        None => {}
+    }
+
+    // 8.7 导入/合并投递决策审计记录（老备份不含此文件，覆盖恢复时清空本地陈旧记录）
+    match incoming_decision_audit {
+        Some(incoming) => match strategy {
+            ImportStrategy::Overwrite => {
+                let count = incoming
+                    .len()
+                    .min(decision_audit_dao::MAX_AUDIT_RECORDS);
+                ops.replace_decision_audit(incoming)?;
+                result_stats.decision_audit_records_added = count;
+            }
+            ImportStrategy::Merge => {
+                let added = ops.merge_decision_audit(incoming)?;
+                result_stats.decision_audit_records_added = added;
+            }
+        },
+        None if matches!(strategy, ImportStrategy::Overwrite) => {
+            ops.replace_decision_audit(Vec::new())?;
+        }
+        None => {}
+    }
+
     // 9. 导入/合并 UserResumes
     if let Some(incoming_resumes) = incoming_resumes {
         let target_file = user_resumes_path(data_dir);
-        let mut local_resumes: serde_json::Map<String, serde_json::Value> =
-            if matches!(strategy, ImportStrategy::Overwrite) {
-                serde_json::Map::new()
-            } else if target_file.exists() {
-                let text = fs::read_to_string(&target_file).unwrap_or_else(|_| "{}".to_string());
-                serde_json::from_str(&text).unwrap_or_default()
-            } else {
-                serde_json::Map::new()
-            };
+        let mut local_resumes: UserResumes = if matches!(strategy, ImportStrategy::Overwrite) {
+            UserResumes::new()
+        } else if target_file.exists() {
+            let text = fs::read_to_string(&target_file).unwrap_or_else(|_| "{}".to_string());
+            serde_json::from_str(&text).unwrap_or_default()
+        } else {
+            UserResumes::new()
+        };
 
         for (key, val) in incoming_resumes {
             if !local_resumes.contains_key(&key)
@@ -743,6 +897,8 @@ mod tests {
         auto_reply_logs: JsonStore<AutoReplyLogRecord>,
         processed_jobs: JsonStore<ProcessedJobId>,
         company_history: JsonStore<company_history_dao::CompanyHistoryRecord>,
+        llm_usage: JsonStore<llm_usage_dao::LlmUsageRecord>,
+        decision_audit: JsonStore<decision_audit_dao::DecisionAuditRecord>,
     }
 
     impl TempDirDaoOps {
@@ -757,6 +913,8 @@ mod tests {
                 auto_reply_logs: JsonStore::new(dir, "auto_reply_log.json").unwrap(),
                 processed_jobs: JsonStore::new(dir, "processed_job_ids.json").unwrap(),
                 company_history: JsonStore::new(dir, "company_history.json").unwrap(),
+                llm_usage: JsonStore::new(dir, "llm_usage_ledger.json").unwrap(),
+                decision_audit: JsonStore::new(dir, "decision_audit.json").unwrap(),
             }
         }
     }
@@ -788,6 +946,12 @@ mod tests {
         }
         fn list_company_history(&self) -> Vec<company_history_dao::CompanyHistoryRecord> {
             self.company_history.load_all().unwrap_or_default()
+        }
+        fn list_llm_usage(&self) -> Vec<llm_usage_dao::LlmUsageRecord> {
+            llm_usage_dao::list_in(&self.llm_usage).unwrap_or_default()
+        }
+        fn list_decision_audit(&self) -> Vec<decision_audit_dao::DecisionAuditRecord> {
+            decision_audit_dao::list_all_in(&self.decision_audit).unwrap_or_default()
         }
 
         fn replace_jobs(&self, items: Vec<JobDetail>) -> Result<()> {
@@ -881,6 +1045,27 @@ mod tests {
                 incoming_ts > existing_ts
                     || (existing.rejected_at.is_none() && incoming.rejected_at.is_some())
             })
+        }
+        fn replace_llm_usage(&self, items: Vec<llm_usage_dao::LlmUsageRecord>) -> Result<()> {
+            llm_usage_dao::replace_all_in(&self.llm_usage, items)
+        }
+        fn merge_llm_usage(
+            &self,
+            items: Vec<llm_usage_dao::LlmUsageRecord>,
+        ) -> Result<BatchResult> {
+            llm_usage_dao::merge_in(&self.llm_usage, items)
+        }
+        fn replace_decision_audit(
+            &self,
+            items: Vec<decision_audit_dao::DecisionAuditRecord>,
+        ) -> Result<()> {
+            decision_audit_dao::replace_all_in(&self.decision_audit, items)
+        }
+        fn merge_decision_audit(
+            &self,
+            items: Vec<decision_audit_dao::DecisionAuditRecord>,
+        ) -> Result<usize> {
+            decision_audit_dao::merge_in(&self.decision_audit, items)
         }
     }
 
@@ -1008,6 +1193,44 @@ mod tests {
                 rejected_at: Some(2_000),
             })
             .unwrap();
+        src.llm_usage
+            .insert(llm_usage_dao::LlmUsageRecord {
+                id: llm_usage_dao::LlmUsageRecord::build_id(
+                    "2026-12-02",
+                    "job_match",
+                    "deepseek",
+                    "deepseek-chat",
+                ),
+                date: "2026-12-02".into(),
+                task_kind: "job_match".into(),
+                provider: "deepseek".into(),
+                model: "deepseek-chat".into(),
+                calls: 4,
+                prompt_tokens: 2_000,
+                completion_tokens: 500,
+                estimated_calls: 0,
+            })
+            .unwrap();
+        src.decision_audit
+            .insert(decision_audit_dao::DecisionAuditRecord {
+                id: "audit-1".into(),
+                job_id: "job-1".into(),
+                platform: "boss".into(),
+                title: "Rust".into(),
+                company_name: "星辰".into(),
+                salary: "30-45K".into(),
+                location: Some("上海".into()),
+                source_url: None,
+                profile_id: None,
+                task_id: None,
+                outcome: "skipped".into(),
+                category: "keyword".into(),
+                reason: "命中过滤词".into(),
+                matched_rule: Some("外包".into()),
+                ai_score: None,
+                created_at: 5_000,
+            })
+            .unwrap();
 
         let archive_dir = tempfile::tempdir().unwrap();
         let zip_path = archive_dir.path().join("backup.zip");
@@ -1019,12 +1242,16 @@ mod tests {
         assert_eq!(manifest.stats.auto_reply_logs_count, 1);
         assert_eq!(manifest.stats.processed_job_ids_count, 2);
         assert_eq!(manifest.stats.company_history_count, 1);
+        assert_eq!(manifest.stats.llm_usage_records_count, 1);
+        assert_eq!(manifest.stats.decision_audit_records_count, 1);
 
         let inspected = inspect_data_bundle_inner(&zip_str).unwrap();
         assert_eq!(inspected.stats.manual_reviews_count, 1);
         assert_eq!(inspected.stats.auto_reply_logs_count, 1);
         assert_eq!(inspected.stats.processed_job_ids_count, 2);
         assert_eq!(inspected.stats.company_history_count, 1);
+        assert_eq!(inspected.stats.llm_usage_records_count, 1);
+        assert_eq!(inspected.stats.decision_audit_records_count, 1);
 
         // Overwrite into destination with stale local items
         let dst_dir = tempfile::tempdir().unwrap();
@@ -1051,6 +1278,44 @@ mod tests {
                 rejected_at: None,
             })
             .unwrap();
+        dst.llm_usage
+            .insert(llm_usage_dao::LlmUsageRecord {
+                id: llm_usage_dao::LlmUsageRecord::build_id(
+                    "2026-11-01",
+                    "greet",
+                    "openai",
+                    "gpt-4o-mini",
+                ),
+                date: "2026-11-01".into(),
+                task_kind: "greet".into(),
+                provider: "openai".into(),
+                model: "gpt-4o-mini".into(),
+                calls: 1,
+                prompt_tokens: 100,
+                completion_tokens: 20,
+                estimated_calls: 0,
+            })
+            .unwrap();
+        dst.decision_audit
+            .insert(decision_audit_dao::DecisionAuditRecord {
+                id: "audit-stale".into(),
+                job_id: "stale".into(),
+                platform: "boss".into(),
+                title: "旧岗".into(),
+                company_name: "旧司".into(),
+                salary: "10K".into(),
+                location: None,
+                source_url: None,
+                profile_id: None,
+                task_id: None,
+                outcome: "skipped".into(),
+                category: "salary".into(),
+                reason: "旧记录".into(),
+                matched_rule: None,
+                ai_score: None,
+                created_at: 100,
+            })
+            .unwrap();
 
         let overwrite_stats = import_bundle_with_ops(
             &dst,
@@ -1065,12 +1330,18 @@ mod tests {
         assert_eq!(overwrite_stats.auto_reply_logs_added, 1);
         assert_eq!(overwrite_stats.processed_job_ids_added, 2);
         assert_eq!(overwrite_stats.company_history_added, 1);
+        assert_eq!(overwrite_stats.llm_usage_records_added, 1);
+        assert_eq!(overwrite_stats.decision_audit_records_added, 1);
         assert_eq!(dst.list_manual_reviews().len(), 1);
         assert_eq!(dst.list_manual_reviews()[0].detail, "备份版本");
         assert_eq!(dst.list_auto_reply_logs().len(), 1);
         assert_eq!(dst.list_processed_jobs().len(), 2);
         assert_eq!(dst.list_company_history().len(), 1);
         assert_eq!(dst.list_company_history()[0].rejected_at, Some(2_000));
+        assert_eq!(dst.list_llm_usage().len(), 1);
+        assert_eq!(dst.list_llm_usage()[0].calls, 4);
+        assert_eq!(dst.list_decision_audit().len(), 1);
+        assert_eq!(dst.list_decision_audit()[0].id, "audit-1");
 
         // Merge into destination with an older review for c-1 + a local-only item
         let merge_dir = tempfile::tempdir().unwrap();
@@ -1109,6 +1380,46 @@ mod tests {
                 rejected_at: None,
             })
             .unwrap();
+        merge_dst
+            .llm_usage
+            .insert(llm_usage_dao::LlmUsageRecord {
+                id: llm_usage_dao::LlmUsageRecord::build_id(
+                    "2026-12-02",
+                    "job_match",
+                    "deepseek",
+                    "deepseek-chat",
+                ),
+                date: "2026-12-02".into(),
+                task_kind: "job_match".into(),
+                provider: "deepseek".into(),
+                model: "deepseek-chat".into(),
+                calls: 2,
+                prompt_tokens: 900,
+                completion_tokens: 100,
+                estimated_calls: 0,
+            })
+            .unwrap();
+        merge_dst
+            .decision_audit
+            .insert(decision_audit_dao::DecisionAuditRecord {
+                id: "audit-local".into(),
+                job_id: "job-local".into(),
+                platform: "boss".into(),
+                title: "Go".into(),
+                company_name: "本地司".into(),
+                salary: "20K".into(),
+                location: None,
+                source_url: None,
+                profile_id: None,
+                task_id: None,
+                outcome: "skipped".into(),
+                category: "keyword".into(),
+                reason: "本地独有".into(),
+                matched_rule: None,
+                ai_score: None,
+                created_at: 3_000,
+            })
+            .unwrap();
 
         let merge_stats = import_bundle_with_ops(
             &merge_dst,
@@ -1125,6 +1436,12 @@ mod tests {
         assert_eq!(merge_stats.processed_job_ids_added, 1);
         assert_eq!(merge_stats.company_history_added, 0);
         assert_eq!(merge_stats.company_history_updated, 1);
+        assert_eq!(merge_stats.llm_usage_records_added, 0);
+        assert_eq!(merge_stats.llm_usage_records_updated, 1);
+        assert_eq!(merge_stats.decision_audit_records_added, 1);
+        assert_eq!(merge_dst.list_llm_usage()[0].calls, 4);
+        assert_eq!(merge_dst.list_decision_audit().len(), 2);
+        assert_eq!(merge_dst.list_decision_audit()[0].id, "audit-1");
         assert_eq!(merge_dst.list_company_history()[0].rejected_at, Some(2_000));
         assert_eq!(merge_dst.list_manual_reviews().len(), 2);
         assert_eq!(
@@ -1186,8 +1503,10 @@ mod tests {
         assert_eq!(manifest.stats.auto_reply_logs_count, 0);
         assert_eq!(manifest.stats.processed_job_ids_count, 0);
         assert_eq!(manifest.stats.company_history_count, 0);
+        assert_eq!(manifest.stats.llm_usage_records_count, 0);
+        assert_eq!(manifest.stats.decision_audit_records_count, 0);
 
-        // Merge preserves existing local manual_review / auto_reply_log / processed_job_ids
+        // Merge preserves existing local manual_review / auto_reply_log / processed_job_ids / llm_usage / decision_audit
         let merge_dir = tempfile::tempdir().unwrap();
         let merge_dst = TempDirDaoOps::new(merge_dir.path());
         merge_dst
@@ -1201,6 +1520,41 @@ mod tests {
         merge_dst
             .processed_jobs
             .insert(ProcessedJobId { id: "keep".into() })
+            .unwrap();
+        merge_dst
+            .llm_usage
+            .insert(llm_usage_dao::LlmUsageRecord {
+                id: "2026-12-01|greet|deepseek|deepseek-chat".into(),
+                date: "2026-12-01".into(),
+                task_kind: "greet".into(),
+                provider: "deepseek".into(),
+                model: "deepseek-chat".into(),
+                calls: 2,
+                prompt_tokens: 100,
+                completion_tokens: 50,
+                estimated_calls: 0,
+            })
+            .unwrap();
+        merge_dst
+            .decision_audit
+            .insert(decision_audit_dao::DecisionAuditRecord {
+                id: "audit-keep".into(),
+                job_id: "keep".into(),
+                platform: "boss".into(),
+                title: "Rust".into(),
+                company_name: "星辰".into(),
+                salary: "25K".into(),
+                location: None,
+                source_url: None,
+                profile_id: None,
+                task_id: None,
+                outcome: "skipped".into(),
+                category: "keyword".into(),
+                reason: "保留".into(),
+                matched_rule: None,
+                ai_score: None,
+                created_at: 100,
+            })
             .unwrap();
 
         import_bundle_with_ops(
@@ -1216,8 +1570,10 @@ mod tests {
         assert_eq!(merge_dst.list_manual_reviews().len(), 1);
         assert_eq!(merge_dst.list_auto_reply_logs().len(), 1);
         assert_eq!(merge_dst.list_processed_jobs().len(), 1);
+        assert_eq!(merge_dst.list_llm_usage().len(), 1);
+        assert_eq!(merge_dst.list_decision_audit().len(), 1);
 
-        // Overwrite clears stale local records cleanly when legacy backup omits the 3 new stores
+        // Overwrite clears stale local records cleanly when legacy backup omits the new stores
         import_bundle_with_ops(
             &merge_dst,
             merge_dir.path(),
@@ -1231,5 +1587,152 @@ mod tests {
         assert!(merge_dst.list_manual_reviews().is_empty());
         assert!(merge_dst.list_auto_reply_logs().is_empty());
         assert!(merge_dst.list_processed_jobs().is_empty());
+        assert!(merge_dst.list_llm_usage().is_empty());
+        assert!(merge_dst.list_decision_audit().is_empty());
+    }
+
+    #[test]
+    fn import_and_inspect_enforce_max_backup_entry_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("bomb.fjbackup");
+        let zip_str = zip_path.to_string_lossy().to_string();
+
+        // 1. Oversized data entry rejected by import_bundle_with_ops without touching destination stores
+        {
+            let file = File::create(&zip_path).unwrap();
+            let mut zip = ZipWriter::new(file);
+            let options = SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zip.start_file("data/job_details.json", options).unwrap();
+            let huge = vec![b' '; MAX_BACKUP_ENTRY_BYTES + 1024];
+            zip.write_all(&huge).unwrap();
+            zip.finish().unwrap();
+        }
+
+        let dst_dir = tempfile::tempdir().unwrap();
+        let dst = TempDirDaoOps::new(dst_dir.path());
+        dst.jobs.insert(sample_job("keep-local")).unwrap();
+
+        let err = import_bundle_with_ops(
+            &dst,
+            dst_dir.path(),
+            &zip_str,
+            ImportStrategy::Overwrite,
+            false,
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("超过大小限制"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(dst.list_jobs().len(), 1);
+        assert_eq!(dst.list_jobs()[0].id, "keep-local");
+
+        // 2. Oversized manifest.json rejected by inspect_data_bundle_inner
+        let manifest_bomb = dir.path().join("manifest_bomb.fjbackup");
+        {
+            let file = File::create(&manifest_bomb).unwrap();
+            let mut zip = ZipWriter::new(file);
+            let options = SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zip.start_file("manifest.json", options).unwrap();
+            let huge = vec![b' '; MAX_BACKUP_ENTRY_BYTES + 1024];
+            zip.write_all(&huge).unwrap();
+            zip.finish().unwrap();
+        }
+        let inspect_err =
+            inspect_data_bundle_inner(&manifest_bomb.to_string_lossy()).unwrap_err();
+        assert!(
+            inspect_err.to_string().contains("超过大小限制"),
+            "unexpected error: {inspect_err}"
+        );
+    }
+
+    #[test]
+    fn import_rejects_invalid_user_resumes_schema_without_mutating_existing_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("bad_resumes.fjbackup");
+        {
+            let file = File::create(&zip_path).unwrap();
+            let mut zip = ZipWriter::new(file);
+            let options = SimpleFileOptions::default();
+
+            zip.start_file("data/job_details.json", options).unwrap();
+            zip.write_all(
+                serde_json::to_string(&vec![sample_job("incoming-job")])
+                    .unwrap()
+                    .as_bytes(),
+            )
+            .unwrap();
+
+            zip.start_file("data/user_resumes.json", options).unwrap();
+            zip.write_all(br#"{"broken": 42}"#).unwrap();
+            zip.finish().unwrap();
+        }
+
+        let dst_dir = tempfile::tempdir().unwrap();
+        let dst = TempDirDaoOps::new(dst_dir.path());
+        dst.jobs.insert(sample_job("existing-job")).unwrap();
+        let resume_file = user_resumes_path(dst_dir.path());
+        fs::create_dir_all(resume_file.parent().unwrap()).unwrap();
+        fs::write(
+            &resume_file,
+            r#"{"default":{"content":"原始简历","thumbnail":null}}"#.as_bytes(),
+        )
+        .unwrap();
+
+        let err = import_bundle_with_ops(
+            &dst,
+            dst_dir.path(),
+            &zip_path.to_string_lossy(),
+            ImportStrategy::Overwrite,
+            false,
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("user_resumes.json"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(dst.list_jobs().len(), 1);
+        assert_eq!(dst.list_jobs()[0].id, "existing-job");
+        assert!(fs::read_to_string(&resume_file)
+            .unwrap()
+            .contains("原始简历"));
+    }
+
+    #[test]
+    fn export_bundle_writes_atomically_and_rejects_invalid_paths() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let src = TempDirDaoOps::new(src_dir.path());
+        src.jobs.insert(sample_job("atomic-job")).unwrap();
+
+        assert!(export_bundle_with_ops(&src, src_dir.path(), "   ", None).is_err());
+        assert!(export_bundle_with_ops(&src, src_dir.path(), "/tmp/bad\0.fjbackup", None).is_err());
+
+        let out_dir = tempfile::tempdir().unwrap();
+        let nested_zip = out_dir.path().join("nested").join("archive.fjbackup");
+        let manifest = export_bundle_with_ops(
+            &src,
+            src_dir.path(),
+            &nested_zip.to_string_lossy(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(manifest.stats.job_details_count, 1);
+        assert!(nested_zip.exists());
+
+        let leftover_tmps: Vec<_> = fs::read_dir(nested_zip.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.ends_with(".tmp"))
+            })
+            .collect();
+        assert!(leftover_tmps.is_empty());
     }
 }

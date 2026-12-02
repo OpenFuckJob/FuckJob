@@ -1,4 +1,4 @@
-use crate::dao::model::InterviewJobAnalysis;
+use crate::dao::model::{InterviewJobAnalysis, InterviewPrepPack};
 use crate::dao::store::{BatchResult, JsonStore};
 use anyhow::Result;
 use std::path::Path;
@@ -36,6 +36,67 @@ pub fn update(job_id: &str, analysis: InterviewJobAnalysis) -> Result<bool> {
     let changed=store().update_by_id(job_id, analysis)?;
     if changed { super::notify_job_data_changed(); }
     Ok(changed)
+}
+
+pub(crate) fn upsert_analysis_in(
+    store: &JsonStore<InterviewJobAnalysis>,
+    mut analysis: InterviewJobAnalysis,
+) -> Result<InterviewJobAnalysis> {
+    store.transaction(|items| {
+        if let Some(existing) = items.iter_mut().find(|item| item.job_id == analysis.job_id) {
+            if analysis.prep_pack.is_none() {
+                analysis.prep_pack = existing.prep_pack.clone();
+            }
+            *existing = analysis.clone();
+            Ok((analysis, true))
+        } else {
+            items.push(analysis.clone());
+            Ok((analysis, true))
+        }
+    })
+}
+
+pub fn upsert_analysis(analysis: InterviewJobAnalysis) -> Result<InterviewJobAnalysis> {
+    let saved = upsert_analysis_in(store(), analysis)?;
+    super::notify_job_data_changed();
+    Ok(saved)
+}
+
+pub(crate) fn upsert_prep_pack_in(
+    store: &JsonStore<InterviewJobAnalysis>,
+    job_id: &str,
+    pack: &InterviewPrepPack,
+) -> Result<()> {
+    store.transaction(|items| {
+        if let Some(existing) = items.iter_mut().find(|item| item.job_id == job_id) {
+            existing.prep_pack = Some(pack.clone());
+        } else {
+            items.push(InterviewJobAnalysis {
+                job_id: job_id.to_string(),
+                analyzed_at: pack.generated_at.clone(),
+                fit_summary: String::new(),
+                match_score: 0,
+                strengths: Vec::new(),
+                risks: Vec::new(),
+                skill_matrix: Vec::new(),
+                likely_questions: Vec::new(),
+                questions_to_ask_interviewer: Vec::new(),
+                search_summary: String::new(),
+                search_sources: Vec::new(),
+                chat_context: String::new(),
+                raw_response: String::new(),
+                parse_error: None,
+                prep_pack: Some(pack.clone()),
+            });
+        }
+        Ok(((), true))
+    })
+}
+
+pub fn upsert_prep_pack(job_id: &str, pack: &InterviewPrepPack) -> Result<()> {
+    upsert_prep_pack_in(store(), job_id, pack)?;
+    super::notify_job_data_changed();
+    Ok(())
 }
 
 pub fn delete(job_id: &str) -> Result<bool> {
@@ -85,4 +146,141 @@ pub fn replace_all(items: Vec<InterviewJobAnalysis>) -> Result<()> {
     store().replace_all(items)?;
     super::notify_job_data_changed();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    fn sample_analysis(job_id: &str, score: u8, summary: &str) -> InterviewJobAnalysis {
+        InterviewJobAnalysis {
+            job_id: job_id.to_string(),
+            analyzed_at: "2026-12-02 10:00:00".to_string(),
+            fit_summary: summary.to_string(),
+            match_score: score,
+            strengths: vec!["Rust".to_string()],
+            risks: vec![],
+            skill_matrix: vec![],
+            likely_questions: vec![],
+            questions_to_ask_interviewer: vec![],
+            search_summary: String::new(),
+            search_sources: vec![],
+            chat_context: String::new(),
+            raw_response: "{}".to_string(),
+            parse_error: None,
+            prep_pack: None,
+        }
+    }
+
+    fn sample_pack(round: &str) -> InterviewPrepPack {
+        InterviewPrepPack {
+            generated_at: "2026-12-02 11:00:00".to_string(),
+            target_round: round.to_string(),
+            salary_anchor: "40K*15".to_string(),
+            next_round_focus: vec!["异步调度".to_string()],
+            interviewer_questions: vec!["核心瓶颈".to_string()],
+            prior_round_feedback_used: false,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn upsert_analysis_in_creates_and_updates_while_preserving_existing_prep_pack() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store =
+            JsonStore::<InterviewJobAnalysis>::new(tmp.path(), "interview_analyses.json").unwrap();
+
+        let pack = sample_pack("二面");
+        upsert_prep_pack_in(&store, "job-1", &pack).unwrap();
+
+        let saved = upsert_analysis_in(&store, sample_analysis("job-1", 89, "非常匹配")).unwrap();
+        assert_eq!(saved.match_score, 89);
+        assert_eq!(saved.prep_pack.as_ref(), Some(&pack));
+
+        let stored = store.load_all().unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].fit_summary, "非常匹配");
+        assert_eq!(stored[0].prep_pack.as_ref(), Some(&pack));
+    }
+
+    #[test]
+    fn upsert_prep_pack_in_creates_shell_when_missing_and_updates_in_place() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store =
+            JsonStore::<InterviewJobAnalysis>::new(tmp.path(), "interview_analyses.json").unwrap();
+
+        let pack_one = sample_pack("一面");
+        upsert_prep_pack_in(&store, "job-shell", &pack_one).unwrap();
+        let shell = store.get_by_id("job-shell").unwrap().unwrap();
+        assert!(shell.fit_summary.is_empty());
+        assert_eq!(shell.match_score, 0);
+        assert_eq!(shell.prep_pack.as_ref(), Some(&pack_one));
+
+        upsert_analysis_in(&store, sample_analysis("job-full", 92, "核心契合")).unwrap();
+        let pack_two = sample_pack("终面");
+        upsert_prep_pack_in(&store, "job-full", &pack_two).unwrap();
+        let updated = store.get_by_id("job-full").unwrap().unwrap();
+        assert_eq!(updated.match_score, 92);
+        assert_eq!(updated.fit_summary, "核心契合");
+        assert_eq!(updated.prep_pack.as_ref(), Some(&pack_two));
+        assert_eq!(store.load_all().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn delete_by_job_ids_in_removes_matching_and_ignores_empty_or_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store =
+            JsonStore::<InterviewJobAnalysis>::new(tmp.path(), "interview_analyses.json").unwrap();
+
+        upsert_analysis_in(&store, sample_analysis("job-1", 80, "A")).unwrap();
+        upsert_analysis_in(&store, sample_analysis("job-2", 85, "B")).unwrap();
+        upsert_analysis_in(&store, sample_analysis("job-3", 90, "C")).unwrap();
+
+        assert_eq!(
+            delete_by_job_ids_in(&store, &["".to_string(), "missing".to_string()]).unwrap(),
+            0
+        );
+        assert_eq!(
+            delete_by_job_ids_in(&store, &["job-1".to_string(), "job-3".to_string()]).unwrap(),
+            2
+        );
+        let remaining = store.load_all().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].job_id, "job-2");
+    }
+
+    #[test]
+    fn concurrent_upsert_analysis_and_prep_pack_preserve_both_without_duplicates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            JsonStore::<InterviewJobAnalysis>::new(tmp.path(), "interview_analyses.json").unwrap(),
+        );
+        let barrier = Arc::new(Barrier::new(2));
+
+        let store_a = Arc::clone(&store);
+        let barrier_a = Arc::clone(&barrier);
+        let handle_a = thread::spawn(move || {
+            barrier_a.wait();
+            upsert_analysis_in(&store_a, sample_analysis("race-job", 94, "并发分析结论")).unwrap();
+        });
+
+        let store_b = Arc::clone(&store);
+        let barrier_b = Arc::clone(&barrier);
+        let handle_b = thread::spawn(move || {
+            barrier_b.wait();
+            upsert_prep_pack_in(&store_b, "race-job", &sample_pack("二面")).unwrap();
+        });
+
+        handle_a.join().unwrap();
+        handle_b.join().unwrap();
+
+        let all = store.load_all().unwrap();
+        assert_eq!(all.len(), 1, "并发写入同一 job_id 不得产生重复记录");
+        assert_eq!(all[0].match_score, 94);
+        assert_eq!(all[0].fit_summary, "并发分析结论");
+        assert!(all[0].prep_pack.is_some());
+        assert_eq!(all[0].prep_pack.as_ref().unwrap().target_round, "二面");
+    }
 }

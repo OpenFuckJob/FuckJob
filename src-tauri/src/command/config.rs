@@ -45,10 +45,11 @@ pub fn export_app_config(path: String, config: AppRuntimeConfig) -> CommandResul
 }
 
 #[tauri::command]
-pub fn parse_resume_pdf(path: String) -> CommandResult<String> {
-    match config::parse_resume_pdf_inner(&path) {
-        Ok(content) => CommandResult::ok(content),
-        Err(err) => CommandResult::err(err),
+pub async fn parse_resume_pdf(path: String) -> CommandResult<String> {
+    match tokio::task::spawn_blocking(move || config::parse_resume_pdf_inner(&path)).await {
+        Ok(Ok(content)) => CommandResult::ok(content),
+        Ok(Err(err)) => CommandResult::err(err),
+        Err(join_err) => CommandResult::err(format!("解析 PDF 任务异常退出: {join_err}")),
     }
 }
 
@@ -57,5 +58,24 @@ pub fn check_browser_env(app_handle: tauri::AppHandle) -> CommandResult<BrowserE
     match config::load_app_config_inner(app_handle) {
         Ok(cfg) => CommandResult::ok(browser::check_browser_env_status(&cfg.browser_config)),
         Err(err) => CommandResult::err(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_resume_pdf;
+
+    #[test]
+    fn parse_resume_pdf_command_runs_async_and_validates_errors() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let res = rt.block_on(parse_resume_pdf("/tmp/not_a_pdf.txt".to_string()));
+        assert!(!res.success);
+        assert_eq!(
+            res.error.unwrap().message,
+            "请选择 PDF 格式的简历文件"
+        );
     }
 }

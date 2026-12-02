@@ -163,6 +163,64 @@ pub fn remove_by_id_or_job_id(audit_id: Option<&str>, job_id: &str) -> Result<us
     remove_by_id_or_job_id_in(store, audit_id, job_id)
 }
 
+pub(crate) fn list_all_in(store: &JsonStore<DecisionAuditRecord>) -> Result<Vec<DecisionAuditRecord>> {
+    store.load_all()
+}
+
+pub fn list_all() -> Result<Vec<DecisionAuditRecord>> {
+    let Some(store) = STORE.get() else {
+        return Ok(Vec::new());
+    };
+    list_all_in(store)
+}
+
+pub(crate) fn replace_all_in(
+    store: &JsonStore<DecisionAuditRecord>,
+    mut items: Vec<DecisionAuditRecord>,
+) -> Result<()> {
+    items.truncate(MAX_AUDIT_RECORDS);
+    store.replace_all(items)
+}
+
+pub fn replace_all(items: Vec<DecisionAuditRecord>) -> Result<()> {
+    let Some(store) = STORE.get() else {
+        return Ok(());
+    };
+    replace_all_in(store, items)
+}
+
+pub(crate) fn merge_in(
+    store: &JsonStore<DecisionAuditRecord>,
+    incoming: Vec<DecisionAuditRecord>,
+) -> Result<usize> {
+    store.transaction(|items| {
+        let mut seen: std::collections::HashSet<String> =
+            items.iter().map(|item| item.id.clone()).collect();
+        let mut added = 0usize;
+        for record in incoming {
+            if record.id.trim().is_empty() {
+                continue;
+            }
+            if seen.insert(record.id.clone()) {
+                items.push(record);
+                added += 1;
+            }
+        }
+        if added > 0 {
+            items.sort_by(|left, right| right.created_at.cmp(&left.created_at));
+            items.truncate(MAX_AUDIT_RECORDS);
+        }
+        Ok((added, added > 0))
+    })
+}
+
+pub fn merge_records(incoming: Vec<DecisionAuditRecord>) -> Result<usize> {
+    let Some(store) = STORE.get() else {
+        return Ok(0);
+    };
+    merge_in(store, incoming)
+}
+
 pub(crate) fn clear_in(store: &JsonStore<DecisionAuditRecord>) -> Result<()> {
     store.replace_all(Vec::new())
 }
@@ -276,5 +334,38 @@ mod tests {
         // Clear empties all remaining entries
         clear_in(&store).unwrap();
         assert!(list_in(&store, None, None, None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn merge_in_deduplicates_by_id_sorts_newest_first_and_caps_at_max_audit_records() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = JsonStore::<DecisionAuditRecord>::new(tmp.path(), AUDIT_FILE_NAME).unwrap();
+
+        let mut local = sample(1, "boss", "keyword");
+        local.id = "audit-local-1".into();
+        local.created_at = 2_000;
+        replace_all_in(&store, vec![local]).unwrap();
+
+        let mut dup = sample(1, "boss", "keyword");
+        dup.id = "audit-local-1".into();
+        dup.created_at = 9_999;
+
+        let mut incoming = Vec::with_capacity(MAX_AUDIT_RECORDS + 12);
+        incoming.push(dup);
+        for idx in 0..(MAX_AUDIT_RECORDS + 10) {
+            let mut rec = sample(idx, "liepin", "ai");
+            rec.id = format!("audit-inc-{idx}");
+            rec.created_at = 1_000 + idx as i64;
+            incoming.push(rec);
+        }
+
+        let added = merge_in(&store, incoming).unwrap();
+        assert_eq!(added, MAX_AUDIT_RECORDS + 10);
+
+        let all = list_all_in(&store).unwrap();
+        assert_eq!(all.len(), MAX_AUDIT_RECORDS);
+        assert_eq!(all[0].id, "audit-local-1");
+        assert_eq!(all[0].created_at, 2_000);
+        assert_eq!(all[1].id, format!("audit-inc-{}", MAX_AUDIT_RECORDS + 9));
     }
 }

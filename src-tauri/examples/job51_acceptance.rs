@@ -24,7 +24,7 @@ fn main() -> Result<()> {
         offer_flow_lib::rpa::job51::restrict_acceptance_jobs(ids.split(',').map(str::to_owned).collect())?;
         println!("ACCEPTANCE_JOB_IDS {ids}");
     }
-    let mut context = tauri::generate_context!();
+    let mut context = offer_flow_lib::app_context();
     context.config_mut().app.windows.clear();
     let app = tauri::Builder::default().build(context)?;
     let handle = app.handle().clone();

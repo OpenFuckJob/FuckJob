@@ -266,7 +266,7 @@ pub fn extract_json(text: &str) -> Option<&str> {
 /// 从净化后的文本里抽出第一段完整 JSON 数组，抽不到返回 None。
 ///
 /// 规则生成、面试问题预测这类任务要的是数组而不是对象。它们此前各自手撕
-/// ```json 围栏再整段 parse，模型只要在数组前后多说一句就整个失败。
+/// `` ```json `` 围栏再整段 parse，模型只要在数组前后多说一句就整个失败。
 pub fn extract_json_array(text: &str) -> Option<&str> {
     extract_balanced(text, b'[', b']')
 }

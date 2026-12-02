@@ -1034,7 +1034,7 @@ async fn process_job(
             .as_ref()
             .map(browser::ScopedTab::page)
             .or(existing.as_ref())
-            .expect("51job detail tab present");
+            .ok_or_else(|| anyhow::anyhow!("51job详情标签页缺失"))?;
         let res = process_detail(tab, job, config, !reused, active_query).await;
         if res.as_ref().is_err_and(is_fatal_access_error) {
             let _ = browser::retain_task_tab(tab);
