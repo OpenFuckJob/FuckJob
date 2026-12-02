@@ -47,8 +47,8 @@ import type { LlmCredentialStatus } from "@/types/llm";
 export const LLM_PRESETS: Record<LlmProviderPreset, { label: string; baseUrl: string; requiresKey: boolean }> = {
   anthropic: { label: "Anthropic", baseUrl: "https://api.anthropic.com", requiresKey: true },
   deepseek: { label: "DeepSeek", baseUrl: "https://api.deepseek.com", requiresKey: true },
-  openai: { label: "OpenAI (Completions)", baseUrl: "https://api.openai.com/v1", requiresKey: true },
-  openai_responses: { label: "OpenAI (Responses)", baseUrl: "https://api.openai.com/v1", requiresKey: true },
+  openai: { label: "OpenAI · Completions", baseUrl: "https://api.openai.com/v1", requiresKey: true },
+  openai_responses: { label: "OpenAI · Responses", baseUrl: "https://api.openai.com/v1", requiresKey: true },
   minimax: { label: "MiniMax", baseUrl: "https://api.minimax.io/v1", requiresKey: true },
   moonshot: { label: "Moonshot", baseUrl: "https://api.moonshot.ai/v1", requiresKey: true },
   ollama: { label: "Ollama", baseUrl: "http://127.0.0.1:11434", requiresKey: false },
@@ -136,10 +136,9 @@ export const clampRequestTimeout = (value: number | null | undefined) =>
 const fallbackTitle = (entry: LlmProviderEntry, index: number) =>
   entry.label?.trim() || entry.model.trim() || `备用 ${index + 1}`;
 
-const credentialSourceText: Record<LlmCredentialStatus["source"], string> = {
-  keychain: "系统凭据库",
-  environment: "环境变量",
-  none: "未配置",
+const formatCredentialStatus = (credential: LlmCredentialStatus | null): string => {
+  if (!credential?.configured) return "未配置";
+  return credential.source === "environment" ? "已配置 · 环境变量" : "已配置";
 };
 
 export interface LlmConfigPanelProps {
@@ -150,7 +149,7 @@ export interface LlmConfigPanelProps {
   onPersist?: (config: LlmConfig | null) => Promise<boolean>;
   onPendingApiKeyChange?: (apiKey: string) => void;
   compact?: boolean;
-  /** 降级链中的备用服务，按数组顺序生效 */
+  /** 备用模型服务列表，按数组顺序生效 */
   fallbacks?: LlmProviderEntry[];
   onFallbacksChange?: (next: LlmProviderEntry[]) => void;
   retryConfig?: LlmRetryConfig;
@@ -161,7 +160,7 @@ export interface LlmConfigPanelProps {
   onPersistAll?: () => Promise<boolean>;
 }
 
-/** 跳过 TLS 证书校验开关：主用服务与备用条目共用同一份 UI，风险提示写死在组件里 */
+/** 跳过 TLS 证书校验开关：主用服务与备用条目共用同一份 UI */
 function TlsInsecureSwitch({
   entryId,
   checked,
@@ -172,12 +171,17 @@ function TlsInsecureSwitch({
   onChange: (next: boolean) => void;
 }) {
   return (
-    <div className="mb-4 flex items-start justify-between gap-3">
+    <div
+      className="mb-4 flex items-start justify-between gap-3"
+      title="仅用于自签证书的内网服务，切勿对公网服务开启"
+    >
       <div>
         <Typography.Text>跳过 TLS 证书校验</Typography.Text>
-        <Typography.Paragraph type="secondary" className="!mb-0 text-xs">
-          仅用于自签证书的内网/自建服务。开启后中间人可窃取传输内容（含 API Key），切勿对公网服务开启。
-        </Typography.Paragraph>
+        {checked && (
+          <Typography.Paragraph type="warning" className="!mb-0 text-xs">
+            仅用于自签证书的内网服务，切勿对公网服务开启。
+          </Typography.Paragraph>
+        )}
       </div>
       <Switch
         aria-label={`${entryId} 跳过 TLS 证书校验`}
@@ -465,11 +469,11 @@ export function LlmConfigPanel({
   const removePrimaryConfig = () => {
     const fallbackCount = chain.length;
     Modal.confirm({
-      title: "移除大模型配置？",
+      title: "移除模型配置？",
       width: 520,
       content: fallbackCount > 0
-        ? `主用服务和 ${fallbackCount} 个备用服务会从配置中移除。已保存的 API Key 仍保留在系统凭据库中。`
-        : "主用服务会从配置中移除。已保存的 API Key 仍保留在系统凭据库中。",
+        ? `主用服务和 ${fallbackCount} 个备用服务会从配置中移除，已保存的 API Key 仍保留。`
+        : "主用服务会从配置中移除，已保存的 API Key 仍保留。",
       okText: "移除配置",
       okButtonProps: { danger: true },
       cancelText: "取消",
@@ -490,13 +494,13 @@ export function LlmConfigPanel({
     if (!entry) return;
     Modal.confirm({
       title: `删除「${fallbackTitle(entry, index)}」？`,
-      content: "该服务会从降级链中移除；已保存的 API Key 仍保留在系统凭据库中，避免配置尚未落盘时丢失凭据。",
+      content: "该服务会从列表中移除，已保存的 API Key 仍保留。",
       okText: "删除",
       okButtonProps: { danger: true },
       cancelText: "取消",
       onOk: () => {
         onFallbacksChange?.(chain.filter((_, i) => i !== index));
-        showFeedback("success", "备用服务已删除", `已从配置中删除「${fallbackTitle(entry, index)}」；API Key 保留在系统凭据库中`);
+        showFeedback("success", "备用服务已删除", `已从配置中删除「${fallbackTitle(entry, index)}」，API Key 已保留`);
       },
     });
   };
@@ -592,7 +596,7 @@ export function LlmConfigPanel({
           <Input
             aria-label={`${entryId} 服务地址`}
             value={service.base_url}
-            placeholder="服务 API 地址，可按需自定义 BaseURL"
+            placeholder="输入服务地址"
             onChange={(e) => patchEntry(entryId, { base_url: e.target.value })}
           />
         </Form.Item>
@@ -634,7 +638,7 @@ export function LlmConfigPanel({
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--of-border)] pt-3">
           <Typography.Text type="secondary" className="text-xs">
             <SafetyCertificateOutlined className="mr-1 text-sky-500" />
-            凭据状态：{credential?.configured ? `已配置（${credentialSourceText[credential.source]}）` : "未配置"}。应用不会读取或显示明文。
+            凭据状态 · {formatCredentialStatus(credential)}
           </Typography.Text>
           <Space size={8}>
             <Button size="small" onClick={() => void storeKey(entryId)}>保存凭据</Button>
@@ -691,13 +695,8 @@ export function LlmConfigPanel({
         ) : (
           <>
             <section className="rounded-lg border border-[var(--of-border)] bg-[var(--of-surface)] p-4 md:p-5">
-              <div className="mb-4 flex items-start justify-between gap-4">
-                <div>
-                  <Typography.Title level={5} className="!mb-1">基础配置</Typography.Title>
-                  <Typography.Text type="secondary" className="text-xs">
-                    配置主用模型服务，连接失败时会按下方顺序切换备用服务。
-                  </Typography.Text>
-                </div>
+              <div className="mb-4 flex items-center justify-between gap-4">
+                <Typography.Title level={5} className="!mb-0">基础配置</Typography.Title>
                 <Space size={8}>
                   <Tag color="blue" className="!mr-0">主用</Tag>
                   <Button size="small" type="text" danger onClick={removePrimaryConfig}>移除配置</Button>
@@ -722,7 +721,7 @@ export function LlmConfigPanel({
                 <Input
                   aria-label="primary 服务地址"
                   value={config.base_url}
-                  placeholder="服务 API 地址，可按需自定义 BaseURL"
+                  placeholder="输入服务地址"
                   onChange={(e) => patchEntry(PRIMARY_LLM_ENTRY_ID, { base_url: e.target.value })}
                 />
               </Form.Item>
@@ -737,7 +736,7 @@ export function LlmConfigPanel({
                   className="mt-3"
                   type="info"
                   showIcon
-                  message="补齐服务地址和模型后，大模型才会启用"
+                  title="补齐服务地址和模型后，大模型才会启用"
                   description="补齐前不会触发自动保存；补齐后会自动保存。模型名可以直接输入，也可以点「获取模型」从服务拉取。"
                 />
               )}
@@ -745,11 +744,13 @@ export function LlmConfigPanel({
 
             {chainEnabled && (
               <section className="mt-4 overflow-hidden rounded-lg border border-[var(--of-border)] bg-[var(--of-surface)]">
-                <div className="border-b border-[var(--of-border)] px-4 py-4 md:px-5">
-                  <Typography.Title level={5} className="!mb-1">可用模型（降级链）</Typography.Title>
-                  <Typography.Text type="secondary" className="text-xs">
-                    主用服务不可用时，按以下顺序自动切换备用服务，提升可用性与稳定性。
-                  </Typography.Text>
+                <div
+                  className="border-b border-[var(--of-border)] px-4 py-4 md:px-5"
+                  title="主用服务不可用时按以下顺序自动切换备用服务"
+                >
+                  <Typography.Title level={5} className="!mb-0">
+                    模型服务 · {1 + chain.length}
+                  </Typography.Title>
                 </div>
 
                 <div className="mx-4 my-4 overflow-hidden rounded-lg border border-[var(--of-border)] md:mx-5">
@@ -794,7 +795,7 @@ export function LlmConfigPanel({
                         ),
                         children: (
                           <div className="px-1 pb-1 pt-2">
-                            <Form.Item label="名称（选填）">
+                            <Form.Item label="服务名称">
                               <Input
                                 aria-label={`备用 ${index + 1} 名称`}
                                 value={entry.label ?? ""}
@@ -813,7 +814,7 @@ export function LlmConfigPanel({
                                 checked={entry.enabled}
                                 onChange={(enabled) => onFallbacksChange?.(chain.map((item) => item.id === entry.id ? { ...item, enabled } : item))}
                               />
-                              <Typography.Text type="secondary" className="text-xs">参与降级链</Typography.Text>
+                              <Typography.Text type="secondary" className="text-xs">启用此备用服务</Typography.Text>
                             </div>
                           </div>
                         ),
@@ -829,7 +830,7 @@ export function LlmConfigPanel({
                       className="mt-3"
                       type="warning"
                       showIcon
-                      message="有备用服务尚未填写完整"
+                      title="有备用服务尚未填写完整"
                       description="缺服务地址或模型名时不会触发自动保存；补齐或删除该备用服务后会自动保存。"
                     />
                   )}
@@ -840,16 +841,12 @@ export function LlmConfigPanel({
             {retryConfig && onRetryConfigChange && !compact && (
               <section className="mt-4 overflow-hidden rounded-lg border border-[var(--of-border)] bg-[var(--of-surface)]">
                 <div className="border-b border-[var(--of-border)] px-4 py-4 md:px-5">
-                  <Typography.Title level={5} className="!mb-1">重试与超时</Typography.Title>
-                  <Typography.Text type="secondary" className="text-xs">
-                    控制网络故障时的重试节奏，以及单次模型请求的最长等待时间。
-                  </Typography.Text>
+                  <Typography.Title level={5} className="!mb-0">重试与超时</Typography.Title>
                 </div>
                 <SettingGroup className="rounded-none border-0">
                   <SettingSlider
                     icon={<ApiOutlined />}
                     title="网络故障重试次数"
-                    description="仅对网络连接失败重试；请求超时和密钥错误不会重试。重试次数用尽后才会降级到下一个服务"
                     min={0}
                     max={MAX_NETWORK_RETRY_ATTEMPTS}
                     fallback={0}
@@ -861,7 +858,6 @@ export function LlmConfigPanel({
                   <SettingSlider
                     icon={<ClockCircleOutlined />}
                     title="首次重试等待"
-                    description="之后按指数退避，第二次等待翻倍"
                     min={MIN_RETRY_BASE_DELAY_MS}
                     max={MAX_RETRY_BASE_DELAY_MS}
                     sliderMax={3000}
@@ -874,7 +870,6 @@ export function LlmConfigPanel({
                   <SettingSlider
                     icon={<FieldTimeOutlined />}
                     title="模型请求超时"
-                    description="超过这个时间仍未返回结果，就会判定为超时并终止本次请求"
                     min={MIN_LLM_REQUEST_TIMEOUT_SECONDS}
                     max={MAX_LLM_REQUEST_TIMEOUT_SECONDS}
                     sliderMax={180}

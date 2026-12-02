@@ -27,28 +27,28 @@ const { Text } = Typography;
 const PROVIDER_OPTIONS: Array<{ value: NotificationProvider; label: string; placeholder: string }> = [
   {
     value: "feishu",
-    label: "飞书机器人 Webhook",
+    label: "飞书机器人",
     placeholder: "https://open.feishu.cn/open-apis/bot/v2/hook/...",
   },
   {
     value: "wecom",
-    label: "企业微信机器人 Webhook",
+    label: "企业微信机器人",
     placeholder: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...",
   },
   {
     value: "dingtalk",
-    label: "钉钉机器人 Webhook",
+    label: "钉钉机器人",
     placeholder: "https://oapi.dingtalk.com/robot/send?access_token=...",
   },
   {
     value: "bark",
-    label: "Bark (iOS 推送)",
+    label: "Bark",
     placeholder: "https://api.day.app/<你的设备Key>/",
   },
   {
     value: "generic",
-    label: "自定义 JSON Webhook",
-    placeholder: "https://your-server.example.com/webhook",
+    label: "自定义接口",
+    placeholder: "https://your-server.example.com/notify",
   },
 ];
 
@@ -133,7 +133,7 @@ export default function NotificationSection({
       <SettingGroup>
         <SettingToggle
           icon={<BellOutlined />}
-          title="Webhook 推送"
+          title="远程推送"
           checked={config.enabled}
           onChange={(enabled) => onChange({ enabled })}
         >
@@ -153,7 +153,7 @@ export default function NotificationSection({
                   />
                 </div>
                 <div>
-                  <Text className="mb-1 block text-xs font-medium text-[var(--of-text-secondary)]">Webhook 地址</Text>
+                  <Text className="mb-1 block text-xs font-medium text-[var(--of-text-secondary)]">推送地址</Text>
                   <Space.Compact className="w-full">
                     <Input
                       value={config.webhook_url}
@@ -177,8 +177,7 @@ export default function NotificationSection({
 
               {config.provider === "dingtalk" && (
                 <Text type="secondary" className="block text-xs">
-                  提示：钉钉机器人若开启「自定义关键词」安全设置，请添加关键词{" "}
-                  <Text code>OfferFlow</Text>（推送消息默认包含该词）。
+                  钉钉机器人若开启自定义关键词校验，请添加 <Text code>OfferFlow</Text>
                 </Text>
               )}
 
@@ -189,7 +188,7 @@ export default function NotificationSection({
                     checked={config.notify_manual_review}
                     onChange={(event) => onChange({ notify_manual_review: event.target.checked })}
                   >
-                    会话转人工（如索要微信/问薪资/预约面试）
+                    <span title="如索要微信、谈薪或预约面试">会话转人工</span>
                   </Checkbox>
                   <Checkbox
                     checked={config.notify_risk_alert}
@@ -210,7 +209,7 @@ export default function NotificationSection({
                 <Alert
                   type={testResult.type}
                   showIcon
-                  message={testResult.text}
+                  title={testResult.text}
                 />
               )}
             </div>

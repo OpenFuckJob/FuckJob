@@ -1,18 +1,26 @@
 use crate::{
-    command::user_resumes::UserResumes,
     config::{self, AppRuntimeConfig, CURRENT_SCHEMA_VERSION},
     credential::{set_with_backend, CredentialBackend},
     error::AppError,
     storage::atomic::atomic_write,
 };
 use chrono::Utc;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResumeEntry {
+    pub content: String,
+    pub thumbnail: Option<String>,
+}
+
+pub type UserResumes = HashMap<String, ResumeEntry>;
 
 #[derive(Debug, Clone)]
 pub struct MigrationPaths {

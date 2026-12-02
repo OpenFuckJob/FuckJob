@@ -1,9 +1,9 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useState, type MouseEvent, type ReactNode } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { Alert, Modal, Progress, Typography, message } from "antd";
-import MarkdownIt from "markdown-it";
+import { openExternalUrl } from "./external-link";
 
 let automaticCheckStarted = false;
 
@@ -130,12 +130,43 @@ export function useUpdater() {
 
 export function AutoUpdaterModal() {
   const { update, downloading, progress, error, install, dismissUpdate } = useUpdater();
+  const [renderedBody, setRenderedBody] = useState("");
 
-  const renderedBody = useMemo(() => {
-    if (!update?.body) return "";
-    const md = new MarkdownIt({ html: false, linkify: true, breaks: true });
-    return md.render(update.body);
+  useEffect(() => {
+    const body = update?.body;
+    if (!body) {
+      setRenderedBody("");
+      return;
+    }
+
+    let cancelled = false;
+    void import("markdown-it")
+      .then(({ default: MarkdownIt }) => {
+        if (cancelled) return;
+        const md = new MarkdownIt({ html: false, linkify: true, breaks: true });
+        setRenderedBody(md.render(body));
+      })
+      .catch((reason) => {
+        console.warn("加载更新说明渲染器失败", reason);
+        if (!cancelled) {
+          setRenderedBody("");
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, [update?.body]);
+
+  const handleReleaseNotesClick = useCallback((e: MouseEvent<HTMLDivElement>) => {
+    const anchor = (e.target as HTMLElement).closest("a");
+    if (!anchor) return;
+    e.preventDefault();
+    const href = anchor.getAttribute("href");
+    if (href) {
+      void openExternalUrl(href);
+    }
+  }, []);
 
   const percent = progress.total
     ? Math.min(100, Math.round((progress.downloaded / progress.total) * 100))
@@ -166,6 +197,7 @@ export function AutoUpdaterModal() {
           {renderedBody && (
             <div
               className="updater-release-notes"
+              onClick={handleReleaseNotesClick}
               dangerouslySetInnerHTML={{ __html: renderedBody }}
             />
           )}
@@ -174,8 +206,4 @@ export function AutoUpdaterModal() {
       {error && <Alert type="error" showIcon message="更新失败" description={error} />}
     </Modal>
   );
-}
-
-export function AutoUpdater() {
-  return null;
 }

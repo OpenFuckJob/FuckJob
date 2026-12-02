@@ -2,8 +2,7 @@ use serde::{Deserialize, Serialize};
 
 // 这个映射怎么来的？
 // Boss 岗位薪资做了反爬处理  salary的content 取出来的是字体编码 浏览器会根据特殊的字体去渲染 因此我们在浏览器上看是有薪资描述，但直接取 或者copy 会有乱码问题
-// 字体库：src\resource\font\3kovsijnt11693967587313.woff2
-// 去站点：https://www.bejson.com/ui/font/ 加载一下这个文件 就能获取到 每个编码对应的数字了
+// 原始字形映射来自 BOSS 直聘自定义反爬字体（3kovsijnt11693967587313.woff2），经字体查看工具解析私有区码点与数字对应关系后固化为下表
 const FONT_MAP: &[(u32, char)] = &[
     (0xE031, '0'),
     (0xE032, '1'),

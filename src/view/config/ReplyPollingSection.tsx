@@ -102,18 +102,12 @@ export default function ReplyPollingSection({ config, onChange }: Props) {
 
   return (
     <div className="rounded-2xl border border-[var(--of-border)] bg-[var(--of-surface)] p-6 space-y-4">
-      <div>
-        <Text className="text-[var(--of-text)] font-bold block">轮询节奏</Text>
-        <Text className="text-[var(--of-text-secondary)] text-xs">
-          「轮询回复」任务和「周期投递」的等待期都按这套节奏检查新消息
-        </Text>
-      </div>
+      <Text className="text-[var(--of-text)] font-bold block">轮询节奏</Text>
 
       <SettingGroup>
         <SettingSlider
           icon={<ClockCircleOutlined />}
           title="检查间隔"
-          description="多久去看一次有没有新消息，越短系统负载越高"
           min={1}
           max={60}
           fallback={DEFAULT_REPLY_POLLING_CONFIG.interval_minutes}
@@ -124,7 +118,6 @@ export default function ReplyPollingSection({ config, onChange }: Props) {
         <SettingSlider
           icon={<DeploymentUnitOutlined />}
           title="随机浮动"
-          description="在间隔上叠加的随机量，固定节律本身就像机器"
           min={0}
           max={300}
           step={5}
@@ -137,7 +130,6 @@ export default function ReplyPollingSection({ config, onChange }: Props) {
         <SettingSlider
           icon={<MessageOutlined />}
           title="单轮最多处理"
-          description="未读堆积时超出的部分留到下一轮，避免跑得比间隔还久"
           min={1}
           max={100}
           fallback={DEFAULT_REPLY_POLLING_CONFIG.max_conversations_per_round}
@@ -153,7 +145,6 @@ export default function ReplyPollingSection({ config, onChange }: Props) {
         <SettingToggle
           icon={<FieldTimeOutlined />}
           title="只在指定时段回复"
-          description="凌晨三点秒回 HR 是最明显的机器人特征。只管回复，投递不受影响"
           checked={config.active_hours_enabled}
           onChange={(checked) => onChange({ active_hours_enabled: checked })}
         >
@@ -191,7 +182,6 @@ export default function ReplyPollingSection({ config, onChange }: Props) {
         <SettingHeading
           icon={<HourglassOutlined />}
           title="回复前等待"
-          description="指「对方发出消息」到「我方回复」的目标间隔。检查间隔本身通常已经把它填满，只有刚好撞上对方发完消息才真的等"
         />
         <SettingSlider
           inset

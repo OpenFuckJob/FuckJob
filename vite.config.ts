@@ -14,6 +14,49 @@ export default defineConfig(async () => ({
       "@": fileURLToPath(new URL("./src", import.meta.url)),
     },
   },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          const pkg = id
+            .replace(/\\/g, "/")
+            .match(/.*\/node_modules\/((?:@[^/]+\/)?[^/]+)\//)?.[1];
+          if (!pkg) return;
+          if (pkg === "react" || pkg === "react-dom" || pkg === "scheduler") {
+            return "vendor-react";
+          }
+          if (
+            pkg === "@ant-design/icons" ||
+            pkg === "@ant-design/icons-svg" ||
+            pkg === "@ant-design/colors" ||
+            pkg === "@ant-design/fast-color" ||
+            pkg === "@rc-component/util" ||
+            pkg === "clsx"
+          ) {
+            return "vendor-antd-icons";
+          }
+          if (
+            pkg === "antd" ||
+            pkg.startsWith("@ant-design/") ||
+            pkg.startsWith("@rc-component/") ||
+            pkg.startsWith("rc-")
+          ) {
+            return "vendor-antd";
+          }
+          if (
+            pkg === "markdown-it" ||
+            pkg === "linkify-it" ||
+            pkg === "mdurl" ||
+            pkg === "uc.micro" ||
+            pkg === "entities" ||
+            pkg === "punycode.js"
+          ) {
+            return "vendor-markdown";
+          }
+        },
+      },
+    },
+  },
 
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //

@@ -44,8 +44,8 @@ describe("LLM presets", () => {
     expect(LLM_PRESETS).toEqual({
       anthropic: { label: "Anthropic", baseUrl: "https://api.anthropic.com", requiresKey: true },
       deepseek: { label: "DeepSeek", baseUrl: "https://api.deepseek.com", requiresKey: true },
-      openai: { label: "OpenAI (Completions)", baseUrl: "https://api.openai.com/v1", requiresKey: true },
-      openai_responses: { label: "OpenAI (Responses)", baseUrl: "https://api.openai.com/v1", requiresKey: true },
+      openai: { label: "OpenAI · Completions", baseUrl: "https://api.openai.com/v1", requiresKey: true },
+      openai_responses: { label: "OpenAI · Responses", baseUrl: "https://api.openai.com/v1", requiresKey: true },
       minimax: { label: "MiniMax", baseUrl: "https://api.minimax.io/v1", requiresKey: true },
       moonshot: { label: "Moonshot", baseUrl: "https://api.moonshot.ai/v1", requiresKey: true },
       ollama: { label: "Ollama", baseUrl: "http://127.0.0.1:11434", requiresKey: false },
@@ -253,7 +253,7 @@ describe("LlmConfigPanel 降级链界面", () => {
     render(<Harness />);
 
     expect(await screen.findByRole("button", { name: /添加备用服务/ })).toBeInTheDocument();
-    expect(screen.getByText(/主用服务不可用时/)).toBeInTheDocument();
+    expect(screen.getByText("模型服务 · 1")).toBeInTheDocument();
     expect(screen.queryByText("备用 1")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "设为主用" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "上移备用 1" })).not.toBeInTheDocument();

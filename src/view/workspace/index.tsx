@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import {
   Alert,
   Button,
@@ -76,11 +76,10 @@ import type {
   PlatformSyncMeta,
 } from "../../types/job-detail";
 import { useJobDataRefresh } from "../../hooks/useJobDataRefresh";
-import ManualReviewDrawer, { useManualReview } from "./manual-review-drawer";
+import { useManualReview } from "./manual-review-drawer";
 import {
   DEFAULT_MAX_GREETS_PER_DAY,
   getDefaultJobProfile,
-  DEFAULT_MAX_PARALLEL_TASKS,
   getJobProfiles,
   getPeriodicDeliveryConfig,
   getReplyPollingConfig,
@@ -98,6 +97,8 @@ import PeriodicDeliverySection, {
   canResetPeriodicDelivery,
 } from "../config/PeriodicDeliverySection";
 import "./style.css";
+
+const LazyManualReviewDrawer = lazy(() => import("./manual-review-drawer"));
 
 type CheckPhase = EnvironmentCheckPhase;
 
@@ -664,6 +665,8 @@ export interface WorkspacePageProps {
   onOpenConversation?: (jobId: string) => void;
   pendingReviewCount?: number;
   onOpenManualReview?: () => void;
+  externalTasks?: JobTaskInfo[];
+  onRefreshExternalTasks?: () => Promise<void>;
 }
 
 const WorkspacePage = ({
@@ -680,6 +683,8 @@ const WorkspacePage = ({
   onOpenConversation,
   pendingReviewCount: externalPendingReviewCount,
   onOpenManualReview,
+  externalTasks,
+  onRefreshExternalTasks,
 }: WorkspacePageProps) => {
   const [localEnvironmentStates, setLocalEnvironmentStates] = useState<
     Record<PlatformKind, PlatformEnvState>
@@ -702,12 +707,9 @@ const WorkspacePage = ({
     },
     [onEnvironmentStateChange],
   );
-  const [taskOverview, setTaskOverview] = useState<JobTaskOverview>({
-    tasks: [],
-    running_count: 0,
-    queued_count: 0,
-    max_parallel_tasks: DEFAULT_MAX_PARALLEL_TASKS,
-  });
+  const usesExternalTasks = externalTasks !== undefined;
+  const [localTasks, setLocalTasks] = useState<JobTaskInfo[]>([]);
+  const tasks = usesExternalTasks ? externalTasks : localTasks;
   const [logContent, setLogContent] = useState("");
   const [startModalOpen, setStartModalOpen] = useState(false);
   const [selectedMode, setSelectedMode] = useState<FlowMode>("job_hunting");
@@ -754,8 +756,6 @@ const WorkspacePage = ({
   const [logCollapsed, setLogCollapsed] = useState(true);
   const [logLevelFilter, setLogLevelFilter] = useState<"all" | "warn_error">("all");
   const [logSearch, setLogSearch] = useState("");
-  const logCollapsedRef = useRef(logCollapsed);
-  logCollapsedRef.current = logCollapsed;
   const logRef = useRef<HTMLPreElement>(null);
   const previousActiveTaskIdsRef = useRef<Set<string>>(new Set());
   const taskRefreshPromiseRef = useRef<Promise<void> | null>(null);
@@ -793,7 +793,23 @@ const WorkspacePage = ({
 
   useJobDataRefresh(loadJobs);
 
+  useEffect(() => {
+    const nextActiveIds = new Set(
+      tasks.filter(isActiveJobTask).map((task) => task.task_id),
+    );
+    const taskFinished = [...previousActiveTaskIdsRef.current].some(
+      (taskId) => !nextActiveIds.has(taskId),
+    );
+    previousActiveTaskIdsRef.current = nextActiveIds;
+    if (taskFinished) {
+      void loadJobs();
+    }
+  }, [loadJobs, tasks]);
+
   const refreshTaskStatus = useCallback((): Promise<void> => {
+    if (usesExternalTasks) {
+      return onRefreshExternalTasks ? onRefreshExternalTasks() : Promise.resolve();
+    }
     if (taskRefreshPromiseRef.current) return taskRefreshPromiseRef.current;
 
     const request = (async () => {
@@ -806,15 +822,7 @@ const WorkspacePage = ({
           setSyncMetaList(syncResult.data);
         }
         if (result.success && result.data) {
-          const nextActiveIds = new Set(
-            result.data.tasks.filter(isActiveJobTask).map((task) => task.task_id),
-          );
-          const taskFinished = [...previousActiveTaskIdsRef.current].some(
-            (taskId) => !nextActiveIds.has(taskId),
-          );
-          previousActiveTaskIdsRef.current = nextActiveIds;
-          setTaskOverview(result.data);
-          if (taskFinished) await loadJobs();
+          setLocalTasks(result.data.tasks);
         }
       } catch {
         // ignore transient errors
@@ -828,7 +836,7 @@ const WorkspacePage = ({
       }
     });
     return request;
-  }, [loadJobs]);
+  }, [onRefreshExternalTasks, usesExternalTasks]);
 
   const refreshLog = useCallback(async () => {
     try {
@@ -843,14 +851,14 @@ const WorkspacePage = ({
 
   useEffect(() => {
     void loadJobs();
+  }, [loadJobs]);
+
+  useEffect(() => {
+    if (usesExternalTasks) return;
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const poll = async () => {
-      if (logCollapsedRef.current) {
-        await refreshTaskStatus();
-      } else {
-        await Promise.all([refreshLog(), refreshTaskStatus()]);
-      }
+      await refreshTaskStatus();
       if (!disposed) timer = setTimeout(() => void poll(), 2000);
     };
     void poll();
@@ -858,10 +866,21 @@ const WorkspacePage = ({
       disposed = true;
       if (timer) clearTimeout(timer);
     };
-  }, [loadJobs, refreshLog, refreshTaskStatus]);
+  }, [refreshTaskStatus, usesExternalTasks]);
 
   useEffect(() => {
-    if (!logCollapsed) void refreshLog();
+    if (logCollapsed) return;
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const pollLog = async () => {
+      await refreshLog();
+      if (!disposed) timer = setTimeout(() => void pollLog(), 2000);
+    };
+    void pollLog();
+    return () => {
+      disposed = true;
+      if (timer) clearTimeout(timer);
+    };
   }, [logCollapsed, refreshLog]);
 
   const currentRememberedMode = rememberedModes[platform];
@@ -1133,13 +1152,13 @@ const WorkspacePage = ({
     messageApi.success("日志已复制到剪贴板");
   }, [logContent, messageApi, selectedTaskId]);
 
-  const activeTasks = taskOverview.tasks.filter(isActiveJobTask);
-  const taskCounts = countJobTasks(taskOverview.tasks);
-  const pausedAuthCount = countPausedAuthTasks(taskOverview.tasks);
+  const activeTasks = tasks.filter(isActiveJobTask);
+  const taskCounts = countJobTasks(tasks);
+  const pausedAuthCount = countPausedAuthTasks(tasks);
   const modalTaskStartPending = pendingStartPlatforms[modalPlatform] === true;
-  const queueTasks = sortTasksNewestFirst(taskOverview.tasks);
+  const queueTasks = sortTasksNewestFirst(tasks);
   const visibleQueueTasks = filterTasksByPlatform(queueTasks, queueFilter);
-  const queuedTasksInExecutionOrder = sortTasksForQueue(taskOverview.tasks).filter(
+  const queuedTasksInExecutionOrder = sortTasksForQueue(tasks).filter(
     (task) => task.status === "queued",
   );
   const currentPlatformMeta = PLATFORM_META[platform];
@@ -1155,7 +1174,7 @@ const WorkspacePage = ({
     ? `data:image/png;base64,${currentEnvironment.result.qr_code_base64}`
     : null;
   const selectedTask = selectedTaskId
-    ? taskOverview.tasks.find((task) => task.task_id === selectedTaskId) ?? null
+    ? tasks.find((task) => task.task_id === selectedTaskId) ?? null
     : null;
   const filteredLogLines = filterLogLines(logContent, selectedTaskId, logLevelFilter, logSearch);
 
@@ -1216,7 +1235,7 @@ const WorkspacePage = ({
   const greetModeLabel = activeProfile.greet_config.enable_llm
     ? isLlmActive(config)
       ? "AI 定制打招呼"
-      : "AI 打招呼（待配模型）"
+      : "AI 打招呼 · 待配模型"
     : "固定话术打招呼";
 
   const periodicBlocker =
@@ -1474,7 +1493,7 @@ const WorkspacePage = ({
                 const active = platform === value;
                 const tabStatus = describePlatformTabStatus(
                   value,
-                  taskOverview.tasks,
+                  tasks,
                   todayCounts,
                   dailyLimit,
                   jobs,
@@ -2046,11 +2065,6 @@ const WorkspacePage = ({
                 ? `${PLATFORM_META[selectedTask.platform].shortLabel} · ${selectedTask.task_id.slice(0, 8)}`
                 : "全部任务"}
             </Tag>
-            {logCollapsed && (
-              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                平时默认收起，需要排查细节时再展开
-              </Typography.Text>
-            )}
           </Space>
           <Space wrap size={6}>
             {!logCollapsed && (
@@ -2273,24 +2287,26 @@ const WorkspacePage = ({
         />
       </Drawer>
 
-      {!usesExternalReview && (
-        <ManualReviewDrawer
-          open={reviewDrawerOpen}
-          onClose={() => setReviewDrawerOpen(false)}
-          records={manualReview.records}
-          loading={manualReview.loading}
-          onResolve={(record) => void manualReview.resolve(record)}
-          onClear={() => void manualReview.clear()}
-          onRefresh={() => void manualReview.refresh()}
-          onOpenConversation={
-            onOpenConversation
-              ? (jobId) => {
-                  setReviewDrawerOpen(false);
-                  onOpenConversation(jobId);
-                }
-              : undefined
-          }
-        />
+      {!usesExternalReview && reviewDrawerOpen && (
+        <Suspense fallback={null}>
+          <LazyManualReviewDrawer
+            open={reviewDrawerOpen}
+            onClose={() => setReviewDrawerOpen(false)}
+            records={manualReview.records}
+            loading={manualReview.loading}
+            onResolve={(record) => void manualReview.resolve(record)}
+            onClear={() => void manualReview.clear()}
+            onRefresh={() => void manualReview.refresh()}
+            onOpenConversation={
+              onOpenConversation
+                ? (jobId) => {
+                    setReviewDrawerOpen(false);
+                    onOpenConversation(jobId);
+                  }
+                : undefined
+            }
+          />
+        </Suspense>
       )}
     </div>
   );

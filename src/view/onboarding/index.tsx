@@ -327,14 +327,9 @@ export function Onboarding({
         <Space direction="vertical" size={18} style={{ width: "100%" }}>
           <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
             <OfferFlowLogo size={44} className="app-brand-logo" />
-            <div>
-              <Typography.Title level={3} style={{ margin: 0, letterSpacing: "-0.02em" }}>
-                欢迎使用 OfferFlow · 3 步开启自动投递
-              </Typography.Title>
-              <Typography.Text type="secondary" style={{ fontSize: 13 }}>
-                本地运行的自动投递与 HR 沟通管家：所有数据仅存于本机，不上传任何第三方服务器。
-              </Typography.Text>
-            </div>
+            <Typography.Title level={3} style={{ margin: 0, letterSpacing: "-0.02em" }}>
+              欢迎使用 OfferFlow
+            </Typography.Title>
           </div>
 
           <Steps
@@ -352,7 +347,7 @@ export function Onboarding({
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
                 <div>
                   <Typography.Text strong style={{ display: "block", marginBottom: 6 }}>
-                    目标岗位关键词
+                    目标岗位
                   </Typography.Text>
                   <Input
                     placeholder="例如：前端开发、Java 后端、产品经理"
@@ -373,7 +368,7 @@ export function Onboarding({
                   <Cascader
                     style={{ width: "100%" }}
                     options={cityTreeOptions}
-                    placeholder="选择目标城市（默认全国）"
+                    placeholder="默认全国"
                     showSearch
                     expandTrigger="hover"
                     value={findCityPath(activeFilter.city)}
@@ -394,15 +389,16 @@ export function Onboarding({
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
                 <div>
                   <Typography.Text strong style={{ display: "block", marginBottom: 6 }}>
-                    最低月薪要求（K，可选）
+                    最低月薪
                   </Typography.Text>
                   <NumberField
                     min={0}
                     max={300}
                     precision={0}
                     fallback={0}
+                    suffix="K"
                     style={{ width: "100%" }}
-                    placeholder="例如：18（0 表示不限）"
+                    placeholder="0 表示不限"
                     value={activeFilter.min_salary_k ?? 0}
                     onChange={(value) =>
                       setDraft((prev) =>
@@ -415,7 +411,7 @@ export function Onboarding({
                 </div>
                 <div>
                   <Typography.Text strong style={{ display: "block", marginBottom: 6 }}>
-                    PDF 简历（可选，随时可补）
+                    PDF 简历
                   </Typography.Text>
                   <Space>
                     <Button
@@ -433,12 +429,12 @@ export function Onboarding({
                   </Space>
                 </div>
               </div>
-              {resumeError && <Alert type="warning" showIcon message={resumeError} />}
+              {resumeError && <Alert type="warning" showIcon title={resumeError} />}
 
               <div>
                 <Typography.Text strong style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 6 }}>
                   <IconFilterSlash size={15} style={{ color: "#f43f5e" }} />
-                  <span>自动屏蔽水岗（默认推荐勾前两项）</span>
+                  <span>屏蔽预设</span>
                 </Typography.Text>
                 <Space wrap size={8}>
                   {BLACKLIST_PRESETS.map((preset) => {
@@ -449,6 +445,7 @@ export function Onboarding({
                         size="small"
                         type={active ? "primary" : "default"}
                         ghost={active}
+                        title={preset.description}
                         onClick={() => toggleBlacklistPreset(preset.id)}
                       >
                         {active ? "✓ " : "+ "}
@@ -476,7 +473,7 @@ export function Onboarding({
                 <Alert
                   type={browser.browser_found && browser.user_data_dir_ok ? "success" : "warning"}
                   showIcon
-                  message={
+                  title={
                     browser.browser_found
                       ? `已检测到 ${browser.browser_name ?? "浏览器"}`
                       : "未自动检测到 Chrome 或 Edge"
@@ -484,21 +481,16 @@ export function Onboarding({
                   description={browser.browser_path ?? "可稍后在「求职设置 · 高级设置」中手动指定路径"}
                 />
               ) : browserError ? (
-                <Alert type="warning" showIcon message={browserError} />
+                <Alert type="warning" showIcon title={browserError} />
               ) : (
                 <Typography.Text type="secondary">正在检测本机浏览器环境…</Typography.Text>
               )}
 
               <Card size="small">
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
-                  <div>
-                    <Typography.Text strong style={{ display: "block" }}>
-                      现在检查 BOSS 直聘登录态（可选）
-                    </Typography.Text>
-                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                      提前扫码登录，进入首页就能直接点「开始自动投递」。
-                    </Typography.Text>
-                  </div>
+                  <Typography.Text strong>
+                    BOSS 登录检测
+                  </Typography.Text>
                   <Button
                     loading={bossCheckLoading}
                     icon={bossCheckLoading ? <LoadingOutlined /> : <CheckCircleOutlined />}
@@ -508,21 +500,21 @@ export function Onboarding({
                   </Button>
                 </div>
                 {bossCheckError && (
-                  <Alert style={{ marginTop: 10 }} type="warning" showIcon message={bossCheckError} />
+                  <Alert style={{ marginTop: 10 }} type="warning" showIcon title={bossCheckError} />
                 )}
                 {bossEnv && (
                   <Alert
                     style={{ marginTop: 10 }}
                     type={bossEnv.status === "completed" ? "success" : "info"}
                     showIcon
-                    message={bossEnv.message}
+                    title={bossEnv.message}
                   />
                 )}
                 {bossQrSrc && (
                   <div style={{ display: "flex", alignItems: "center", gap: 12, marginTop: 10 }}>
                     <Image src={bossQrSrc} width={108} height={108} preview={false} alt="BOSS 直聘登录二维码" />
                     <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                      请使用 BOSS 直聘 App 扫码确认登录，完成后即可点击下一步。
+                      请使用 BOSS 直聘 App 扫码确认登录。
                     </Typography.Text>
                   </div>
                 )}
@@ -547,7 +539,7 @@ export function Onboarding({
               <div>
                 <Typography.Text strong style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 8 }}>
                   <IconShieldCheck size={15} style={{ color: "var(--of-accent)" }} />
-                  <span>选择防封安全档位（后续随时可改）</span>
+                  <span>防封档位</span>
                 </Typography.Text>
                 <div className="of-preset-grid">
                   {SAFETY_PRESETS.map((preset) => {
@@ -579,7 +571,7 @@ export function Onboarding({
                     key: "ai",
                     label: (
                       <Typography.Text strong>
-                        配置 AI 大模型（可选 · 不配也能按关键词 + 固定话术直接跑）
+                        AI 模型
                       </Typography.Text>
                     ),
                     children: (
@@ -623,7 +615,7 @@ export function Onboarding({
             </Space>
           )}
 
-          {finishError && <Alert type="error" showIcon message={finishError} />}
+          {finishError && <Alert type="error" showIcon title={finishError} />}
         </Space>
       </Card>
     </main>

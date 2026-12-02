@@ -259,6 +259,7 @@ impl SliderRecovery {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn native_slider_coordinates(geometry: &Value, viewport: &Value) -> Result<(i32, i32, i32, i32)> {
     let number = |value: &Value, key: &str| {
         value[key]
@@ -292,6 +293,7 @@ fn native_slider_coordinates(geometry: &Value, viewport: &Value) -> Result<(i32,
     Ok((start_x, start_y, end_x, end_y))
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn native_slider_script() -> Vec<u8> {
     let mut script = vec![0xef, 0xbb, 0xbf];
     script.extend_from_slice(include_bytes!("native_slider.ps1"));

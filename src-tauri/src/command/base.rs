@@ -27,11 +27,78 @@ impl<T> CommandResult<T> {
     }
 }
 
+pub(crate) fn validate_external_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("外部链接不能为空".to_string());
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("外部链接包含非法控制字符".to_string());
+    }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| "外部链接格式无效".to_string())?;
+    let valid_scheme = matches!(parsed.scheme(), "http" | "https");
+    let has_host = parsed.host_str().is_some_and(|host| !host.trim().is_empty());
+    if !valid_scheme || !has_host {
+        return Err("仅支持打开 http:// 或 https:// 外部链接".to_string());
+    }
+    Ok(parsed.into())
+}
+
+#[tauri::command]
+pub fn open_external_url(app_handle: tauri::AppHandle, url: String) -> CommandResult<()> {
+    let valid_url = match validate_external_url(&url) {
+        Ok(valid) => valid,
+        Err(error) => return CommandResult::err(AppError::validation(error)),
+    };
+    match tauri_plugin_opener::OpenerExt::opener(&app_handle).open_url(valid_url, None::<&str>) {
+        Ok(()) => CommandResult::ok(()),
+        Err(error) => CommandResult::err(
+            AppError::internal("打开外部链接失败").with_detail(error.to_string()),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::CommandResult;
+    use super::{validate_external_url, CommandResult};
     use crate::error::{AppError, AppErrorCode};
     use serde_json::json;
+
+    #[test]
+    fn validate_external_url_accepts_http_and_https_with_host() {
+        assert_eq!(
+            validate_external_url("https://github.com/OpenFuckJob/FuckJob").unwrap(),
+            "https://github.com/OpenFuckJob/FuckJob"
+        );
+        assert_eq!(
+            validate_external_url("  http://example.com:8080/path?a=1#top  ").unwrap(),
+            "http://example.com:8080/path?a=1#top"
+        );
+    }
+
+    #[test]
+    fn validate_external_url_rejects_dangerous_or_invalid_schemes() {
+        for bad in [
+            "",
+            "   ",
+            "javascript:alert(1)",
+            "JAVASCRIPT:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html,<script>alert(1)</script>",
+            "ftp://example.com/file",
+            "mailto:user@example.com",
+            "about:blank",
+            "http://",
+            "https://",
+            "https://example.com/a\nb",
+            "not-a-url",
+        ] {
+            assert!(
+                validate_external_url(bad).is_err(),
+                "expected url to be rejected: {bad:?}"
+            );
+        }
+    }
 
     #[test]
     fn legacy_errors_are_serialized_as_structured_internal_errors() {

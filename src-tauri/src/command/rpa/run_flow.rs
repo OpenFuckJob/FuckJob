@@ -95,54 +95,6 @@ pub fn get_readiness_report(
     CommandResult::ok(run_flow::inspect_readiness(platform, mode, &config))
 }
 
-#[tauri::command]
-pub async fn preflight_job_task(
-    app_handle: tauri::AppHandle,
-    platform: PlatformKind,
-    mode: FlowMode,
-) -> CommandResult<ReadinessReport> {
-    let config = match crate::config::load_app_config_inner(app_handle) {
-        Ok(config) => config,
-        Err(error) => return CommandResult::err(error),
-    };
-    let mut report = run_flow::inspect_readiness(platform, mode, &config);
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build();
-        let result = match runtime {
-            Ok(runtime) => runtime.block_on(run_flow::check_env(platform)),
-            Err(error) => Err(anyhow::anyhow!(error)),
-        };
-        let _ = tx.send(result);
-    });
-    match rx.await {
-        Ok(Ok(environment)) if environment.status == run_flow::EnvCheckStatus::Completed => {
-            report.items.push(run_flow::ReadinessItem {
-                key: "platform_login".to_string(),
-                label: "平台登录".to_string(),
-                level: run_flow::ReadinessLevel::Ready,
-                message: environment.message,
-                config_group: None,
-            });
-        }
-        Ok(Ok(environment)) => {
-            report.ready = false;
-            report.items.push(run_flow::ReadinessItem {
-                key: "platform_login".to_string(),
-                label: "平台登录".to_string(),
-                level: run_flow::ReadinessLevel::Blocked,
-                message: environment.message,
-                config_group: None,
-            });
-        }
-        Ok(Err(error)) => return CommandResult::err(format!("平台环境检查失败：{error}")),
-        Err(_) => return CommandResult::err("平台环境检查线程异常退出"),
-    }
-    CommandResult::ok(report)
-}
-
 /// Enqueues a browser automation job and returns immediately.
 ///
 /// The scheduler applies a global concurrency limit and a capacity-one lock per platform. The

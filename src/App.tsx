@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Alert, Badge, Button, ConfigProvider, Spin, Tooltip, Typography, message as antdMessage, theme as antdTheme } from "antd";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -13,7 +13,6 @@ import {
   IconSystemTheme,
   OfferFlowLogo,
 } from "@/components/icons";
-import CommandPalette from "@/components/CommandPalette";
 import { useAppConfig } from "@/hooks/useAppConfig";
 import { mergeUniqueKeywords } from "@/lib/blacklist-presets";
 import { mergeRulePackIntoConfig, parseSanitizedRulePack } from "@/lib/rule-pack";
@@ -25,6 +24,7 @@ import {
   countPausedAuthTasks,
   createInitialEnvironmentStates,
   type EnvironmentCheckState,
+  type JobTaskInfo,
   type JobTaskOverview,
   type RpaPlatform,
 } from "@/types/rpa";
@@ -63,13 +63,34 @@ import {
   type ReplyTemplate,
   type ResumeConfig,
 } from "@/types/app-config";
-import { Onboarding } from "@/view/onboarding";
-import { ConfigPage, type ConfigViewMode } from "@/view/config";
+import type { ConfigViewMode } from "@/view/config";
 import { DesktopRuntimePrefsContext } from "@/view/config/NotificationSection";
-import JobDataPage from "@/view/job-data";
 import WorkspacePage from "@/view/workspace";
-import ManualReviewDrawer, { useManualReview } from "@/view/workspace/manual-review-drawer";
+import { useManualReview } from "@/view/workspace/manual-review-drawer";
 import { AutoUpdaterModal, UpdaterProvider } from "@/lib/updater";
+
+const Onboarding = lazy(() =>
+  import("@/view/onboarding").then((mod) => ({ default: mod.Onboarding })),
+);
+const ConfigPage = lazy(() =>
+  import("@/view/config").then((mod) => ({ default: mod.ConfigPage })),
+);
+const JobDataPage = lazy(() => import("@/view/job-data"));
+const CommandPalette = lazy(() => import("@/components/CommandPalette"));
+const ManualReviewDrawer = lazy(() => import("@/view/workspace/manual-review-drawer"));
+
+const tabFallback = (
+  <div
+    style={{
+      display: "flex",
+      justifyContent: "center",
+      alignItems: "center",
+      padding: "96px 0",
+    }}
+  >
+    <Spin />
+  </div>
+);
 
 type AppTabKey = "workspace" | "job-data" | "config";
 
@@ -133,14 +154,26 @@ function MainShell({
   }>({ group: "job", mode: "basic", seq: 0 });
   const [activeProfileId, setActiveProfileId] = useState(() => getDefaultJobProfile(config).id);
   const [reviewDrawerOpen, setReviewDrawerOpen] = useState(false);
-  const [headerTaskCounts, setHeaderTaskCounts] = useState({
-    active: 0,
-    running: 0,
-    queued: 0,
-    pausedAuth: 0,
-  });
+  const [reviewDrawerMounted, setReviewDrawerMounted] = useState(false);
+  const [tasks, setTasks] = useState<JobTaskInfo[]>([]);
+  const activeTabRef = useRef(activeTab);
+  activeTabRef.current = activeTab;
+  const taskRefreshPromiseRef = useRef<Promise<void> | null>(null);
   const [messageApi, messageContextHolder] = antdMessage.useMessage();
   const manualReview = useManualReview();
+
+  const openReviewDrawer = useCallback(() => {
+    setReviewDrawerMounted(true);
+    setReviewDrawerOpen(true);
+  }, []);
+
+  const headerTaskCounts = useMemo(
+    () => ({
+      ...countJobTasks(tasks),
+      pausedAuth: countPausedAuthTasks(tasks),
+    }),
+    [tasks],
+  );
 
   const updateEnvironmentState = useCallback(
     (
@@ -190,34 +223,50 @@ function MainShell({
     };
   }, [refreshJobsSummary]);
 
-  const refreshHeaderTaskCounts = useCallback(async () => {
-    try {
-      const res = await invoke<CommandResult<JobTaskOverview>>("get_job_task_status");
-      if (res.success && res.data) {
-        setHeaderTaskCounts({
-          ...countJobTasks(res.data.tasks),
-          pausedAuth: countPausedAuthTasks(res.data.tasks),
-        });
+  const refreshTasks = useCallback((): Promise<void> => {
+    if (taskRefreshPromiseRef.current) return taskRefreshPromiseRef.current;
+
+    const request = (async () => {
+      try {
+        const res = await invoke<CommandResult<JobTaskOverview>>("get_job_task_status");
+        if (res.success && res.data) {
+          setTasks(res.data.tasks);
+        }
+      } catch {
+        // ignore transient poll errors
       }
-    } catch {
-      // ignore transient poll errors
-    }
+    })();
+
+    taskRefreshPromiseRef.current = request;
+    void request.then(() => {
+      if (taskRefreshPromiseRef.current === request) {
+        taskRefreshPromiseRef.current = null;
+      }
+    });
+    return request;
   }, []);
 
-  // 全局任务运行态感知：离开首页时顶栏仍能看到后台任务是否运行中
+  // 全局唯一任务状态轮询源：工作台与顶栏共享同一份任务列表，避免重复 IPC 轮询
   useEffect(() => {
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const poll = async () => {
-      await refreshHeaderTaskCounts();
-      if (!disposed) timer = setTimeout(() => void poll(), 4000);
+      await refreshTasks();
+      const nextDelay = activeTabRef.current === "workspace" ? 2000 : 4000;
+      if (!disposed) timer = setTimeout(() => void poll(), nextDelay);
     };
     void poll();
     return () => {
       disposed = true;
       if (timer) clearTimeout(timer);
     };
-  }, [refreshHeaderTaskCounts]);
+  }, [refreshTasks]);
+
+  useEffect(() => {
+    if (activeTab === "workspace") {
+      void refreshTasks();
+    }
+  }, [activeTab, refreshTasks]);
 
   const openInsights = useCallback(() => {
     setActiveTab("job-data");
@@ -268,12 +317,12 @@ function MainShell({
         messageApi.error(commandErrorMessage(result.error, "停止任务失败"));
         return;
       }
-      await refreshHeaderTaskCounts();
+      await refreshTasks();
       messageApi.success("已发送停止全部任务请求");
     } catch (error: unknown) {
       messageApi.error(error instanceof Error ? error.message : "停止任务失败");
     }
-  }, [messageApi, refreshHeaderTaskCounts]);
+  }, [messageApi, refreshTasks]);
 
   // 监听系统托盘菜单事件
   useEffect(() => {
@@ -291,7 +340,7 @@ function MainShell({
       } else if (action === "open_insights") {
         openInsights();
       } else if (action === "open_manual_review") {
-        setReviewDrawerOpen(true);
+        openReviewDrawer();
       } else if (action === "stop_all") {
         void stopAllTasks();
       }
@@ -299,7 +348,7 @@ function MainShell({
     return () => {
       void unsubscribe.then((unlisten) => unlisten?.());
     };
-  }, [openInsights, stopAllTasks, triggerPlatformSync]);
+  }, [openInsights, openReviewDrawer, stopAllTasks, triggerPlatformSync]);
 
   // 桌面快捷键：Cmd/Ctrl + K 打开命令面板，Cmd/Ctrl + 1~3 快速切换顶层页签
   useEffect(() => {
@@ -483,7 +532,7 @@ function MainShell({
       return {
         ok: false,
         warning: message
-          ? `已添加到待保存列表，但配置自动保存受阻（${message}），请前往「求职设置」修正后保存`
+          ? `已添加到待保存列表，但配置自动保存受阻：${message}，请前往「求职设置」修正后保存`
           : "当前配置自动保存受阻，请先前往「求职设置」修正配置",
       };
     }
@@ -723,25 +772,29 @@ function MainShell({
         onOpenConfig={openConfig}
         onOpenConversation={openConversation}
         pendingReviewCount={manualReview.records.length}
-        onOpenManualReview={() => setReviewDrawerOpen(true)}
+        onOpenManualReview={openReviewDrawer}
+        externalTasks={tasks}
+        onRefreshExternalTasks={refreshTasks}
       />
     ) : activeTab === "job-data" ? (
-      <JobDataPage
-        aiConfigured={llmActive}
-        llmConfigured={llmConfigured}
-        onConfigureAi={openLlm}
-        focusJobId={focusJobId}
-        onFocusHandled={clearFocusJob}
-        highMatchScore={getAnalysisConfig(getDefaultJobProfile(config)).high_match_score}
-        onBlacklistCompany={blacklistCompany}
-        openInsightsToken={openInsightsToken}
-        inspectJobId={inspectJobId}
-        onInspectHandled={clearInspectJob}
-        onJobsSummaryChange={handleJobsSummaryChange}
-      />
+      <Suspense fallback={tabFallback}>
+        <JobDataPage
+          aiConfigured={llmActive}
+          llmConfigured={llmConfigured}
+          onConfigureAi={openLlm}
+          focusJobId={focusJobId}
+          onFocusHandled={clearFocusJob}
+          highMatchScore={getAnalysisConfig(getDefaultJobProfile(config)).high_match_score}
+          onBlacklistCompany={blacklistCompany}
+          openInsightsToken={openInsightsToken}
+          inspectJobId={inspectJobId}
+          onInspectHandled={clearInspectJob}
+          onJobsSummaryChange={handleJobsSummaryChange}
+        />
+      </Suspense>
     ) : (
       <DesktopRuntimePrefsContext.Provider value={desktopRuntimePrefs}>
-        {configPage}
+        <Suspense fallback={tabFallback}>{configPage}</Suspense>
       </DesktopRuntimePrefsContext.Provider>
     );
 
@@ -827,7 +880,7 @@ function MainShell({
             <button
               type="button"
               className={`header-status-pill${manualReview.records.length > 0 ? " is-urgent" : ""}`}
-              onClick={() => setReviewDrawerOpen(true)}
+              onClick={openReviewDrawer}
             >
               <Badge count={manualReview.records.length} size="small" offset={[2, -2]}>
                 <IconBellAlert size={14} />
@@ -860,40 +913,48 @@ function MainShell({
       <section className={`app-content${activeTab === "config" ? " is-frameless" : ""}`}>
         {content}
       </section>
-      <CommandPalette
-        open={commandPaletteOpen}
-        onClose={() => setCommandPaletteOpen(false)}
-        profiles={profiles}
-        activeProfileId={activeProfile.id}
-        jobs={cachedJobs}
-        onSyncPlatform={(p) => void triggerPlatformSync(p)}
-        onOpenInsights={openInsights}
-        onOpenManualReview={() => setReviewDrawerOpen(true)}
-        onStopAllTasks={() => void stopAllTasks()}
-        onCycleTheme={onCycleTheme}
-        onNavigateTab={navigate}
-        onSelectProfile={(profileId) => {
-          setActiveProfileId(profileId);
-          const matched = profiles.find((p) => p.id === profileId);
-          if (matched) {
-            messageApi.success(`已切换方案 · ${matched.name}`);
-          }
-        }}
-        onInspectJob={inspectJob}
-      />
-      <ManualReviewDrawer
-        open={reviewDrawerOpen}
-        onClose={() => setReviewDrawerOpen(false)}
-        records={manualReview.records}
-        loading={manualReview.loading}
-        onResolve={(record) => void manualReview.resolve(record)}
-        onClear={() => void manualReview.clear()}
-        onRefresh={() => void manualReview.refresh()}
-        onOpenConversation={(jobId) => {
-          setReviewDrawerOpen(false);
-          openConversation(jobId);
-        }}
-      />
+      {commandPaletteOpen && (
+        <Suspense fallback={null}>
+          <CommandPalette
+            open={commandPaletteOpen}
+            onClose={() => setCommandPaletteOpen(false)}
+            profiles={profiles}
+            activeProfileId={activeProfile.id}
+            jobs={cachedJobs}
+            onSyncPlatform={(p) => void triggerPlatformSync(p)}
+            onOpenInsights={openInsights}
+            onOpenManualReview={openReviewDrawer}
+            onStopAllTasks={() => void stopAllTasks()}
+            onCycleTheme={onCycleTheme}
+            onNavigateTab={navigate}
+            onSelectProfile={(profileId) => {
+              setActiveProfileId(profileId);
+              const matched = profiles.find((p) => p.id === profileId);
+              if (matched) {
+                messageApi.success(`已切换方案 · ${matched.name}`);
+              }
+            }}
+            onInspectJob={inspectJob}
+          />
+        </Suspense>
+      )}
+      {reviewDrawerMounted && (
+        <Suspense fallback={null}>
+          <ManualReviewDrawer
+            open={reviewDrawerOpen}
+            onClose={() => setReviewDrawerOpen(false)}
+            records={manualReview.records}
+            loading={manualReview.loading}
+            onResolve={(record) => void manualReview.resolve(record)}
+            onClear={() => void manualReview.clear()}
+            onRefresh={() => void manualReview.refresh()}
+            onOpenConversation={(jobId) => {
+              setReviewDrawerOpen(false);
+              openConversation(jobId);
+            }}
+          />
+        </Suspense>
+      )}
     </main>
   );
 }
@@ -973,7 +1034,15 @@ export default function App() {
       >
         <AutoUpdaterModal />
         {!app.config.onboarding_completed ? (
-          <Onboarding config={app.config} onFinish={app.save} />
+          <Suspense
+            fallback={
+              <main className="app-loading">
+                <Spin size="large" />
+              </main>
+            }
+          >
+            <Onboarding config={app.config} onFinish={app.save} />
+          </Suspense>
         ) : (
           <MainShell
             config={app.config}

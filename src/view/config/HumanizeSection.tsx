@@ -49,17 +49,11 @@ interface Props {
 export default function HumanizeSection({ config, onChange }: Props) {
   return (
     <div className="space-y-4 rounded-2xl border border-[var(--of-border)] bg-[var(--of-surface)] p-6">
-      <div>
-        <Text className="block font-bold text-[var(--of-text)]">拟人化节奏</Text>
-        <Text className="text-xs text-[var(--of-text-secondary)]">
-          为投递间隔、单轮数量和休息停顿叠加自然波动，避免固定节律触发平台风控
-        </Text>
-      </div>
+      <Text className="block font-bold text-[var(--of-text)]">拟人化节奏</Text>
       <SettingGroup>
         <SettingToggle
           icon={<SafetyCertificateOutlined />}
           title="启用拟人化"
-          description="模拟真人的操作节奏，同一账号每天的表现也会略有差异"
           checked={config.enabled}
           onChange={(enabled) => onChange({ enabled })}
         >

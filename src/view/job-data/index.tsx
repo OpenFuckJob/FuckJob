@@ -1708,17 +1708,17 @@ const JobDataPage = ({
               items: [
                 {
                   key: "sync-boss",
-                  label: "同步 BOSS 状态",
+                  label: <span title="不消除手机端未读红点">同步 BOSS 状态</span>,
                   onClick: () => void handleSyncStatus("boss"),
                 },
                 {
                   key: "sync-liepin",
-                  label: "同步猎聘状态",
+                  label: <span title="不消除手机端未读红点">同步猎聘状态</span>,
                   onClick: () => void handleSyncStatus("liepin"),
                 },
                 {
                   key: "sync-all",
-                  label: "同步全部平台",
+                  label: <span title="不消除手机端未读红点">同步全部平台</span>,
                   onClick: () => void handleSyncStatus(undefined),
                 },
               ],
@@ -1726,7 +1726,7 @@ const JobDataPage = ({
           >
             <span
               style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
-              title="按 R 快捷同步"
+              title="按 R 快捷同步 · 不消除手机端未读红点"
             >
               <IconRefreshSync size={13} spinning={syncing} />
               <span>
@@ -1764,12 +1764,12 @@ const JobDataPage = ({
                       { type: "divider" as const },
                       {
                         key: "csv-all",
-                        label: "导出全部为 CSV",
+                        label: "导出全部 CSV",
                         onClick: () => void handleExport("csv", "all"),
                       },
                       {
                         key: "md-all",
-                        label: "导出全部为 Markdown",
+                        label: "导出全部 Markdown",
                         onClick: () => void handleExport("markdown", "all"),
                       },
                     ]
@@ -1788,24 +1788,24 @@ const JobDataPage = ({
                         { type: "divider" as const },
                         {
                           key: "csv-all",
-                          label: "导出全部为 CSV",
+                          label: "导出全部 CSV",
                           onClick: () => void handleExport("csv", "all"),
                         },
                         {
                           key: "md-all",
-                          label: "导出全部为 Markdown",
+                          label: "导出全部 Markdown",
                           onClick: () => void handleExport("markdown", "all"),
                         },
                       ]
                     : [
                         {
                           key: "csv-all",
-                          label: "导出全部为 CSV",
+                          label: "导出全部 CSV",
                           onClick: () => void handleExport("csv", "filtered"),
                         },
                         {
                           key: "md-all",
-                          label: "导出全部为 Markdown",
+                          label: "导出全部 Markdown",
                           onClick: () => void handleExport("markdown", "filtered"),
                         },
                       ],
