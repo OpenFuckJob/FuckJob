@@ -80,7 +80,7 @@ import { BrowserConfigSection } from "./BrowserConfigSection";
 import { DataManagementPanel } from "./DataManagementPanel";
 import { GreetConfigSection } from "./GreetConfigSection";
 import HumanizeSection from "./HumanizeSection";
-import { JobFilterConfigSection } from "./JobFilterConfigSection";
+import { JobFilterConfigSection, type JobFilterTab } from "./JobFilterConfigSection";
 import { LlmConfigPanel } from "./LlmConfigPanel";
 import NotificationSection from "./NotificationSection";
 import PeriodicDeliverySection from "./PeriodicDeliverySection";
@@ -91,6 +91,7 @@ import { ResumeConfigSection } from "./ResumeConfigSection";
 const { Title, Text } = Typography;
 
 export type ConfigViewMode = "basic" | "advanced";
+export type { JobFilterTab };
 
 export interface ConfigPageProps {
   config: AppRuntimeConfig;
@@ -99,6 +100,7 @@ export interface ConfigPageProps {
   dirty?: boolean;
   initialGroup?: ConfigGroup;
   initialMode?: ConfigViewMode;
+  initialJobFilterTab?: JobFilterTab;
   navigationSeq?: number;
   onOpenLlmConfig: () => void;
   updateLlm: (next: AppRuntimeConfig["llm_config"]) => void;
@@ -534,6 +536,8 @@ export function ConfigPage(props: ConfigPageProps) {
         return (
           <JobFilterConfigSection
             config={props.config}
+            initialTab={props.initialJobFilterTab}
+            navigationSeq={props.navigationSeq}
             llmActive={llmActive}
             llmConfigured={llmConfigured}
             onOpenLlmConfig={props.onOpenLlmConfig}

@@ -41,11 +41,16 @@ describe("parseInterviewDateTime", () => {
     expect(parsed!.note).toBe("一面 腾讯会议");
   });
 
-  it("parses YYYY/MM/DD HH:mm without note", () => {
+  it("parses YYYY/MM/DD HH:mm and Chinese YYYY年M月D日 HH:mm", () => {
     const parsed = parseInterviewDateTime("2026/12/05 09:15", NOW);
     expect(parsed).not.toBeNull();
     expect(formatInterviewDateTime(parsed!.date)).toBe("2026-12-05 09:15");
     expect(parsed!.note).toBe("");
+
+    const cnFull = parseInterviewDateTime("一面 2026年12月5日 14:30", NOW);
+    expect(cnFull).not.toBeNull();
+    expect(formatInterviewDateTime(cnFull!.date)).toBe("2026-12-05 14:30");
+    expect(cnFull!.note).toBe("一面");
   });
 
   it("parses relative Chinese dates (今天/明天/后天)", () => {
@@ -182,8 +187,8 @@ describe("buildInterviewIcs & exportInterviewIcsFile", () => {
     const appendSpy = vi.spyOn(document.body, "appendChild");
 
     try {
-      const ok = await exportInterviewIcsFile(job, new Date(2026, 11, 3, 14, 30), "一面");
-      expect(ok).toBe(true);
+      const status = await exportInterviewIcsFile(job, new Date(2026, 11, 3, 14, 30), "一面");
+      expect(status).toBe("saved");
       expect(createObjectURL).toHaveBeenCalledTimes(1);
       expect(clickSpy).toHaveBeenCalledTimes(1);
       const appendedAnchor = appendSpy.mock.calls.find(

@@ -22,6 +22,7 @@ import {
   type AppRuntimeConfig,
 } from "@/types/app-config";
 import { mergeUniqueKeywords } from "@/lib/blacklist-presets";
+import { exportTextFile } from "@/lib/export-file";
 import {
   exportSanitizedRulePack,
   parseBatchCompanyBlacklist,
@@ -33,18 +34,6 @@ export interface GlobalBlacklistSectionProps {
   config: AppRuntimeConfig;
   updateGlobalCompanyBlacklist: (companies: string[]) => void;
   importRulePack: (raw: string) => { ok: boolean; message: string };
-}
-
-function triggerJsonDownload(filename: string, content: string): void {
-  const blob = new Blob([content], { type: "application/json;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = filename;
-  document.body.appendChild(anchor);
-  anchor.click();
-  document.body.removeChild(anchor);
-  URL.revokeObjectURL(url);
 }
 
 export function GlobalBlacklistSection({
@@ -129,10 +118,38 @@ export function GlobalBlacklistSection({
       .catch(() => messageApi.error("复制失败"));
   };
 
-  const handleDownloadExportedPack = () => {
+  const handleDownloadExportedPack = async () => {
     if (!exportedJson) return;
-    triggerJsonDownload("offerflow-rule-pack.json", exportedJson);
-    messageApi.success("已开始下载规则包");
+    try {
+      const status = await exportTextFile({
+        defaultFilename: "offerflow-rule-pack.json",
+        content: exportedJson,
+        mimeType: "application/json;charset=utf-8",
+        filters: [{ name: "JSON 文件", extensions: ["json"] }],
+      });
+      if (status === "saved") {
+        messageApi.success("已导出规则包");
+      }
+    } catch (error: unknown) {
+      messageApi.error(error instanceof Error ? error.message : "导出规则包失败");
+    }
+  };
+
+  const handleExportBlacklistTxt = async () => {
+    if (globalBlacklist.length === 0) return;
+    try {
+      const status = await exportTextFile({
+        defaultFilename: "offerflow-company-blacklist.txt",
+        content: `${globalBlacklist.join("\n")}\n`,
+        mimeType: "text/plain;charset=utf-8",
+        filters: [{ name: "文本文件", extensions: ["txt"] }],
+      });
+      if (status === "saved") {
+        messageApi.success("已导出屏蔽名单");
+      }
+    } catch (error: unknown) {
+      messageApi.error(error instanceof Error ? error.message : "导出屏蔽名单失败");
+    }
   };
 
   const handleRulePackFileChange = async (event: ChangeEvent<HTMLInputElement>) => {
@@ -189,6 +206,13 @@ export function GlobalBlacklistSection({
             trigger={["click"]}
             menu={{
               items: [
+                {
+                  key: "export-txt",
+                  icon: <DownloadOutlined />,
+                  label: "导出屏蔽名单",
+                  disabled: globalBlacklist.length === 0,
+                  onClick: () => void handleExportBlacklistTxt(),
+                },
                 {
                   key: "export",
                   icon: <DownloadOutlined />,
@@ -287,7 +311,7 @@ export function GlobalBlacklistSection({
           <Button
             key="download"
             icon={<DownloadOutlined />}
-            onClick={handleDownloadExportedPack}
+            onClick={() => void handleDownloadExportedPack()}
           >
             下载文件
           </Button>,

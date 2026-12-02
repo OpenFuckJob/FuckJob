@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Card, Cascader, Form, Select, Typography, message } from "antd";
+import { Card, Cascader, Form, Select, message } from "antd";
 import { DEFAULT_JOB51_FILTER_CONFIG, type Job51FilterConfig } from "../../types/app-config";
 
 type CatalogNode = { code: string; label: string; children?: CatalogNode[] };
@@ -87,7 +87,6 @@ export default function Job51FilterSection({ value, onChange }: {
   const pathByCode = catalog?.pathByCode;
 
   return <Card size="small" className="mt-4" title="51job 专属筛选">
-    <Typography.Paragraph type="secondary">以下选项仅用于前程无忧，跟随当前求职方案保存。</Typography.Paragraph>
     <Form.Item label="51job 月薪范围">
       <Select aria-label="51job 月薪范围" mode="multiple" allowClear loading={loading} placeholder="全部月薪范围"
         value={config.salary} options={catalog?.salaryOptions ?? []}

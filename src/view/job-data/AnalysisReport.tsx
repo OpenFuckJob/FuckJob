@@ -106,6 +106,16 @@ const AnalysisReport = ({ job, onBack, aiConfigured, llmConfigured, onConfigureA
     }
   }, [aiConfigured, job.id, messageApi, onAnalyzed]);
 
+  const handleOpenExternalLink = useCallback(
+    async (url: string) => {
+      const ok = await openExternalUrl(url);
+      if (!ok) {
+        messageApi.warning("无法打开外部链接");
+      }
+    },
+    [messageApi],
+  );
+
   const analyzeButton = (
     <AiFeatureGate active={aiConfigured} configured={llmConfigured} onConfigure={onConfigureAi}>
       <Button
@@ -174,7 +184,12 @@ const AnalysisReport = ({ job, onBack, aiConfigured, llmConfigured, onConfigureA
             {
               key: "overview",
               label: "分析概览",
-              children: <OverviewTab a={analysis} />,
+              children: (
+                <OverviewTab
+                  a={analysis}
+                  onOpenExternalLink={handleOpenExternalLink}
+                />
+              ),
             },
             {
               key: "skills",
@@ -200,7 +215,13 @@ const AnalysisReport = ({ job, onBack, aiConfigured, llmConfigured, onConfigureA
 /** 报告里所有条目列表共用的行距，逐条读起来不至于挤在一起 */
 const bulletListStyle = { margin: 0, paddingLeft: 20, lineHeight: 1.9 } as const;
 
-const OverviewTab = ({ a }: { a: InterviewJobAnalysis }) => (
+const OverviewTab = ({
+  a,
+  onOpenExternalLink,
+}: {
+  a: InterviewJobAnalysis;
+  onOpenExternalLink: (url: string) => Promise<void>;
+}) => (
   <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
     <Card size="small">
       <Row gutter={20} align="middle" wrap={false}>
@@ -267,7 +288,7 @@ const OverviewTab = ({ a }: { a: InterviewJobAnalysis }) => (
                       rel="noopener noreferrer"
                       onClick={(e) => {
                         e.preventDefault();
-                        void openExternalUrl(safeUrl);
+                        void onOpenExternalLink(safeUrl);
                       }}
                     >
                       {source.title || safeUrl}
@@ -330,9 +351,6 @@ const SkillMatrixTab = ({ a }: { a: InterviewJobAnalysis }) => {
     <div>
       {a.skill_matrix.length > 0 ? (
         <>
-          <Typography.Text type="secondary" style={{ display: "block", marginBottom: 8 }}>
-            点击任意一行查看完整内容
-          </Typography.Text>
           <Table
             size="small"
             pagination={false}
@@ -380,7 +398,6 @@ const InterviewQuestionsTab = ({ a }: { a: InterviewJobAnalysis }) => {
     <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
       {a.likely_questions.length > 0 ? (
         <>
-          <Typography.Text type="secondary">点击问题卡片查看完整内容</Typography.Text>
           {a.likely_questions.map((q, i) => (
             // 问题本身可能很长，放进 title 会被压成一行；这里统一在正文里排版
             <Card key={i} size="small" hoverable onClick={() => setSelected(q)}>

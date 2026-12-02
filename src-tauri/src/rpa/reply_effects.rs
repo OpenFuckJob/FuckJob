@@ -129,6 +129,15 @@ pub async fn wait_before_reply(
     true
 }
 
+/// 根据对方最新回复内容决定实时通知事件类型：识别到约面信号时升级为 `InterviewInvite`。
+pub fn incoming_reply_notification_event(reply_text: &str) -> crate::notification::NotificationEvent {
+    if crate::command::job::is_interview_invite(reply_text) {
+        crate::notification::NotificationEvent::InterviewInvite
+    } else {
+        crate::notification::NotificationEvent::HrReply
+    }
+}
+
 /// 按当日人格的节奏系数拉长等待。
 ///
 /// 这里刻意只放大、不缩短：用户在轮询配置里设的等待区间是他要求的下限，
@@ -137,5 +146,31 @@ fn stretch_by_persona(seconds: u64) -> u64 {
     match crate::rpa::humanize::current_persona() {
         Some(persona) => ((seconds as f64) * persona.pace.max(1.0)).round() as u64,
         None => seconds,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::notification::NotificationEvent;
+
+    #[test]
+    fn incoming_reply_notification_upgrades_interview_invites() {
+        assert_eq!(
+            incoming_reply_notification_event("您好，邀请您参加明天下午3点的视频面试"),
+            NotificationEvent::InterviewInvite
+        );
+        assert_eq!(
+            incoming_reply_notification_event("方便发一下腾讯会议时间吗，我们约个一面"),
+            NotificationEvent::InterviewInvite
+        );
+        assert_eq!(
+            incoming_reply_notification_event("您好，请问您目前的期望薪资是多少？"),
+            NotificationEvent::HrReply
+        );
+        assert_eq!(
+            incoming_reply_notification_event("不好意思，这个岗位面试取消了，暂不合适"),
+            NotificationEvent::HrReply
+        );
     }
 }

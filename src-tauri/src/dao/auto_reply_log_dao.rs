@@ -108,6 +108,38 @@ pub fn delete_by_conversation(platform: &str, conversation_id: &str) -> Result<b
     })
 }
 
+pub(crate) fn delete_by_job_ids_in(
+    store: &JsonStore<AutoReplyLogRecord>,
+    job_ids: &[String],
+) -> Result<usize> {
+    let id_set: std::collections::HashSet<&str> = job_ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| !id.is_empty())
+        .collect();
+    if id_set.is_empty() {
+        return Ok(0);
+    }
+    store.transaction(|all| {
+        let original = all.len();
+        all.retain(|record| record.job_id.is_empty() || !id_set.contains(record.job_id.as_str()));
+        let removed = original.saturating_sub(all.len());
+        Ok((removed, removed > 0))
+    })
+}
+
+pub fn delete_by_job_ids(job_ids: &[String]) -> Result<usize> {
+    delete_by_job_ids_in(store(), job_ids)
+}
+
+pub fn replace_all(items: Vec<AutoReplyLogRecord>) -> Result<()> {
+    store().replace_all(items)
+}
+
+pub fn batch_insert_new(items: Vec<AutoReplyLogRecord>) -> Result<usize> {
+    store().batch_insert_new(items)
+}
+
 fn prune(max_age_ms: i64) -> Result<usize> {
     let cutoff = now_ms() - max_age_ms;
     store().transaction(|all| {

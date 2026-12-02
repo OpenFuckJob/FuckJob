@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 use anyhow::Result;
 
 use crate::dao::model::{ManualReviewReason, ManualReviewRecord};
-use crate::dao::store::JsonStore;
+use crate::dao::store::{BatchResult, JsonStore};
 
 static STORE: OnceLock<JsonStore<ManualReviewRecord>> = OnceLock::new();
 
@@ -109,6 +109,41 @@ pub fn resolve(platform: &str, conversation_id: &str) -> Result<bool> {
 
 pub fn clear() -> Result<()> {
     store().replace_all(Vec::new())
+}
+
+pub(crate) fn delete_by_job_ids_in(
+    store: &JsonStore<ManualReviewRecord>,
+    job_ids: &[String],
+) -> Result<usize> {
+    let id_set: std::collections::HashSet<&str> = job_ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| !id.is_empty())
+        .collect();
+    if id_set.is_empty() {
+        return Ok(0);
+    }
+    store.transaction(|all| {
+        let original = all.len();
+        all.retain(|record| record.job_id.is_empty() || !id_set.contains(record.job_id.as_str()));
+        let removed = original.saturating_sub(all.len());
+        Ok((removed, removed > 0))
+    })
+}
+
+pub fn delete_by_job_ids(job_ids: &[String]) -> Result<usize> {
+    delete_by_job_ids_in(store(), job_ids)
+}
+
+pub fn replace_all(items: Vec<ManualReviewRecord>) -> Result<()> {
+    store().replace_all(items)
+}
+
+pub fn batch_upsert<F>(items: Vec<ManualReviewRecord>, should_update: F) -> Result<BatchResult>
+where
+    F: Fn(&ManualReviewRecord, &ManualReviewRecord) -> bool,
+{
+    store().batch_upsert(items, should_update)
 }
 
 /// 检查某个会话是否该自动消项。

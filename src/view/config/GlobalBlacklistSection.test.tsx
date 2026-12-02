@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("@/lib/export-file", () => ({
+  exportTextFile: vi.fn().mockResolvedValue("saved"),
+}));
+
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { exportTextFile } from "@/lib/export-file";
 import { GlobalBlacklistSection } from "./GlobalBlacklistSection";
 import type { AppRuntimeConfig } from "@/types/app-config";
 
@@ -161,5 +167,45 @@ describe("GlobalBlacklistSection", () => {
     fireEvent.click(screen.getByRole("button", { name: "增量合并" }));
 
     expect(importRulePack).toHaveBeenCalledTimes(2);
+  });
+
+  it("exports blacklist .txt and rule-pack .json through exportTextFile", async () => {
+    vi.mocked(exportTextFile).mockClear();
+
+    render(
+      <GlobalBlacklistSection
+        config={makeConfig()}
+        updateGlobalCompanyBlacklist={vi.fn()}
+        importRulePack={vi.fn(() => ({ ok: true, message: "ok" }))}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /规则包/ }));
+    fireEvent.click(await screen.findByText("导出屏蔽名单"));
+
+    await waitFor(() =>
+      expect(exportTextFile).toHaveBeenCalledWith(
+        expect.objectContaining({
+          defaultFilename: "offerflow-company-blacklist.txt",
+          content: "中软国际\n",
+          filters: [{ name: "文本文件", extensions: ["txt"] }],
+        }),
+      ),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /规则包/ }));
+    fireEvent.click(await screen.findByText("导出脱敏规则包"));
+    await screen.findByText("脱敏规则包");
+
+    fireEvent.click(screen.getByRole("button", { name: /下载文件/ }));
+
+    await waitFor(() =>
+      expect(exportTextFile).toHaveBeenCalledWith(
+        expect.objectContaining({
+          defaultFilename: "offerflow-rule-pack.json",
+          filters: [{ name: "JSON 文件", extensions: ["json"] }],
+        }),
+      ),
+    );
   });
 });

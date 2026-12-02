@@ -151,3 +151,91 @@ export function buildLocalFollowUpDraft(
   const found = FOLLOW_UP_STYLES.find((item) => item.key === style) ?? FOLLOW_UP_STYLES[0];
   return found.buildDraft(job);
 }
+
+export type FollowUpDraftSource = "ai" | "template";
+
+export type DraftFollowUpPayload =
+  | string
+  | {
+      text?: string;
+      draft?: string;
+      message?: string;
+      source?: string;
+      used_llm?: boolean;
+    };
+
+/**
+ * Mirrors Rust `render_followup_fallback` so the UI can distinguish a backend static
+ * fallback string from a genuinely LLM-generated draft when `draft_followup_message`
+ * returns a plain string.
+ */
+export function buildBackendFallbackDraft(
+  style: FollowUpStyle,
+  job: Pick<JobDetail, "company_name" | "title" | "interview_at">,
+): string {
+  const company = safeCompany(job);
+  const title = safeTitle(job);
+  switch (style) {
+    case "highlight":
+      return `您好，再次沟通 ${company} 的 ${title} 岗位。结合 JD 的核心要求，我过往在相关业务落地与核心系统交付上积累了较多实战经验，能够较快上手推进工作。如您方便，随时可以补充一份贴合该岗位的项目重点供您参考。`;
+    case "confirm_interview": {
+      const interviewAt = job.interview_at?.trim();
+      if (interviewAt) {
+        return `您好，感谢 ${company} 提供 ${title} 岗位的面试机会。确认我这边按 ${interviewAt} 准时参加，如有会议链接或需要提前准备的资料，麻烦随时同步我，谢谢！`;
+      }
+      return `您好，感谢 ${company} 安排 ${title} 岗位的面试机会。请问您这边方便约在哪个时间段？我工作日白天均可配合，时间确定后我会提前做好准备。`;
+    }
+    case "polite_decline":
+      return `您好，非常感谢您对我的认可以及就 ${company} ${title} 岗位进行的沟通。综合目前的职业规划与时间安排，本次暂不继续推进该岗位，抱歉占用您的时间，祝您早日找到合适人选。`;
+    default:
+      return `您好，此前投递并沟通了 ${company} 的 ${title} 岗位，想礼貌确认一下目前的招聘进度。我对该方向很感兴趣，如果近期方便的话期待与您进一步交流。`;
+  }
+}
+
+function normalizeDraftText(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+/**
+ * Resolves both structured (`{ text/draft, source/used_llm }`) and legacy plain-string
+ * payloads from `draft_followup_message`, reporting truthfully whether AI or local template
+ * produced the draft.
+ */
+export function resolveFollowUpDraftPayload(
+  payload: DraftFollowUpPayload | null | undefined,
+  style: FollowUpStyle,
+  job: Pick<JobDetail, "company_name" | "title" | "interview_at">,
+): { text: string; source: FollowUpDraftSource } {
+  if (payload && typeof payload === "object") {
+    const text = (payload.text ?? payload.draft ?? payload.message ?? "").trim();
+    if (!text) {
+      return { text: buildLocalFollowUpDraft(style, job), source: "template" };
+    }
+    if (typeof payload.used_llm === "boolean") {
+      return { text, source: payload.used_llm ? "ai" : "template" };
+    }
+    if (typeof payload.source === "string" && payload.source.trim()) {
+      const normalized = payload.source.trim().toLowerCase();
+      return {
+        text,
+        source: normalized === "ai" || normalized === "llm" ? "ai" : "template",
+      };
+    }
+    const normText = normalizeDraftText(text);
+    const isFallback =
+      normText === normalizeDraftText(buildBackendFallbackDraft(style, job)) ||
+      normText === normalizeDraftText(buildLocalFollowUpDraft(style, job));
+    return { text, source: isFallback ? "template" : "ai" };
+  }
+
+  if (typeof payload === "string" && payload.trim()) {
+    const text = payload.trim();
+    const normText = normalizeDraftText(text);
+    const isFallback =
+      normText === normalizeDraftText(buildBackendFallbackDraft(style, job)) ||
+      normText === normalizeDraftText(buildLocalFollowUpDraft(style, job));
+    return { text, source: isFallback ? "template" : "ai" };
+  }
+
+  return { text: buildLocalFollowUpDraft(style, job), source: "template" };
+}

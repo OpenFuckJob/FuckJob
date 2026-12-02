@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 use crate::error::AppError;
 
@@ -55,6 +56,42 @@ pub fn open_external_url(app_handle: tauri::AppHandle, url: String) -> CommandRe
         Err(error) => CommandResult::err(
             AppError::internal("打开外部链接失败").with_detail(error.to_string()),
         ),
+    }
+}
+
+const ALLOWED_EXPORT_TEXT_EXTENSIONS: &[&str] = &["ics", "json", "txt", "csv", "md"];
+
+pub(crate) fn validate_export_text_path(raw: &str) -> Result<PathBuf, String> {
+    if raw.contains('\0') {
+        return Err("导出路径包含非法字符".to_string());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("导出路径不能为空".to_string());
+    }
+    let path = PathBuf::from(trimmed);
+    if path.file_name().is_none() {
+        return Err("导出路径必须指向有效文件".to_string());
+    }
+    let ext = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some(ext) if ALLOWED_EXPORT_TEXT_EXTENSIONS.contains(&ext) => Ok(path),
+        _ => Err("仅支持导出 .ics / .json / .txt / .csv / .md 文本文件".to_string()),
+    }
+}
+
+#[tauri::command]
+pub fn write_export_text_file(path: String, content: String) -> CommandResult<()> {
+    let target = match validate_export_text_path(&path) {
+        Ok(valid) => valid,
+        Err(error) => return CommandResult::err(AppError::validation(error)),
+    };
+    match crate::storage::atomic::atomic_write(&target, content.as_bytes()) {
+        Ok(()) => CommandResult::ok(()),
+        Err(error) => CommandResult::err(error),
     }
 }
 
@@ -134,5 +171,65 @@ mod tests {
             CommandResult::<()>::err(AppError::new(AppErrorCode::Configuration, "请配置模型"));
 
         assert_eq!(result.error.unwrap().code, AppErrorCode::Configuration);
+    }
+
+    #[test]
+    fn validate_export_text_path_accepts_allowed_extensions_case_insensitively() {
+        for ok in [
+            "calendar.ics",
+            "/tmp/export/report.JSON",
+            "notes/summary.Md",
+            "jobs.CSV",
+            "log.txt",
+            "  /tmp/nested/offer.ICS  ",
+        ] {
+            assert!(
+                super::validate_export_text_path(ok).is_ok(),
+                "expected path to be allowed: {ok:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_export_text_path_rejects_empty_nul_and_disallowed_extensions() {
+        for bad in [
+            "",
+            "   ",
+            "report.txt\0",
+            "/tmp/a\0b.json",
+            "no_extension",
+            ".json",
+            "/tmp/dir/",
+            "script.sh",
+            "payload.exe",
+            "config.yaml",
+            "index.html",
+        ] {
+            assert!(
+                super::validate_export_text_path(bad).is_err(),
+                "expected path to be rejected: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn write_export_text_file_creates_parent_dirs_and_writes_utf8_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("nested").join("calendar.ICS");
+        let content = "BEGIN:VCALENDAR\r\nSUMMARY:一面 · 星辰科技\r\nEND:VCALENDAR\r\n";
+
+        let res = super::write_export_text_file(
+            target.to_string_lossy().to_string(),
+            content.to_string(),
+        );
+        assert!(res.success, "expected write to succeed: {:?}", res.error);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), content);
+
+        let rejected = super::write_export_text_file(
+            dir.path().join("bad.exe").to_string_lossy().to_string(),
+            "nope".to_string(),
+        );
+        assert!(!rejected.success);
+        assert_eq!(rejected.error.unwrap().code, AppErrorCode::Validation);
     }
 }

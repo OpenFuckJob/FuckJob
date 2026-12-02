@@ -134,6 +134,7 @@ pub fn replace_state(state: SyncStateFile) -> Result<()> {
         return Ok(());
     };
     {
+        let _permit = crate::storage::read_lock();
         let mut guard = store.state.lock().unwrap_or_else(|e| e.into_inner());
         *guard = state;
         persist_locked(&store.path, &guard)?;
@@ -148,6 +149,7 @@ pub fn merge_state(incoming: SyncStateFile) -> Result<usize> {
     };
     let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let changed = {
+        let _permit = crate::storage::read_lock();
         let mut guard = store.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut count = 0usize;
 
@@ -235,6 +237,7 @@ pub fn remove_signals(job_ids: &[String]) -> Result<usize> {
         return Ok(0);
     };
     let removed = {
+        let _permit = crate::storage::read_lock();
         let mut guard = store.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut count = 0usize;
         for id in job_ids {
@@ -323,11 +326,49 @@ fn active_cooldown_from(meta: &PlatformSyncMeta, now_ms: i64) -> Option<i64> {
     meta.cooldown_until_ms.filter(|&ts| ts > now_ms)
 }
 
+fn clear_guard_state_in(state: &mut SyncStateFile, platform: &str) -> PlatformSyncMeta {
+    let entry = state
+        .platforms
+        .entry(platform.to_string())
+        .or_insert_with(|| PlatformSyncMeta {
+            platform: platform.to_string(),
+            ..Default::default()
+        });
+    entry.daily_cap_hit_date = None;
+    entry.cooldown_until_ms = None;
+    entry.clone()
+}
+
+fn clear_guard_state_in_store(store: &SyncStateStore, platform: &str) -> Result<PlatformSyncMeta> {
+    let _permit = crate::storage::read_lock();
+    let mut guard = store.state.lock().unwrap_or_else(|e| e.into_inner());
+    let updated = clear_guard_state_in(&mut guard, platform);
+    persist_locked(&store.path, &guard)?;
+    Ok(updated)
+}
+
+pub fn clear_guard_state(platform: &str) -> Result<PlatformSyncMeta> {
+    let trimmed = platform.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("平台标识不能为空");
+    }
+    let Some(store) = STORE.get() else {
+        return Ok(PlatformSyncMeta {
+            platform: trimmed.to_string(),
+            ..Default::default()
+        });
+    };
+    let updated = clear_guard_state_in_store(store, trimmed)?;
+    super::notify_job_data_changed();
+    Ok(updated)
+}
+
 pub fn save_platform_meta(meta: PlatformSyncMeta) -> Result<()> {
     let Some(store) = STORE.get() else {
         return Ok(());
     };
     {
+        let _permit = crate::storage::read_lock();
         let mut guard = store.state.lock().unwrap_or_else(|e| e.into_inner());
         upsert_platform_meta_in(&mut guard, meta);
         persist_locked(&store.path, &guard)?;
@@ -345,6 +386,7 @@ pub fn mark_daily_cap_hit(platform: &str, date: &str) -> Result<()> {
         return Ok(());
     }
     {
+        let _permit = crate::storage::read_lock();
         let mut guard = store.state.lock().unwrap_or_else(|e| e.into_inner());
         mark_daily_cap_hit_in(&mut guard, platform, trimmed);
         persist_locked(&store.path, &guard)?;
@@ -364,6 +406,7 @@ pub fn set_cooldown_until(platform: &str, until_ms: i64) -> Result<()> {
         return Ok(());
     };
     {
+        let _permit = crate::storage::read_lock();
         let mut guard = store.state.lock().unwrap_or_else(|e| e.into_inner());
         set_cooldown_until_in(&mut guard, platform, until_ms);
         persist_locked(&store.path, &guard)?;
@@ -408,6 +451,7 @@ pub fn upsert_signals(items: Vec<SyncedJobSignal>) -> Result<usize> {
     };
     let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let changed = {
+        let _permit = crate::storage::read_lock();
         let mut guard = store.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut count = 0usize;
 
@@ -453,6 +497,7 @@ pub fn clear_unread_for_job(job_id: &str) {
         return;
     };
     let changed = {
+        let _permit = crate::storage::read_lock();
         let mut guard = store.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(signal) = guard.signals.get_mut(job_id) {
             if signal.unread_count > 0 {
@@ -785,5 +830,49 @@ mod tests {
 
         assert_eq!(resolved_path, target);
         assert_eq!(loaded.platforms.get("boss").unwrap().watermark_ms, 999);
+    }
+
+    #[test]
+    fn clear_guard_state_clears_cap_and_cooldown_and_persists_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = target_path(dir.path());
+        let mut initial = SyncStateFile::default();
+        initial.platforms.insert(
+            "boss".into(),
+            PlatformSyncMeta {
+                platform: "boss".into(),
+                last_synced_at: Some("2026-12-02 10:00:00".into()),
+                watermark_ms: 88_888,
+                last_scanned: 12,
+                last_updated: 3,
+                last_unread_total: 2,
+                last_error: None,
+                daily_cap_hit_date: Some("2026-12-02".into()),
+                cooldown_until_ms: Some(9_999_999_999_999),
+            },
+        );
+        let store = SyncStateStore {
+            path: path.clone(),
+            state: Mutex::new(initial),
+        };
+
+        let updated = clear_guard_state_in_store(&store, "boss").unwrap();
+        assert_eq!(updated.platform, "boss");
+        assert_eq!(updated.daily_cap_hit_date, None);
+        assert_eq!(updated.cooldown_until_ms, None);
+        // Preserves unrelated sync metadata fields
+        assert_eq!(updated.watermark_ms, 88_888);
+        assert_eq!(updated.last_scanned, 12);
+
+        // Immediately persisted to disk
+        let persisted: SyncStateFile =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let disk_meta = persisted.platforms.get("boss").unwrap();
+        assert_eq!(disk_meta.daily_cap_hit_date, None);
+        assert_eq!(disk_meta.cooldown_until_ms, None);
+        assert_eq!(disk_meta.watermark_ms, 88_888);
+
+        // Blank platform rejected by public entrypoint
+        assert!(clear_guard_state("   ").is_err());
     }
 }

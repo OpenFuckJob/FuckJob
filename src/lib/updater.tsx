@@ -203,7 +203,7 @@ export function AutoUpdaterModal() {
           )}
         </>
       )}
-      {error && <Alert type="error" showIcon message="更新失败" description={error} />}
+      {error && <Alert type="error" showIcon title="更新失败" description={error} />}
     </Modal>
   );
 }

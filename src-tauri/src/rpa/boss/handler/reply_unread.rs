@@ -25,10 +25,13 @@ use crate::{
             BOSS_CHAT_URL,
         },
         conversation::{
-            self, ConversationActions, ConversationContext, GateVerdict, ReplyAction, ReplyLimits,
-            ReplyRoute, ResumeState,
+            self, ConversationActions, ConversationContext, GateVerdict, ProactiveResumeOutcome,
+            ReplyAction, ReplyLimits, ReplyRoute, ResumeState,
         },
-        reply_effects::{hold_for_review, record_auto_send, release_if_handled, wait_before_reply},
+        reply_effects::{
+            hold_for_review, incoming_reply_notification_event, record_auto_send,
+            release_if_handled, wait_before_reply,
+        },
         run_flow::{is_job_task_stop_requested, PlatformKind},
     },
 };
@@ -292,11 +295,8 @@ async fn handle_conversation(
             Some(job) => format!("BOSS · {}（{}）", job.title, job.company_name),
             None => format!("BOSS · 会话 {job_id}"),
         };
-        crate::notification::notify_current(
-            crate::notification::NotificationEvent::HrReply,
-            title,
-            reply_text,
-        );
+        let event = incoming_reply_notification_event(&reply_text);
+        crate::notification::notify_current(event, title, reply_text);
     }
     let (conversation_config, source) =
         profile_snapshot_dao::resolve_for_job(app_runtime_config, job.as_ref())
@@ -478,23 +478,79 @@ async fn handle_conversation(
         }
     };
 
-    if !resume_delivered && crate::rpa::resume_delivery::claims_delivery(&text) {
-        hold_for_review(PLATFORM, job_id, conversation::review_draft(context.job.as_ref(), &context.messages),
-            ManualReviewReason::ResumeDelivery, "回复包含简历已发送，但本次投递尚未确认".into());
-        return Ok(());
-    }
+    let claims_delivery = crate::rpa::resume_delivery::claims_delivery(&text);
 
     if limits.dry_run {
-        logger::info(format!(
-            "[演练] 将发送 {} 字回复，不实际投递",
-            text.chars().count()
-        ))?;
+        if action == ReplyAction::ReplyAndSendResume && !resume_delivered {
+            logger::info(format!(
+                "[演练] 将主动投递附件简历并发送 {} 字回复，不实际投递",
+                text.chars().count()
+            ))?;
+        } else if !resume_delivered && claims_delivery {
+            logger::info("[演练] 回复包含简历已发送表述但本次未投递简历，正式运行时将转人工处理")?;
+        } else {
+            logger::info(format!(
+                "[演练] 将发送 {} 字回复，不实际投递",
+                text.chars().count()
+            ))?;
+        }
         return Ok(());
     }
 
     if !wait_before_reply(&app_runtime_config.reply_polling_config, &context).await {
         logger::info("等待发送时机时任务已停止，本条回复未发送")?;
         return Ok(());
+    }
+
+    match conversation::execute_proactive_resume_step(
+        action,
+        resume_delivered,
+        claims_delivery,
+        || {
+            crate::rpa::resume_delivery::deliver_proactive(
+                page,
+                PLATFORM,
+                conversation_config
+                    .resume_config
+                    .boss_attachment_resume_name
+                    .as_deref(),
+                &conversation_config,
+                &context,
+            )
+        },
+    )
+    .await?
+    {
+        ProactiveResumeOutcome::Proceed {
+            resume_delivered_now,
+        } => {
+            if resume_delivered_now {
+                mark_resume_sent(job_id);
+                record_auto_send(PLATFORM, job_id, job_id, AutoReplyAction::Resume, 0);
+                context.resume_state = ResumeState::Unavailable;
+            }
+        }
+        ProactiveResumeOutcome::HoldForReview {
+            reason,
+            already_held,
+        } => {
+            logger::warning(&reason)?;
+            let has_pending_resume_review = already_held
+                && crate::dao::manual_review_dao::get(PLATFORM, job_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|held| held.reason == ManualReviewReason::ResumeDelivery);
+            if !has_pending_resume_review {
+                hold_for_review(
+                    PLATFORM,
+                    job_id,
+                    conversation::review_draft(context.job.as_ref(), &context.messages),
+                    ManualReviewReason::ResumeDelivery,
+                    reason,
+                );
+            }
+            return Ok(());
+        }
     }
 
     if !actions.send_text(page, &text)? {

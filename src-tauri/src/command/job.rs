@@ -2,33 +2,47 @@ use crate::command::base::CommandResult;
 use crate::config;
 use crate::dao::model::{ChatMessageRecord, InterviewJobAnalysis, JobDetail, JobPipelineStage};
 use crate::dao::sync_state_dao::{self, PlatformSyncMeta, SyncedJobSignal};
-use crate::dao::{analysis_dao, chat_message_dao, job_detail_dao};
+use crate::dao::{
+    analysis_dao, auto_reply_log_dao, chat_message_dao, job_detail_dao, manual_review_dao,
+    processed_job_dao,
+};
 use crate::job_description::ParsedJobDescription;
 use chrono::{Duration, Local, NaiveDate, NaiveDateTime, TimeZone};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 
+fn validate_job_source_url(raw: &str) -> anyhow::Result<String> {
+    let valid = crate::command::base::validate_external_url(raw)
+        .map_err(|error| anyhow::anyhow!(error))?;
+    let parsed = reqwest::Url::parse(&valid)?;
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    if !["zhipin.com", "liepin.com", "51job.com"]
+        .iter()
+        .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
+    {
+        anyhow::bail!("职位链接不是受支持平台的网页地址");
+    }
+    Ok(valid)
+}
+
 #[tauri::command]
-pub fn job_open_source(id: String) -> CommandResult<()> {
+pub fn job_open_source(app_handle: tauri::AppHandle, id: String) -> CommandResult<()> {
     let result = (|| -> anyhow::Result<()> {
         let job = job_detail_dao::get_by_id(&id)?.ok_or_else(|| anyhow::anyhow!("岗位不存在"))?;
-        let source = job.source_url.filter(|url| !url.trim().is_empty())
+        let source = job
+            .source_url
+            .filter(|url| !url.trim().is_empty())
             .ok_or_else(|| anyhow::anyhow!("该历史岗位未保存原始JD链接"))?;
-        let url = tauri::Url::parse(&source)?;
-        let host = url.host_str().unwrap_or("");
-        if !matches!(url.scheme(), "http" | "https") || !["zhipin.com", "liepin.com", "51job.com"].iter()
-            .any(|domain| host == *domain || host.ends_with(&format!(".{domain}"))) {
-            anyhow::bail!("职位链接不是受支持平台的网页地址");
-        }
-        #[cfg(target_os = "windows")]
-        { std::process::Command::new("rundll32.exe").arg("url.dll,FileProtocolHandler").arg(url.as_str()).spawn()?; }
-        #[cfg(target_os = "macos")]
-        { std::process::Command::new("open").arg(url.as_str()).spawn()?; }
-        #[cfg(target_os = "linux")]
-        { std::process::Command::new("xdg-open").arg(url.as_str()).spawn()?; }
+        let valid_url = validate_job_source_url(&source)?;
+        tauri_plugin_opener::OpenerExt::opener(&app_handle)
+            .open_url(valid_url, None::<&str>)
+            .map_err(|error| anyhow::anyhow!("打开原始职位链接失败: {error}"))?;
         Ok(())
     })();
-    match result { Ok(()) => CommandResult::ok(()), Err(error) => CommandResult::err(error.to_string()) }
+    match result {
+        Ok(()) => CommandResult::ok(()),
+        Err(error) => CommandResult::err(error.to_string()),
+    }
 }
 
 #[tauri::command]
@@ -397,6 +411,14 @@ pub fn job_list_with_status() -> CommandResult<Vec<JobListItem>> {
 #[tauri::command]
 pub fn job_sync_status() -> CommandResult<Vec<PlatformSyncMeta>> {
     CommandResult::ok(sync_state_dao::list_platform_meta())
+}
+
+#[tauri::command]
+pub fn clear_platform_guard_state(platform: String) -> CommandResult<PlatformSyncMeta> {
+    match sync_state_dao::clear_guard_state(&platform) {
+        Ok(meta) => CommandResult::ok(meta),
+        Err(error) => CommandResult::err(error.to_string()),
+    }
 }
 
 #[cfg(test)]
@@ -957,9 +979,329 @@ mod communication_status_tests {
         assert!(md.contains("负责核心分布式系统研发"));
         assert!(md.contains("92 分"));
     }
+
+    #[test]
+    fn validate_job_source_url_enforces_http_https_and_supported_platforms() {
+        assert!(super::validate_job_source_url("https://www.zhipin.com/job_detail/abc.html").is_ok());
+        assert!(super::validate_job_source_url("https://www.liepin.com/job/123456.shtml").is_ok());
+        assert!(super::validate_job_source_url("https://we.51job.com/pc/jobdetail?jobId=1").is_ok());
+        assert!(super::validate_job_source_url("javascript:alert(1)").is_err());
+        assert!(super::validate_job_source_url("file:///etc/passwd").is_err());
+        assert!(super::validate_job_source_url("https://evil.example.com/job/1").is_err());
+        assert!(super::validate_job_source_url("https://www.zhipin.com/job\n1").is_err());
+    }
+
+    #[test]
+    fn multi_profile_resume_resolution_picks_job_profile_id_and_falls_back_to_default() {
+        let mut cfg = crate::config::default_app_config();
+        cfg.job_profiles[0].resume_config.resume_content = Some("默认简历：Java 架构".into());
+        cfg.job_profiles[0].replay_config.background_context = Some("默认背景".into());
+        cfg.resume_config = cfg.job_profiles[0].resume_config.clone();
+        cfg.replay_config = cfg.job_profiles[0].replay_config.clone();
+
+        let mut rust_profile = cfg.job_profiles[0].clone();
+        rust_profile.id = "profile-rust".into();
+        rust_profile.name = "Rust 方向".into();
+        rust_profile.resume_config.resume_content = Some("Rust 简历：Tokio 与分布式系统".into());
+        rust_profile.replay_config.background_context = Some("Rust 期望薪资 40K".into());
+        cfg.job_profiles.push(rust_profile);
+
+        // Matches job.profile_id
+        let mut rust_job = job("j-rust");
+        rust_job.profile_id = Some("profile-rust".into());
+        let (resume, replay) = super::resolve_job_profile_configs(&rust_job, &cfg);
+        assert_eq!(
+            resume.resume_content.as_deref(),
+            Some("Rust 简历：Tokio 与分布式系统")
+        );
+        assert_eq!(
+            replay.background_context.as_deref(),
+            Some("Rust 期望薪资 40K")
+        );
+
+        // Missing profile_id falls back to default
+        let no_profile_job = job("j-default");
+        let (resume, replay) = super::resolve_job_profile_configs(&no_profile_job, &cfg);
+        assert_eq!(
+            resume.resume_content.as_deref(),
+            Some("默认简历：Java 架构")
+        );
+        assert_eq!(replay.background_context.as_deref(), Some("默认背景"));
+
+        // Unknown profile_id falls back to default
+        let mut unknown_job = job("j-unknown");
+        unknown_job.profile_id = Some("deleted-profile".into());
+        let (resume, _) = super::resolve_job_profile_configs(&unknown_job, &cfg);
+        assert_eq!(
+            resume.resume_content.as_deref(),
+            Some("默认简历：Java 架构")
+        );
+    }
+
+    #[test]
+    fn overview_days_zero_includes_all_time_jobs_with_zeroed_previous_metrics() {
+        let now = super::parse_local_datetime("2026-12-02 15:00:00").unwrap();
+        let mut ancient = job("ancient-1");
+        ancient.created_at = "2024-01-10 09:00:00".into();
+        ancient.updated_at = "2024-01-11 10:00:00".into();
+        ancient.is_reply = true;
+        ancient.is_send_resume = true;
+        ancient.resume_sent_at = Some("2024-01-10 09:05:00".into());
+
+        let mut recent = job("recent-1");
+        recent.created_at = "2026-12-01 12:00:00".into();
+        recent.updated_at = "2026-12-01 12:00:00".into();
+
+        let overview = super::build_job_search_overview_from(
+            &[ancient, recent],
+            &[],
+            &[],
+            &std::collections::HashMap::new(),
+            0,
+            80,
+            now,
+        );
+
+        assert_eq!(overview.days, 0);
+        assert_eq!(overview.metrics.total_jobs, 2);
+        assert_eq!(overview.metrics.replied_jobs, 1);
+        assert_eq!(overview.metrics.resume_sent_jobs, 1);
+        assert_eq!(overview.previous_metrics.total_jobs, 0);
+        assert_eq!(overview.previous_metrics.communicated_jobs, 0);
+        assert_eq!(overview.previous_metrics.replied_jobs, 0);
+        assert_eq!(overview.previous_metrics.interview_jobs, 0);
+        assert_eq!(overview.previous_metrics.resume_sent_jobs, 0);
+        assert_eq!(overview.previous_metrics.reply_rate, 0.0);
+        assert_eq!(overview.previous_metrics.interview_rate, 0.0);
+    }
+
+    #[test]
+    fn overview_uses_exact_n_day_windows_and_never_leaks_current_replies_or_interviews_into_previous() {
+        // now = 2026-12-02 15:00:00, days = 7:
+        // current window = [2026-11-26 00:00:00, 2026-12-03 00:00:00) (exact 7 days)
+        // previous window = [2026-11-19 00:00:00, 2026-11-26 00:00:00) (exact 7 days)
+        let now = super::parse_local_datetime("2026-12-02 15:00:00").unwrap();
+        let prev_boundary_ts = super::parse_local_datetime("2026-11-25 23:59:59")
+            .unwrap()
+            .timestamp_millis();
+        let prev_mid_ts = super::parse_local_datetime("2026-11-22 10:00:00")
+            .unwrap()
+            .timestamp_millis();
+        let curr_ts = super::parse_local_datetime("2026-12-01 14:00:00")
+            .unwrap()
+            .timestamp_millis();
+
+        // 1. Boundary job created on 2026-11-25 23:59:59: must be in PREVIOUS, not stretched into CURRENT.
+        //    Then today (2026-12-01) it gets a reply, interview invite, signal, and resume send.
+        //    NONE of those current-window events may leak into previous_metrics!
+        let mut leaked_candidate = job("j-boundary");
+        leaked_candidate.created_at = "2026-11-25 23:59:59".into();
+        leaked_candidate.updated_at = "2026-12-01 14:00:00".into();
+        leaked_candidate.is_reply = true;
+        leaked_candidate.is_send_resume = true;
+        leaked_candidate.resume_sent_at = Some("2026-12-01 14:05:00".into());
+        leaked_candidate.pipeline_stage = Some(super::JobPipelineStage::Interviewing);
+
+        // 2. Truly replied & interviewed job strictly inside previous window (2026-11-22)
+        let mut prev_replied = job("j-prev-only");
+        prev_replied.created_at = "2026-11-21 09:00:00".into();
+        prev_replied.updated_at = "2026-11-22 10:00:00".into();
+        prev_replied.is_reply = true;
+        prev_replied.is_send_resume = true;
+        prev_replied.resume_sent_at = Some("2026-11-21 09:10:00".into());
+
+        // 3. Job created on 2026-11-26 00:00:00: strictly in CURRENT only (not in PREVIOUS)
+        let mut curr_start_job = job("j-curr-start");
+        curr_start_job.created_at = "2026-11-26 00:00:00".into();
+        curr_start_job.updated_at = "2026-11-26 00:00:00".into();
+
+        let messages = vec![
+            // Outgoing greet for j-boundary inside previous window (communicated, NOT replied)
+            message("j-boundary", 1, false, "您好，对岗位很感兴趣", prev_boundary_ts),
+            // Current-window reply + interview invite for j-boundary
+            message("j-boundary", 2, true, "您好，邀请您参加明天视频面试", curr_ts),
+            // Previous-window reply for j-prev-only
+            message("j-prev-only", 3, true, "可以聊聊吗", prev_mid_ts),
+        ];
+
+        let mut signals = std::collections::HashMap::new();
+        signals.insert(
+            "j-boundary".to_string(),
+            super::SyncedJobSignal {
+                job_id: "j-boundary".into(),
+                platform: "boss".into(),
+                unread_count: 1,
+                last_message_preview: Some("邀请您参加明天视频面试".into()),
+                last_message_at: Some(curr_ts),
+                last_message_received: Some(true),
+                interview_invited: true,
+                ..Default::default()
+            },
+        );
+
+        let overview = super::build_job_search_overview_from(
+            &[leaked_candidate, prev_replied, curr_start_job],
+            &messages,
+            &[],
+            &signals,
+            7,
+            80,
+            now,
+        );
+
+        // Previous window has j-boundary (communicated only, 0 reply, 0 interview, 0 resume_sent)
+        // and j-prev-only (communicated + replied + resume_sent, 0 interview).
+        assert_eq!(overview.previous_metrics.total_jobs, 2);
+        assert_eq!(overview.previous_metrics.communicated_jobs, 2);
+        assert_eq!(overview.previous_metrics.replied_jobs, 1);
+        assert_eq!(overview.previous_metrics.interview_jobs, 0);
+        assert_eq!(overview.previous_metrics.resume_sent_jobs, 1);
+        assert!((overview.previous_metrics.reply_rate - 50.0).abs() < 0.01);
+
+        // Current window has j-boundary (replied + interviewed + resume_sent) + j-curr-start.
+        assert_eq!(overview.metrics.total_jobs, 2);
+        assert_eq!(overview.metrics.communicated_jobs, 1);
+        assert_eq!(overview.metrics.replied_jobs, 1);
+        assert_eq!(overview.metrics.interview_jobs, 1);
+        assert_eq!(overview.metrics.resume_sent_jobs, 1);
+    }
+
+    #[test]
+    fn cascade_delete_removes_matching_records_from_all_five_child_tables() {
+        use crate::dao::model::{
+            AutoReplyAction, AutoReplyLogRecord, InterviewJobAnalysis, ManualReviewReason,
+            ManualReviewRecord,
+        };
+        use crate::dao::processed_job_dao::ProcessedJobId;
+        use crate::dao::store::JsonStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let chats = JsonStore::<ChatMessageRecord>::new(dir.path(), "chat_messages.json").unwrap();
+        let analyses =
+            JsonStore::<InterviewJobAnalysis>::new(dir.path(), "interview_analyses.json").unwrap();
+        let manual_reviews =
+            JsonStore::<ManualReviewRecord>::new(dir.path(), "manual_review.json").unwrap();
+        let auto_reply_logs =
+            JsonStore::<AutoReplyLogRecord>::new(dir.path(), "auto_reply_log.json").unwrap();
+        let processed_jobs =
+            JsonStore::<ProcessedJobId>::new(dir.path(), "processed_job_ids.json").unwrap();
+
+        // Populate matching ("del-1", "del-2"), unrelated ("keep-1"), and unmapped ("") records.
+        for (jid, mid) in [("del-1", 1), ("del-2", 2), ("keep-1", 3), ("", 4)] {
+            chats.insert(message(jid, mid, true, "hi", mid * 100)).unwrap();
+        }
+        for jid in ["del-1", "del-2", "keep-1"] {
+            analyses
+                .insert(InterviewJobAnalysis {
+                    job_id: jid.into(),
+                    analyzed_at: "2026-12-02 10:00:00".into(),
+                    fit_summary: "ok".into(),
+                    match_score: 80,
+                    strengths: vec![],
+                    risks: vec![],
+                    skill_matrix: vec![],
+                    likely_questions: vec![],
+                    questions_to_ask_interviewer: vec![],
+                    search_summary: String::new(),
+                    search_sources: vec![],
+                    chat_context: String::new(),
+                    raw_response: String::new(),
+                    parse_error: None,
+                })
+                .unwrap();
+            processed_jobs
+                .insert(ProcessedJobId { id: jid.into() })
+                .unwrap();
+        }
+        for (cid, jid) in [
+            ("c1", "del-1"),
+            ("c2", "del-2"),
+            ("c3", "keep-1"),
+            ("c4", ""),
+        ] {
+            manual_reviews
+                .insert(ManualReviewRecord {
+                    id: ManualReviewRecord::build_id("boss", cid),
+                    platform: "boss".into(),
+                    conversation_id: cid.into(),
+                    job_id: jid.into(),
+                    job_name: "岗位".into(),
+                    company_name: "公司".into(),
+                    reason: ManualReviewReason::RiskKeyword,
+                    detail: "需人工".into(),
+                    last_message: "hi".into(),
+                    created_at: 1,
+                    updated_at: 2,
+                    hit_count: 1,
+                })
+                .unwrap();
+            auto_reply_logs
+                .insert(AutoReplyLogRecord {
+                    id: AutoReplyLogRecord::build_id("boss", cid, 100),
+                    platform: "boss".into(),
+                    conversation_id: cid.into(),
+                    job_id: jid.into(),
+                    action: AutoReplyAction::Reply,
+                    sent_at: 100,
+                    chars: 12,
+                })
+                .unwrap();
+        }
+
+        // Delete del-1 & del-2 (plus an empty string that must NOT match unmapped records)
+        super::cascade_delete_in_child_stores(
+            &["del-1".into(), "del-2".into(), "".into()],
+            &chats,
+            &analyses,
+            &manual_reviews,
+            &auto_reply_logs,
+            &processed_jobs,
+        )
+        .unwrap();
+
+        let remaining_chats: Vec<String> = chats
+            .load_all()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.job_id)
+            .collect();
+        assert_eq!(remaining_chats, vec!["keep-1".to_string(), "".to_string()]);
+
+        let remaining_analyses: Vec<String> = analyses
+            .load_all()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.job_id)
+            .collect();
+        assert_eq!(remaining_analyses, vec!["keep-1".to_string()]);
+
+        let remaining_reviews: Vec<String> = manual_reviews
+            .load_all()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.job_id)
+            .collect();
+        assert_eq!(remaining_reviews, vec!["keep-1".to_string(), "".to_string()]);
+
+        let remaining_logs: Vec<String> = auto_reply_logs
+            .load_all()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.job_id)
+            .collect();
+        assert_eq!(remaining_logs, vec!["keep-1".to_string(), "".to_string()]);
+
+        let remaining_processed: Vec<String> = processed_jobs
+            .load_all()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(remaining_processed, vec!["keep-1".to_string()]);
+    }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct OverviewMetrics {
     pub total_jobs: usize,
     pub communicated_jobs: usize,
@@ -1042,7 +1384,7 @@ pub struct JobSearchOverview {
     pub high_match_score: u8,
 }
 
-/// `days` 为 0 表示只统计今日（自然日），其余表示最近 N 天
+/// `days` 为 0 表示全部时间（不限制周期，环比置零），其余表示最近精确 N 天
 #[tauri::command]
 pub fn job_search_overview(
     app_handle: tauri::AppHandle,
@@ -1070,6 +1412,8 @@ struct PeriodSnapshot<'a> {
     metrics: OverviewMetrics,
     jobs: Vec<&'a JobDetail>,
     messages: Vec<&'a ChatMessageRecord>,
+    signals: HashMap<String, SyncedJobSignal>,
+    effective_stages: HashMap<String, JobPipelineStage>,
 }
 
 fn is_interview_stage(stage: JobPipelineStage) -> bool {
@@ -1228,59 +1572,32 @@ fn compute_effective_stages(
         .collect()
 }
 
-/// 统计窗口取半开区间 [start, end)
-#[allow(clippy::too_many_arguments)]
-fn collect_period<'a>(
+fn signal_in_window(
+    signal: &SyncedJobSignal,
+    start: chrono::DateTime<Local>,
+    end: chrono::DateTime<Local>,
+) -> bool {
+    let start_millis = start.timestamp_millis();
+    let end_millis = end.timestamp_millis();
+    if let Some(ts) = signal.last_message_at.filter(|ts| *ts > 0) {
+        return ts >= start_millis && ts < end_millis;
+    }
+    parse_local_datetime(&signal.updated_at).is_some_and(|time| time >= start && time < end)
+}
+
+fn collect_all_time<'a>(
     jobs: &'a [JobDetail],
     messages: &'a [ChatMessageRecord],
     signals: &HashMap<String, SyncedJobSignal>,
-    effective_stages: &HashMap<String, JobPipelineStage>,
     high_match_ids: &HashSet<&str>,
     analyzed_ids: &HashSet<&str>,
-    start: chrono::DateTime<Local>,
-    end: chrono::DateTime<Local>,
 ) -> PeriodSnapshot<'a> {
-    let start_millis = start.timestamp_millis();
-    let end_millis = end.timestamp_millis();
-    let recent_message_job_ids: HashSet<&str> = messages
-        .iter()
-        .filter(|message| message.time >= start_millis && message.time < end_millis)
-        .map(|message| message.job_id.as_str())
-        .collect();
-    let recent_signal_job_ids: HashSet<&str> = signals
-        .iter()
-        .filter(|(_, signal)| {
-            signal
-                .last_message_at
-                .is_some_and(|ts| ts >= start_millis && ts < end_millis)
-        })
-        .map(|(job_id, _)| job_id.as_str())
-        .collect();
-
-    let selected_jobs: Vec<&JobDetail> = jobs
-        .iter()
-        .filter(|job| {
-            recent_message_job_ids.contains(job.id.as_str())
-                || recent_signal_job_ids.contains(job.id.as_str())
-                || job
-                    .resume_sent_at
-                    .as_deref()
-                    .into_iter()
-                    .chain([job.updated_at.as_str(), job.created_at.as_str()])
-                    .filter_map(parse_local_datetime)
-                    .any(|time| time >= start && time < end)
-        })
-        .collect();
-    let selected_job_ids: HashSet<&str> = selected_jobs.iter().map(|job| job.id.as_str()).collect();
+    let effective_stages = compute_effective_stages(jobs, messages, signals);
+    let selected_jobs: Vec<&JobDetail> = jobs.iter().collect();
     let selected_messages: Vec<&ChatMessageRecord> = messages
         .iter()
-        .filter(|message| {
-            selected_job_ids.contains(message.job_id.as_str())
-                && message.time >= start_millis
-                && message.time < end_millis
-        })
+        .filter(|message| !message.job_id.is_empty())
         .collect();
-
     let msg_job_ids: HashSet<&str> = selected_messages
         .iter()
         .map(|message| message.job_id.as_str())
@@ -1296,7 +1613,7 @@ fn collect_period<'a>(
     let mut interview_jobs = 0usize;
     for job in &selected_jobs {
         let signal = signals.get(job.id.as_str());
-        let is_interview = job_indicates_interview(job.id.as_str(), signals, effective_stages);
+        let is_interview = job_indicates_interview(job.id.as_str(), signals, &effective_stages);
         let is_replied = job.is_reply
             || received_msg_job_ids.contains(job.id.as_str())
             || signal_indicates_reply(signal)
@@ -1349,15 +1666,180 @@ fn collect_period<'a>(
         metrics,
         jobs: selected_jobs,
         messages: selected_messages,
+        signals: signals.clone(),
+        effective_stages,
     }
 }
 
+/// 统计窗口取严格半开区间 [start, end)，所有回复/约面/投递信号均限制在本窗口内，
+/// 防止当前周期新发生的回复或约面泄露进上期环比指标。
+#[allow(clippy::too_many_arguments)]
+fn collect_period<'a>(
+    jobs: &'a [JobDetail],
+    messages: &'a [ChatMessageRecord],
+    signals: &HashMap<String, SyncedJobSignal>,
+    any_received_msg_job_ids: &HashSet<&str>,
+    any_reply_signal_job_ids: &HashSet<&str>,
+    high_match_ids: &HashSet<&str>,
+    analyzed_ids: &HashSet<&str>,
+    start: chrono::DateTime<Local>,
+    end: chrono::DateTime<Local>,
+) -> PeriodSnapshot<'a> {
+    let start_millis = start.timestamp_millis();
+    let end_millis = end.timestamp_millis();
+    let period_signals: HashMap<String, SyncedJobSignal> = signals
+        .iter()
+        .filter(|(_, signal)| signal_in_window(signal, start, end))
+        .map(|(job_id, signal)| (job_id.clone(), signal.clone()))
+        .collect();
+    let recent_message_job_ids: HashSet<&str> = messages
+        .iter()
+        .filter(|message| message.time >= start_millis && message.time < end_millis)
+        .map(|message| message.job_id.as_str())
+        .collect();
+
+    let selected_jobs: Vec<&JobDetail> = jobs
+        .iter()
+        .filter(|job| {
+            recent_message_job_ids.contains(job.id.as_str())
+                || period_signals.contains_key(job.id.as_str())
+                || job
+                    .resume_sent_at
+                    .as_deref()
+                    .into_iter()
+                    .chain([job.updated_at.as_str(), job.created_at.as_str()])
+                    .filter_map(parse_local_datetime)
+                    .any(|time| time >= start && time < end)
+        })
+        .collect();
+    let selected_job_ids: HashSet<&str> = selected_jobs.iter().map(|job| job.id.as_str()).collect();
+    let selected_messages: Vec<&ChatMessageRecord> = messages
+        .iter()
+        .filter(|message| {
+            selected_job_ids.contains(message.job_id.as_str())
+                && message.time >= start_millis
+                && message.time < end_millis
+        })
+        .collect();
+    let period_messages_owned: Vec<ChatMessageRecord> =
+        selected_messages.iter().map(|m| (*m).clone()).collect();
+
+    let scoped_jobs: Vec<JobDetail> = selected_jobs
+        .iter()
+        .map(|job| {
+            let updated_in_window = parse_local_datetime(&job.updated_at)
+                .is_some_and(|time| time >= start && time < end);
+            let has_external_reply_evidence = any_received_msg_job_ids.contains(job.id.as_str())
+                || any_reply_signal_job_ids.contains(job.id.as_str());
+            let mut scoped = (*job).clone();
+            if !updated_in_window {
+                scoped.pipeline_stage = None;
+            }
+            if !updated_in_window || has_external_reply_evidence {
+                scoped.is_reply = false;
+            }
+            scoped
+        })
+        .collect();
+    let effective_stages =
+        compute_effective_stages(&scoped_jobs, &period_messages_owned, &period_signals);
+
+    let msg_job_ids: HashSet<&str> = selected_messages
+        .iter()
+        .map(|message| message.job_id.as_str())
+        .collect();
+    let received_msg_job_ids: HashSet<&str> = selected_messages
+        .iter()
+        .filter(|message| message.received)
+        .map(|message| message.job_id.as_str())
+        .collect();
+
+    let mut communicated_jobs = 0usize;
+    let mut replied_jobs = 0usize;
+    let mut interview_jobs = 0usize;
+    let mut resume_sent_jobs = 0usize;
+    for (job, scoped) in selected_jobs.iter().zip(scoped_jobs.iter()) {
+        let signal = period_signals.get(job.id.as_str());
+        let is_interview =
+            job_indicates_interview(job.id.as_str(), &period_signals, &effective_stages);
+        let is_replied = scoped.is_reply
+            || received_msg_job_ids.contains(job.id.as_str())
+            || signal_indicates_reply(signal)
+            || is_interview;
+        let is_communicated = is_replied
+            || msg_job_ids.contains(job.id.as_str())
+            || signal_indicates_communication(signal);
+
+        if is_communicated {
+            communicated_jobs += 1;
+        }
+        if is_replied {
+            replied_jobs += 1;
+        }
+        if is_interview {
+            interview_jobs += 1;
+        }
+        if job.is_send_resume {
+            let sent_in_window = match job.resume_sent_at.as_deref().and_then(parse_local_datetime)
+            {
+                Some(ts) => ts >= start && ts < end,
+                None => [job.updated_at.as_str(), job.created_at.as_str()]
+                    .into_iter()
+                    .filter_map(parse_local_datetime)
+                    .any(|time| time >= start && time < end),
+            };
+            if sent_in_window {
+                resume_sent_jobs += 1;
+            }
+        }
+    }
+
+    let metrics = OverviewMetrics {
+        total_jobs: selected_jobs.len(),
+        communicated_jobs,
+        replied_jobs,
+        reply_rate: if communicated_jobs == 0 {
+            0.0
+        } else {
+            replied_jobs as f64 * 100.0 / communicated_jobs as f64
+        },
+        interview_jobs,
+        interview_rate: if communicated_jobs == 0 {
+            0.0
+        } else {
+            interview_jobs as f64 * 100.0 / communicated_jobs as f64
+        },
+        resume_sent_jobs,
+        high_match_jobs: selected_jobs
+            .iter()
+            .filter(|job| high_match_ids.contains(job.id.as_str()))
+            .count(),
+        analyzed_jobs: selected_jobs
+            .iter()
+            .filter(|job| analyzed_ids.contains(job.id.as_str()))
+            .count(),
+    };
+
+    PeriodSnapshot {
+        metrics,
+        jobs: selected_jobs,
+        messages: selected_messages,
+        signals: period_signals,
+        effective_stages,
+    }
+}
+
+fn start_of_local_date(
+    date: NaiveDate,
+    fallback: chrono::DateTime<Local>,
+) -> chrono::DateTime<Local> {
+    date.and_hms_opt(0, 0, 0)
+        .and_then(|naive| Local.from_local_datetime(&naive).earliest())
+        .unwrap_or(fallback)
+}
+
 fn start_of_day(moment: chrono::DateTime<Local>) -> chrono::DateTime<Local> {
-    moment
-        .date_naive()
-        .and_hms_opt(0, 0, 0)
-        .and_then(|naive| Local.from_local_datetime(&naive).single())
-        .unwrap_or(moment)
+    start_of_local_date(moment.date_naive(), moment)
 }
 
 /// 岗位来源平台展示名，与岗位管理页的判定保持一致
@@ -1621,17 +2103,6 @@ fn build_job_search_overview_from(
     high_match_score: u8,
     now: chrono::DateTime<Local>,
 ) -> JobSearchOverview {
-    let today_start = start_of_day(now);
-    // 统计窗口右端固定到今天结束，days = 0 时只覆盖今天
-    let end = today_start + Duration::days(1);
-    let start = if days == 0 {
-        today_start
-    } else {
-        now - Duration::days(i64::from(days))
-    };
-    let span = end - start;
-    let effective_stages = compute_effective_stages(jobs, messages, signals);
-
     let high_match_ids: HashSet<&str> = analyses
         .iter()
         .filter(|analysis| analysis.match_score >= high_match_score)
@@ -1642,32 +2113,71 @@ fn build_job_search_overview_from(
         .map(|analysis| analysis.job_id.as_str())
         .collect();
 
-    let current = collect_period(
-        jobs,
-        messages,
-        signals,
-        &effective_stages,
-        &high_match_ids,
-        &analyzed_ids,
-        start,
-        end,
-    );
-    let previous = collect_period(
-        jobs,
-        messages,
-        signals,
-        &effective_stages,
-        &high_match_ids,
-        &analyzed_ids,
-        start - span,
-        start,
-    );
+    let (current, previous_metrics, active_window_ms) = if days == 0 {
+        let all_time = collect_all_time(jobs, messages, signals, &high_match_ids, &analyzed_ids);
+        (all_time, OverviewMetrics::default(), None)
+    } else {
+        let today = now.date_naive();
+        let today_start = start_of_day(now);
+        let window_end = start_of_local_date(
+            today + Duration::days(1),
+            today_start + Duration::days(1),
+        );
+        let window_start = start_of_local_date(
+            today + Duration::days(1) - Duration::days(i64::from(days)),
+            window_end - Duration::days(i64::from(days)),
+        );
+        let prev_start = start_of_local_date(
+            today + Duration::days(1) - Duration::days(i64::from(days) * 2),
+            window_start - Duration::days(i64::from(days)),
+        );
+
+        let any_received_msg_job_ids: HashSet<&str> = messages
+            .iter()
+            .filter(|message| message.received && !message.job_id.is_empty())
+            .map(|message| message.job_id.as_str())
+            .collect();
+        let any_reply_signal_job_ids: HashSet<&str> = signals
+            .iter()
+            .filter(|(_, signal)| signal_indicates_reply(Some(signal)))
+            .map(|(job_id, _)| job_id.as_str())
+            .collect();
+
+        let current = collect_period(
+            jobs,
+            messages,
+            signals,
+            &any_received_msg_job_ids,
+            &any_reply_signal_job_ids,
+            &high_match_ids,
+            &analyzed_ids,
+            window_start,
+            window_end,
+        );
+        let previous = collect_period(
+            jobs,
+            messages,
+            signals,
+            &any_received_msg_job_ids,
+            &any_reply_signal_job_ids,
+            &high_match_ids,
+            &analyzed_ids,
+            prev_start,
+            window_start,
+        );
+        (
+            current,
+            previous.metrics,
+            Some((window_start.timestamp_millis(), window_end.timestamp_millis())),
+        )
+    };
+
     let source_distribution = build_source_distribution(&current.jobs);
     let profile_attribution = build_attribution(
         &current.jobs,
         &current.messages,
-        signals,
-        &effective_stages,
+        &current.signals,
+        &current.effective_stages,
         |job| {
             job.profile_name
                 .as_deref()
@@ -1680,15 +2190,15 @@ fn build_job_search_overview_from(
     let platform_attribution = build_attribution(
         &current.jobs,
         &current.messages,
-        signals,
-        &effective_stages,
+        &current.signals,
+        &current.effective_stages,
         |job| platform_label(job).to_string(),
     );
     let query_attribution = build_attribution(
         &current.jobs,
         &current.messages,
-        signals,
-        &effective_stages,
+        &current.signals,
+        &current.effective_stages,
         |job| {
             job.search_query
                 .as_deref()
@@ -1701,15 +2211,15 @@ fn build_job_search_overview_from(
     let greet_mode_attribution = build_attribution(
         &current.jobs,
         &current.messages,
-        signals,
-        &effective_stages,
+        &current.signals,
+        &current.effective_stages,
         |job| greet_mode_display_label(job.greet_mode.as_deref()),
     );
     let mut salary_band_attribution = build_attribution(
         &current.jobs,
         &current.messages,
-        signals,
-        &effective_stages,
+        &current.signals,
+        &current.effective_stages,
         |job| salary_band_label(&job.salary).to_string(),
     );
     salary_band_attribution.sort_by_key(|row| {
@@ -1724,8 +2234,8 @@ fn build_job_search_overview_from(
         &greet_mode_attribution,
     );
 
-    // 趋势图独立于统计窗口取全量数据，保证「今日」视图仍能看到走势
-    let trend_days = days.clamp(7, 30);
+    // 趋势图独立于统计窗口取全量数据，「全部」视图默认展示近 30 天走势
+    let trend_days = if days == 0 { 30 } else { days.clamp(7, 30) };
     let mut jobs_by_date: HashMap<NaiveDate, usize> = HashMap::new();
     let mut resume_sent_by_date: HashMap<NaiveDate, usize> = HashMap::new();
     let mut high_match_by_date: HashMap<NaiveDate, usize> = HashMap::new();
@@ -1835,9 +2345,7 @@ fn build_job_search_overview_from(
         })
         .collect();
 
-    let start_millis = start.timestamp_millis();
-    let end_millis = end.timestamp_millis();
-    for (job_id, signal) in signals {
+    for (job_id, signal) in &current.signals {
         let Some(job) = job_map.get(job_id.as_str()) else {
             continue;
         };
@@ -1849,10 +2357,10 @@ fn build_job_search_overview_from(
         else {
             continue;
         };
-        let Some(sig_ts) = signal
-            .last_message_at
-            .filter(|ts| *ts >= start_millis && *ts < end_millis)
-        else {
+        let Some(sig_ts) = signal.last_message_at.filter(|ts| match active_window_ms {
+            Some((start_millis, end_millis)) => *ts >= start_millis && *ts < end_millis,
+            None => *ts > 0,
+        }) else {
             continue;
         };
         let sig_received = signal
@@ -1896,7 +2404,7 @@ fn build_job_search_overview_from(
     JobSearchOverview {
         days,
         metrics: current.metrics,
-        previous_metrics: previous.metrics,
+        previous_metrics,
         daily_activity,
         source_distribution,
         active_conversations,
@@ -1926,11 +2434,43 @@ pub fn job_update(id: String, mut job: JobDetail) -> CommandResult<()> {
     }
 }
 
+fn cascade_delete_job_children(ids: &[String]) {
+    if ids.is_empty() {
+        return;
+    }
+    let _ = sync_state_dao::remove_signals(ids);
+    let _ = chat_message_dao::delete_by_job_ids(ids);
+    let _ = analysis_dao::delete_by_job_ids(ids);
+    let _ = manual_review_dao::delete_by_job_ids(ids);
+    let _ = auto_reply_log_dao::delete_by_job_ids(ids);
+    let _ = processed_job_dao::delete_by_job_ids(ids);
+}
+
+#[cfg(test)]
+fn cascade_delete_in_child_stores(
+    ids: &[String],
+    chats: &crate::dao::store::JsonStore<ChatMessageRecord>,
+    analyses: &crate::dao::store::JsonStore<InterviewJobAnalysis>,
+    manual_reviews: &crate::dao::store::JsonStore<crate::dao::model::ManualReviewRecord>,
+    auto_reply_logs: &crate::dao::store::JsonStore<crate::dao::model::AutoReplyLogRecord>,
+    processed_jobs: &crate::dao::store::JsonStore<processed_job_dao::ProcessedJobId>,
+) -> anyhow::Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    chat_message_dao::delete_by_job_ids_in(chats, ids)?;
+    analysis_dao::delete_by_job_ids_in(analyses, ids)?;
+    manual_review_dao::delete_by_job_ids_in(manual_reviews, ids)?;
+    auto_reply_log_dao::delete_by_job_ids_in(auto_reply_logs, ids)?;
+    processed_job_dao::delete_by_job_ids_in(processed_jobs, ids)?;
+    Ok(())
+}
+
 #[tauri::command]
 pub fn job_delete(id: String) -> CommandResult<()> {
     match job_detail_dao::delete(&id) {
         Ok(true) => {
-            let _ = sync_state_dao::remove_signals(&[id]);
+            cascade_delete_job_children(&[id]);
             CommandResult::ok(())
         }
         Ok(false) => CommandResult::err(format!("岗位不存在: {}", id)),
@@ -1942,7 +2482,7 @@ pub fn job_delete(id: String) -> CommandResult<()> {
 pub fn job_batch_delete(ids: Vec<String>) -> CommandResult<usize> {
     match job_detail_dao::delete_many(&ids) {
         Ok(removed) => {
-            let _ = sync_state_dao::remove_signals(&ids);
+            cascade_delete_job_children(&ids);
             CommandResult::ok(removed)
         }
         Err(e) => CommandResult::err(e.to_string()),
@@ -2211,33 +2751,41 @@ pub fn chat_messages_by_job(job_id: String) -> CommandResult<Vec<ChatMessageReco
     }
 }
 
-#[derive(Deserialize)]
-struct LlmAnalysisOutput {
-    fit_summary: String,
-    match_score: u8,
-    strengths: Vec<String>,
-    risks: Vec<String>,
-    skill_matrix: Vec<crate::dao::model::SkillEvidence>,
-    likely_questions: Vec<crate::dao::model::InterviewQuestion>,
-    questions_to_ask_interviewer: Vec<String>,
-}
+/// 按岗位绑定的 `profile_id` 解析对应的简历与沟通背景配置；
+/// 仅当 `profile_id` 为空或在方案列表中找不到时，回落到默认方案。
+pub(crate) fn resolve_job_profile_configs<'a>(
+    job: &JobDetail,
+    app_config: &'a config::AppRuntimeConfig,
+) -> (&'a config::ResumeConfig, &'a config::ReplayConfig) {
+    if let Some(profile_id) = job
+        .profile_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        if app_config
+            .active_job_profile
+            .as_ref()
+            .is_some_and(|active| active.id == profile_id)
+        {
+            return (&app_config.resume_config, &app_config.replay_config);
+        }
+        if let Some(profile) = app_config
+            .job_profiles
+            .iter()
+            .find(|profile| profile.id == profile_id)
+        {
+            return (&profile.resume_config, &profile.replay_config);
+        }
+    }
 
-fn build_analysis_prompt(job: &JobDetail) -> String {
-    // 抓下来的 JD 混着反爬注入的样式代码和噪声词，原样喂进去既占额度又干扰判断，
-    // 统一走 job_description 这个出口洗一遍
-    let detail = crate::job_description::clean_text(&job.detail, &job.platform);
-    // 只填岗位骨架；resume_context / background_context / chat_context 这些
-    // 业务变量留给后续的模板渲染，两层的替换时机不同不能混做
-    crate::agent::prompts::compose(
-        &crate::agent::prompts::with_shared(crate::agent::prompts::JOB_ANALYSIS),
-        &[
-            ("JOB_TITLE", &job.title),
-            ("JOB_COMPANY", &job.company_name),
-            ("JOB_SALARY", &job.salary),
-            ("JOB_LOCATION", job.location.as_deref().unwrap_or("-")),
-            ("JOB_DETAIL", &detail),
-        ],
-    )
+    if app_config.active_job_profile.is_none() {
+        if let Ok(default_profile) = app_config.job_profile(None) {
+            return (&default_profile.resume_config, &default_profile.replay_config);
+        }
+    }
+
+    (&app_config.resume_config, &app_config.replay_config)
 }
 
 fn format_chat_context(messages: &[ChatMessageRecord]) -> String {
@@ -2358,16 +2906,9 @@ pub async fn analyze_job(
     app_config: &config::AppRuntimeConfig,
 ) -> anyhow::Result<InterviewJobAnalysis> {
     let job_id = job.id.clone();
-    let resume_context = app_config
-        .resume_config
-        .resume_content
-        .clone()
-        .unwrap_or_default();
-    let background_context = app_config
-        .replay_config
-        .background_context
-        .clone()
-        .unwrap_or_default();
+    let (resume_config, replay_config) = resolve_job_profile_configs(job, app_config);
+    let resume_context = resume_config.resume_content.clone().unwrap_or_default();
+    let background_context = replay_config.background_context.clone().unwrap_or_default();
     let chat_messages = match chat_message_dao::find_by_job_id(&job_id) {
         Ok(mut messages) => {
             messages.sort_by_key(|message| message.time);
@@ -2377,53 +2918,35 @@ pub async fn analyze_job(
     };
     let chat_context = format_chat_context(&chat_messages);
 
-    let prompt_template = build_analysis_prompt(job);
-    let params = serde_json::json!({
-        "resume_context": resume_context,
-        "background_context": background_context,
-        "chat_context": chat_context,
-    });
-    // 与其他所有模型用途一样走统一的 Agent 循环：流式采集、重试降级、输出净化
-    let task = crate::agent::tasks::TemplateTask::new("岗位面试分析", &prompt_template, params);
-    let raw = match crate::agent::run(&task, app_config).await {
-        Ok(outcome) => outcome.output,
+    // 走专用 JobAnalysisTask：单趟替换外部文本避免 `{{var}}` 炸渲染，
+    // 内置 `extract_json` + `#[serde(default)]` + Agent 2 轮自动返工自愈。
+    let task = crate::agent::tasks::JobAnalysisTask::new(
+        job,
+        &resume_context,
+        &background_context,
+        &chat_context,
+    );
+    let outcome = match crate::agent::run(&task, app_config).await {
+        Ok(outcome) => outcome,
         Err(e) => anyhow::bail!("生成分析失败: {}", e),
     };
     let analyzed_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-
-    let analysis = match serde_json::from_str::<LlmAnalysisOutput>(&raw) {
-        Ok(output) => InterviewJobAnalysis {
-            job_id: job_id.clone(),
-            analyzed_at,
-            fit_summary: output.fit_summary,
-            match_score: output.match_score,
-            strengths: output.strengths,
-            risks: output.risks,
-            skill_matrix: output.skill_matrix,
-            likely_questions: output.likely_questions,
-            questions_to_ask_interviewer: output.questions_to_ask_interviewer,
-            search_summary: String::new(),
-            search_sources: vec![],
-            chat_context,
-            raw_response: raw,
-            parse_error: None,
-        },
-        Err(e) => InterviewJobAnalysis {
-            job_id: job_id.clone(),
-            analyzed_at,
-            fit_summary: String::new(),
-            match_score: 0,
-            strengths: vec![],
-            risks: vec![],
-            skill_matrix: vec![],
-            likely_questions: vec![],
-            questions_to_ask_interviewer: vec![],
-            search_summary: String::new(),
-            search_sources: vec![],
-            chat_context,
-            raw_response: raw,
-            parse_error: Some(e.to_string()),
-        },
+    let output = outcome.output;
+    let analysis = InterviewJobAnalysis {
+        job_id: job_id.clone(),
+        analyzed_at,
+        fit_summary: output.fit_summary,
+        match_score: output.match_score,
+        strengths: output.strengths,
+        risks: output.risks,
+        skill_matrix: output.skill_matrix,
+        likely_questions: output.likely_questions,
+        questions_to_ask_interviewer: output.questions_to_ask_interviewer,
+        search_summary: String::new(),
+        search_sources: vec![],
+        chat_context,
+        raw_response: outcome.raw,
+        parse_error: None,
     };
 
     let save_result = match analysis_dao::get_by_job_id(&job_id) {
@@ -2541,8 +3064,8 @@ pub async fn draft_followup_message(
         .chars()
         .take(1_500)
         .collect();
-    let resume_summary: String = app_config
-        .resume_config
+    let (resume_config, _) = resolve_job_profile_configs(&job, &app_config);
+    let resume_summary: String = resume_config
         .resume_content
         .as_deref()
         .map(str::trim)
@@ -2552,40 +3075,17 @@ pub async fn draft_followup_message(
         .collect();
     let (style_label, style_instruction) = followup_style_instruction(&style);
 
-    let prompt_template = r#"你是一名正在与招聘方沟通的求职者。请基于以下上下文，起草一条可直接发送的中文跟进消息。
-
-【写作要求】
-1. 目标风格：{{style_label}} —— {{style_instruction}}
-2. 篇幅严格控制在 2~3 句话（约 50~120 字），自然克制，避免客套堆砌或刷屏式问候。
-3. 只输出纯文本正文，不要加引号、不要 Markdown、不要标题或解释，不要出现“XX”“X年”等占位符。
-4. 绝不编造简历中没有的事实；如信息不足请采用自然稳妥的表述。
-
-【岗位信息】
-公司：{{company_name}}
-职位：{{job_title}}
-薪资：{{salary}}
-面试时间：{{interview_at}}
-JD 摘要：{{job_detail}}
-
-【候选人简历摘要】
-{{resume_summary}}
-
-【近期沟通记录】
-{{chat_context}}"#;
-
-    let params = serde_json::json!({
-        "style_label": style_label,
-        "style_instruction": style_instruction,
-        "company_name": job.company_name,
-        "job_title": job.title,
-        "salary": job.salary,
-        "interview_at": job.interview_at.as_deref().unwrap_or(""),
-        "job_detail": cleaned_jd,
-        "resume_summary": resume_summary,
-        "chat_context": chat_context,
-    });
-
-    let task = crate::agent::tasks::TemplateTask::new("生成跟进草稿", prompt_template, params);
+    let task = crate::agent::tasks::FollowupDraftTask {
+        style_label,
+        style_instruction,
+        company_name: &job.company_name,
+        job_title: &job.title,
+        salary: &job.salary,
+        interview_at: job.interview_at.as_deref().unwrap_or(""),
+        job_detail: &cleaned_jd,
+        resume_summary: &resume_summary,
+        chat_context: &chat_context,
+    };
     match crate::agent::run(&task, &app_config).await {
         Ok(outcome) => {
             let draft = outcome.output.trim().to_string();

@@ -217,35 +217,43 @@ pub struct SearchSource {
 }
 
 /// 技能要求与简历证据映射
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct SkillEvidence {
     /// JD中的技能要求
+    #[serde(default)]
     pub requirement: String,
 
     /// 简历中的相关经历或证据
+    #[serde(default)]
     pub resume_evidence: String,
 
     /// 能力差距分析
+    #[serde(default)]
     pub gap: String,
 
     /// 面试前补强建议
+    #[serde(default)]
     pub prep_action: String,
 }
 
 /// 面试问题预测
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct InterviewQuestion {
     /// 问题类别
     /// 如：技术、项目经历、行为面试、系统设计等
+    #[serde(default)]
     pub category: String,
 
     /// 面试问题
+    #[serde(default)]
     pub question: String,
 
     /// 面试官提问意图
+    #[serde(default)]
     pub why: String,
 
     /// 建议回答框架
+    #[serde(default)]
     pub answer_outline: String,
 }
 

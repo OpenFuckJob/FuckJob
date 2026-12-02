@@ -19,7 +19,7 @@ use crate::{
         common::ChatMessage,
         conversation::{
             self, choose_route, gate, reconcile, ConversationActions, ConversationContext,
-            GateVerdict, ReplyAction, ReplyLimits, ReplyRoute, ResumeState,
+            GateVerdict, ProactiveResumeOutcome, ReplyAction, ReplyLimits, ReplyRoute, ResumeState,
         },
         liepin::{
             handler::{
@@ -28,7 +28,10 @@ use crate::{
             },
             LIEPIN_USER_HOME_URL,
         },
-        reply_effects::{hold_for_review, record_auto_send, release_if_handled, wait_before_reply},
+        reply_effects::{
+            hold_for_review, incoming_reply_notification_event, record_auto_send,
+            release_if_handled, wait_before_reply,
+        },
         run_flow::{is_job_task_stop_requested, PlatformKind},
     },
 };
@@ -224,11 +227,8 @@ async fn handle_conversation(
             Some(job) => format!("猎聘 · {}（{}）", job.title, job.company_name),
             None => format!("猎聘 · {name}"),
         };
-        crate::notification::notify_current(
-            crate::notification::NotificationEvent::HrReply,
-            title,
-            reply_text,
-        );
+        let event = incoming_reply_notification_event(&reply_text);
+        crate::notification::notify_current(event, title, reply_text);
     }
     if from_api {
         let key = chat_message_dao::ConversationKey {
@@ -328,12 +328,7 @@ async fn handle_conversation(
                 &conversation_config, &context,
             ).await?;
             if !resume_delivered { return Ok(()); }
-            if let Some(job) = context.job.as_ref() {
-                let mut sent = job.clone();
-                sent.is_send_resume = true;
-                sent.resume_sent_at = Some(chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string());
-                let _ = job_detail_dao::update(&sent.id.clone(), sent);
-            }
+            mark_resume_sent(context.job.as_ref());
             record_auto_send(PLATFORM, &contact.imid, job_id_of(&context), AutoReplyAction::Resume, 0);
             context.resume_state = ResumeState::Unavailable;
             context.messages.push(crate::rpa::common::ChatMessage {
@@ -439,19 +434,25 @@ async fn handle_conversation(
         }
     };
 
-    if !resume_delivered && crate::rpa::resume_delivery::claims_delivery(&text) {
-        hold_for_review(PLATFORM, &contact.imid, conversation::review_draft(context.job.as_ref(), &context.messages),
-            ManualReviewReason::ResumeDelivery, "回复包含简历已发送，但本次投递尚未确认".into());
-        return Ok(());
-    }
+    let claims_delivery = crate::rpa::resume_delivery::claims_delivery(&text);
 
     if limits.dry_run {
-        logger::info(format!(
-            "猎聘演练模式：本应{}（正文 {} 字），理由：{}",
-            label,
-            text.chars().count(),
-            decision.reason
-        ))?;
+        if action == ReplyAction::ReplyAndSendResume && !resume_delivered {
+            logger::info(format!(
+                "猎聘演练模式：将主动投递附件简历并发送 {} 字回复，理由：{}",
+                text.chars().count(),
+                decision.reason
+            ))?;
+        } else if !resume_delivered && claims_delivery {
+            logger::info("猎聘演练模式：回复包含简历已发送表述但本次未投递简历，正式运行时将转人工处理")?;
+        } else {
+            logger::info(format!(
+                "猎聘演练模式：本应{}（正文 {} 字），理由：{}",
+                label,
+                text.chars().count(),
+                decision.reason
+            ))?;
+        }
         return Ok(());
     }
 
@@ -462,6 +463,63 @@ async fn handle_conversation(
 
     // 先提交并确认简历，之后才可发送“简历已发送”这类正文；投递未确认时
     // 不发文字，以免把“尝试投递”误报成“已发送”。
+    match conversation::execute_proactive_resume_step(
+        action,
+        resume_delivered,
+        claims_delivery,
+        || {
+            crate::rpa::resume_delivery::deliver_proactive(
+                page,
+                PLATFORM,
+                conversation_config
+                    .resume_config
+                    .liepin_attachment_resume_name
+                    .as_deref(),
+                &conversation_config,
+                &context,
+            )
+        },
+    )
+    .await?
+    {
+        ProactiveResumeOutcome::Proceed {
+            resume_delivered_now,
+        } => {
+            if resume_delivered_now {
+                mark_resume_sent(context.job.as_ref());
+                record_auto_send(
+                    PLATFORM,
+                    &contact.imid,
+                    job_id_of(&context),
+                    AutoReplyAction::Resume,
+                    0,
+                );
+                context.resume_state = ResumeState::Unavailable;
+            }
+        }
+        ProactiveResumeOutcome::HoldForReview {
+            reason,
+            already_held,
+        } => {
+            logger::warning(&reason)?;
+            let has_pending_resume_review = already_held
+                && crate::dao::manual_review_dao::get(PLATFORM, &contact.imid)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|held| held.reason == ManualReviewReason::ResumeDelivery);
+            if !has_pending_resume_review {
+                hold_for_review(
+                    PLATFORM,
+                    &contact.imid,
+                    conversation::review_draft(context.job.as_ref(), &context.messages),
+                    ManualReviewReason::ResumeDelivery,
+                    reason,
+                );
+            }
+            return Ok(());
+        }
+    }
+
     // 正文含求职者隐私，日志只留字数和理由
     match actions.send_text(page, &text) {
         Ok(true) => {
@@ -486,6 +544,19 @@ async fn handle_conversation(
     }
 
     Ok(())
+}
+
+fn mark_resume_sent(job: Option<&JobDetail>) {
+    if let Some(job) = job {
+        let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let mut sent = job.clone();
+        sent.is_send_resume = true;
+        sent.resume_sent_at = Some(now.clone());
+        sent.updated_at = now;
+        if let Err(error) = job_detail_dao::update(&sent.id.clone(), sent) {
+            let _ = logger::warning(format!("更新猎聘简历投递状态失败: {error}"));
+        }
+    }
 }
 
 /// 会话的岗位归属。猎聘经常映射不到岗位，流水里留空即可——

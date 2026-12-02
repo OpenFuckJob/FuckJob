@@ -161,12 +161,34 @@ pub fn upsert_incremental(
 }
 
 pub fn delete_by_job_id(job_id: &str) -> Result<bool> {
-    store().transaction(|all| {
+    if job_id.is_empty() {
+        return Ok(false);
+    }
+    Ok(delete_by_job_ids(&[job_id.to_string()])? > 0)
+}
+
+pub(crate) fn delete_by_job_ids_in(
+    store: &JsonStore<ChatMessageRecord>,
+    job_ids: &[String],
+) -> Result<usize> {
+    let id_set: std::collections::HashSet<&str> = job_ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| !id.is_empty())
+        .collect();
+    if id_set.is_empty() {
+        return Ok(0);
+    }
+    store.transaction(|all| {
         let original_len = all.len();
-        all.retain(|message| message.job_id != job_id);
-        let changed = all.len() < original_len;
-        Ok((changed, changed))
+        all.retain(|message| !id_set.contains(message.job_id.as_str()));
+        let removed = original_len.saturating_sub(all.len());
+        Ok((removed, removed > 0))
     })
+}
+
+pub fn delete_by_job_ids(job_ids: &[String]) -> Result<usize> {
+    delete_by_job_ids_in(store(), job_ids)
 }
 
 pub fn batch_insert_new(items: Vec<ChatMessageRecord>) -> Result<usize> {

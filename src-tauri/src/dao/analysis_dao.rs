@@ -44,6 +44,34 @@ pub fn delete(job_id: &str) -> Result<bool> {
     Ok(changed)
 }
 
+pub(crate) fn delete_by_job_ids_in(
+    store: &JsonStore<InterviewJobAnalysis>,
+    job_ids: &[String],
+) -> Result<usize> {
+    let id_set: std::collections::HashSet<&str> = job_ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| !id.is_empty())
+        .collect();
+    if id_set.is_empty() {
+        return Ok(0);
+    }
+    store.transaction(|all| {
+        let original_len = all.len();
+        all.retain(|analysis| !id_set.contains(analysis.job_id.as_str()));
+        let removed = original_len.saturating_sub(all.len());
+        Ok((removed, removed > 0))
+    })
+}
+
+pub fn delete_by_job_ids(job_ids: &[String]) -> Result<usize> {
+    let removed = delete_by_job_ids_in(store(), job_ids)?;
+    if removed > 0 {
+        super::notify_job_data_changed();
+    }
+    Ok(removed)
+}
+
 pub fn batch_upsert<F>(items: Vec<InterviewJobAnalysis>, should_update: F) -> Result<BatchResult>
 where
     F: Fn(&InterviewJobAnalysis, &InterviewJobAnalysis) -> bool,

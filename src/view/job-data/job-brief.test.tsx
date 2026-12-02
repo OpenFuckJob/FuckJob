@@ -170,4 +170,114 @@ describe("JobBrief", () => {
     );
     expect(onJobUpdated).toHaveBeenCalled();
   });
+
+  it("在 600ms 防抖窗口内切换岗位时，会立即 flush 上一个岗位的未保存笔记、面试时间与阶段", async () => {
+    vi.mocked(invoke).mockClear();
+    const onJobUpdated = vi.fn();
+    vi.mocked(invoke).mockImplementation(async (command) =>
+      command === "job_update"
+        ? { success: true, data: null, error: null }
+        : { success: true, data: described(), error: null },
+    );
+
+    const jobA: JobDetail = {
+      ...baseJob,
+      id: "boss:job-a",
+      title: "高级前端工程师",
+      company_name: "甲公司",
+      pipeline_stage: "replied",
+      interview_at: null,
+      notes: "旧笔记",
+    };
+    const jobB: JobDetail = {
+      ...baseJob,
+      id: "boss:job-b",
+      title: "全栈架构师",
+      company_name: "乙公司",
+      pipeline_stage: "applied",
+      interview_at: "2026-12-09 10:00 终面",
+      notes: "乙公司既有笔记",
+    };
+
+    const { rerender } = render(<JobBrief job={jobA} onJobUpdated={onJobUpdated} />);
+
+    // 在 600ms 防抖自动保存触发前修改 jobA 的阶段、面试时间与笔记
+    const stageCombobox = screen.getByRole("combobox");
+    fireEvent.mouseDown(stageCombobox);
+    fireEvent.click(await screen.findByText("已约面"));
+
+    fireEvent.change(
+      screen.getByPlaceholderText("例如：本周四 14:30 一面（腾讯会议）"),
+      { target: { value: "明天 14:30 技术一面" } },
+    );
+    fireEvent.change(
+      screen.getByPlaceholderText("记录一面/二面复盘、面试官关注点、薪资期望或薪资包对比..."),
+      { target: { value: "一定要保存的甲公司面试复盘" } },
+    );
+
+    // 尚未超过 600ms，不应当已触发自动保存
+    expect(invoke).not.toHaveBeenCalledWith("job_update", expect.anything());
+
+    // 立即切换到 jobB（模拟通过 ⌘K 或顶部倒计时条切换抽屉岗位）
+    rerender(<JobBrief job={jobB} onJobUpdated={onJobUpdated} />);
+
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith(
+        "job_update",
+        expect.objectContaining({
+          id: "boss:job-a",
+          job: expect.objectContaining({
+            id: "boss:job-a",
+            pipeline_stage: "interview_scheduled",
+            interview_at: "明天 14:30 技术一面",
+            notes: "一定要保存的甲公司面试复盘",
+          }),
+        }),
+      ),
+    );
+    expect(onJobUpdated).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: "boss:job-a",
+        pipeline_stage: "interview_scheduled",
+        interview_at: "明天 14:30 技术一面",
+        notes: "一定要保存的甲公司面试复盘",
+      }),
+    );
+
+    // 切换后页面正确展示 jobB 的字段，不会被 jobA 草稿污染
+    expect(
+      screen.getByPlaceholderText("记录一面/二面复盘、面试官关注点、薪资期望或薪资包对比..."),
+    ).toHaveValue("乙公司既有笔记");
+  });
+
+  it("在 600ms 防抖窗口内卸载组件时，会立即 flush 未保存的 CRM 编辑", async () => {
+    vi.mocked(invoke).mockClear();
+    vi.mocked(invoke).mockImplementation(async (command) =>
+      command === "job_update"
+        ? { success: true, data: null, error: null }
+        : { success: true, data: described(), error: null },
+    );
+
+    const { unmount } = render(<JobBrief job={baseJob} />);
+
+    fireEvent.change(
+      screen.getByPlaceholderText("记录一面/二面复盘、面试官关注点、薪资期望或薪资包对比..."),
+      { target: { value: "按 Esc 关闭抽屉前刚写完的笔记" } },
+    );
+    expect(invoke).not.toHaveBeenCalledWith("job_update", expect.anything());
+
+    unmount();
+
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith(
+        "job_update",
+        expect.objectContaining({
+          id: baseJob.id,
+          job: expect.objectContaining({
+            notes: "按 Esc 关闭抽屉前刚写完的笔记",
+          }),
+        }),
+      ),
+    );
+  });
 });

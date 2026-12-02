@@ -1,6 +1,9 @@
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    OnceLock,
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        OnceLock,
+    },
+    time::{Duration, Instant},
 };
 
 use chrono::Local;
@@ -13,10 +16,51 @@ use tauri::{
 pub const TRAY_ID: &str = "offerflow-tray";
 
 static QUITTING: AtomicBool = AtomicBool::new(false);
+static SHUTDOWN_STARTED: AtomicBool = AtomicBool::new(false);
 static TRAY_STATUS_ITEM: OnceLock<MenuItem<Wry>> = OnceLock::new();
 
 pub fn is_quitting() -> bool {
     QUITTING.load(Ordering::SeqCst)
+}
+
+fn wait_for_browser_leases_drain(
+    timeout: Duration,
+    poll_interval: Duration,
+    mut active_leases: impl FnMut() -> usize,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if active_leases() == 0 {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        std::thread::sleep(poll_interval.min(deadline - now));
+    }
+}
+
+/// 应用真正退出（托盘退出、`Cmd+Q` 或未启用关闭到托盘时关闭窗口）的统一收尾。
+/// 先通知全部任务停止，短暂等待浏览器租约归零，再关闭/强制回收托管 Chrome，防止孤儿进程。
+pub fn prepare_app_exit() {
+    QUITTING.store(true, Ordering::SeqCst);
+    if SHUTDOWN_STARTED
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let _ = crate::task::JOB_TASK_MANAGER.stop_all();
+    let drained = wait_for_browser_leases_drain(
+        Duration::from_millis(1500),
+        Duration::from_millis(100),
+        crate::browser::active_browser_leases,
+    );
+    if drained {
+        let _ = crate::browser::close_browser_session();
+    }
+    let _ = crate::browser::force_close_browser_session();
 }
 
 pub fn show_main_window(app: &AppHandle) {
@@ -33,7 +77,9 @@ pub fn setup_tray(app: &App) -> tauri::Result<()> {
     let sep1 = PredefinedMenuItem::separator(app)?;
     let open_item = MenuItem::with_id(app, "tray_open", "打开 OfferFlow", true, None::<&str>)?;
     let sync_boss_item =
-        MenuItem::with_id(app, "tray_sync_boss", "同步 BOSS 状态", true, None::<&str>)?;
+        MenuItem::with_id(app, "tray_sync_boss", "同步 BOSS 沟通", true, None::<&str>)?;
+    let sync_liepin_item =
+        MenuItem::with_id(app, "tray_sync_liepin", "同步猎聘沟通", true, None::<&str>)?;
     let stop_all_item =
         MenuItem::with_id(app, "tray_stop_all", "停止全部任务", true, None::<&str>)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
@@ -46,6 +92,7 @@ pub fn setup_tray(app: &App) -> tauri::Result<()> {
             &sep1,
             &open_item,
             &sync_boss_item,
+            &sync_liepin_item,
             &stop_all_item,
             &sep2,
             &quit_item,
@@ -64,14 +111,16 @@ pub fn setup_tray(app: &App) -> tauri::Result<()> {
                 show_main_window(app);
                 let _ = app.emit("tray-action", "sync_boss");
             }
+            "tray_sync_liepin" => {
+                show_main_window(app);
+                let _ = app.emit("tray-action", "sync_liepin");
+            }
             "tray_stop_all" => {
                 let _ = crate::task::JOB_TASK_MANAGER.stop_all();
                 refresh_tray_status(app);
             }
             "tray_quit" => {
-                QUITTING.store(true, Ordering::SeqCst);
-                let _ = crate::task::JOB_TASK_MANAGER.stop_all();
-                let _ = crate::browser::close_browser_session();
+                prepare_app_exit();
                 app.exit(0);
             }
             _ => {}
@@ -113,39 +162,52 @@ fn format_tray_texts(
     running_count: usize,
     queued_count: usize,
     today_greets: u32,
+    active_greet_platforms: usize,
     daily_limit: u32,
     unread_total: u32,
 ) -> (String, String) {
-    let progress = if daily_limit > 0 {
-        format!("{today_greets}/{daily_limit}")
+    // 每日上限按单平台生效；跨多平台投递时不把三平台总数除以单平台上限（避免出现 55/40）
+    let (status_progress, title_progress) = if active_greet_platforms > 1 {
+        (
+            format!("今日已投 {today_greets} · {active_greet_platforms} 平台"),
+            format!("已投 {today_greets}"),
+        )
+    } else if daily_limit > 0 {
+        (
+            format!("今日已投 {today_greets}/{daily_limit}"),
+            format!("{today_greets}/{daily_limit}"),
+        )
     } else {
-        today_greets.to_string()
+        (
+            format!("今日已投 {today_greets}"),
+            format!("已投 {today_greets}"),
+        )
     };
 
     let active = running_count > 0 || queued_count > 0;
     if active {
         let status_line = if unread_total > 0 {
-            format!("运行中 · 今日 {progress} · {unread_total} 未读")
+            format!("运行中 · {status_progress} · {unread_total} 未读")
         } else {
-            format!("运行中 · 今日 {progress}")
+            format!("运行中 · {status_progress}")
         };
         let macos_title = if unread_total > 0 {
-            format!("{progress} · {unread_total} 未读")
+            format!("{title_progress} · {unread_total} 未读")
         } else {
-            progress
+            title_progress
         };
         (status_line, macos_title)
     } else if unread_total > 0 {
         let status_line = format!("OfferFlow · 空闲 · {unread_total} 未读");
         let macos_title = if today_greets > 0 {
-            format!("{progress} · {unread_total} 未读")
+            format!("{title_progress} · {unread_total} 未读")
         } else {
             format!("{unread_total} 未读")
         };
         (status_line, macos_title)
     } else {
         let status_line = if today_greets > 0 {
-            format!("OfferFlow · 空闲 · 今日 {progress}")
+            format!("OfferFlow · 空闲 · {status_progress}")
         } else {
             "OfferFlow · 空闲".to_string()
         };
@@ -158,13 +220,19 @@ pub fn refresh_tray_status(app_handle: &AppHandle) {
     let overview = crate::task::JOB_TASK_MANAGER.overview();
     let jobs = crate::dao::job_detail_dao::try_list();
     let today = Local::now().format("%Y-%m-%d").to_string();
-    let today_greets = crate::dao::job_detail_dao::count_jobs_on_date_for_platform(&jobs, "boss", &today)
-        .saturating_add(crate::dao::job_detail_dao::count_jobs_on_date_for_platform(
-            &jobs, "liepin", &today,
-        ))
-        .saturating_add(crate::dao::job_detail_dao::count_jobs_on_date_for_platform(
-            &jobs, "51job", &today,
-        ));
+    let boss_greets =
+        crate::dao::job_detail_dao::count_jobs_on_date_for_platform(&jobs, "boss", &today);
+    let liepin_greets =
+        crate::dao::job_detail_dao::count_jobs_on_date_for_platform(&jobs, "liepin", &today);
+    let job51_greets =
+        crate::dao::job_detail_dao::count_jobs_on_date_for_platform(&jobs, "51job", &today);
+    let today_greets = boss_greets
+        .saturating_add(liepin_greets)
+        .saturating_add(job51_greets);
+    let active_greet_platforms = [boss_greets, liepin_greets, job51_greets]
+        .into_iter()
+        .filter(|&count| count > 0)
+        .count();
 
     let daily_limit = crate::config::load_app_config_inner(app_handle.clone())
         .map(|cfg| cfg.periodic_delivery_config.max_greets_per_day)
@@ -178,6 +246,7 @@ pub fn refresh_tray_status(app_handle: &AppHandle) {
         overview.running_count,
         overview.queued_count,
         today_greets,
+        active_greet_platforms,
         daily_limit,
         unread_total,
     );
@@ -203,20 +272,75 @@ mod tests {
 
     #[test]
     fn tray_status_formatting_covers_idle_running_and_unread() {
-        let (status, title) = format_tray_texts(0, 0, 0, 40, 0);
+        let (status, title) = format_tray_texts(0, 0, 0, 0, 40, 0);
         assert_eq!(status, "OfferFlow · 空闲");
         assert_eq!(title, "");
 
-        let (status, title) = format_tray_texts(1, 0, 18, 40, 2);
-        assert_eq!(status, "运行中 · 今日 18/40 · 2 未读");
+        let (status, title) = format_tray_texts(1, 0, 18, 1, 40, 2);
+        assert_eq!(status, "运行中 · 今日已投 18/40 · 2 未读");
         assert_eq!(title, "18/40 · 2 未读");
 
-        let (status, title) = format_tray_texts(1, 0, 5, 40, 0);
-        assert_eq!(status, "运行中 · 今日 5/40");
+        let (status, title) = format_tray_texts(1, 0, 5, 1, 40, 0);
+        assert_eq!(status, "运行中 · 今日已投 5/40");
         assert_eq!(title, "5/40");
 
-        let (status, title) = format_tray_texts(0, 0, 12, 40, 3);
+        let (status, title) = format_tray_texts(0, 0, 12, 1, 40, 3);
         assert_eq!(status, "OfferFlow · 空闲 · 3 未读");
         assert_eq!(title, "12/40 · 3 未读");
+
+        let (status, title) = format_tray_texts(0, 0, 12, 1, 40, 0);
+        assert_eq!(status, "OfferFlow · 空闲 · 今日已投 12/40");
+        assert_eq!(title, "");
+    }
+
+    #[test]
+    fn tray_status_does_not_divide_multi_platform_total_by_single_platform_limit() {
+        let (status, title) = format_tray_texts(2, 0, 55, 2, 40, 0);
+        assert_eq!(status, "运行中 · 今日已投 55 · 2 平台");
+        assert_eq!(title, "已投 55");
+        assert!(!status.contains("/40"));
+        assert!(!title.contains("/40"));
+
+        let (status, title) = format_tray_texts(1, 0, 75, 3, 40, 4);
+        assert_eq!(status, "运行中 · 今日已投 75 · 3 平台 · 4 未读");
+        assert_eq!(title, "已投 75 · 4 未读");
+
+        let (status, title) = format_tray_texts(0, 0, 55, 2, 40, 0);
+        assert_eq!(status, "OfferFlow · 空闲 · 今日已投 55 · 2 平台");
+        assert_eq!(title, "");
+    }
+
+    #[test]
+    fn wait_for_browser_leases_drain_exits_on_zero_and_respects_timeout() {
+        // 初始即 0：立即返回 true
+        let mut checks = 0usize;
+        assert!(wait_for_browser_leases_drain(
+            Duration::from_millis(200),
+            Duration::from_millis(10),
+            || {
+                checks += 1;
+                0
+            },
+        ));
+        assert_eq!(checks, 1);
+
+        // 轮询 3 次后归零：返回 true
+        let mut remaining = 2usize;
+        assert!(wait_for_browser_leases_drain(
+            Duration::from_millis(200),
+            Duration::from_millis(10),
+            || {
+                let current = remaining;
+                remaining = remaining.saturating_sub(1);
+                current
+            },
+        ));
+
+        // 持续非零：超时后返回 false
+        assert!(!wait_for_browser_leases_drain(
+            Duration::from_millis(30),
+            Duration::from_millis(10),
+            || 1,
+        ));
     }
 }

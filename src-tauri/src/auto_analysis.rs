@@ -18,6 +18,26 @@ fn gate() -> &'static Semaphore {
     GATE.get_or_init(|| Semaphore::new(1))
 }
 
+/// 独立后台分析运行时：与单次求职任务 worker 的短命 current-thread 运行时解耦，
+/// 避免任务结束退出 `block_on` 后把排队中的自动分析一并中止。
+fn runtime() -> Option<&'static tokio::runtime::Runtime> {
+    static RUNTIME: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("offerflow-auto-analysis")
+                .enable_all()
+                .build()
+                .map_err(|error| {
+                    let _ = logger::warning(format!("初始化自动分析后台运行时失败：{error}"));
+                    error
+                })
+                .ok()
+        })
+        .as_ref()
+}
+
 /// 本轮求职任务已经自动分析的岗位数，用于 `max_per_task` 限额
 static ANALYZED_IN_TASK: AtomicUsize = AtomicUsize::new(0);
 
@@ -60,34 +80,49 @@ fn should_analyze(job_id: &str, trigger: AnalysisTrigger, config: &AppRuntimeCon
     true
 }
 
+fn schedule_with<F>(
+    job_id: &str,
+    job_title: &str,
+    trigger: AnalysisTrigger,
+    config: &AppRuntimeConfig,
+    task_factory: impl FnOnce() -> F,
+) -> bool
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    if !should_analyze(job_id, trigger, config) {
+        return false;
+    }
+
+    let Some(rt) = runtime() else {
+        let _ = logger::warning(format!(
+            "岗位「{job_title}」的自动分析已跳过：后台运行时不可用"
+        ));
+        return false;
+    };
+
+    // 计数在登记时就加，后台任务排队期间不会被同一批岗位穿透限额
+    ANALYZED_IN_TASK.fetch_add(1, Ordering::SeqCst);
+    let task = task_factory();
+    rt.spawn(async move {
+        let _permit = match gate().acquire().await {
+            Ok(permit) => permit,
+            Err(_) => return,
+        };
+        task.await;
+    });
+    true
+}
+
 /// 在某个时机登记一次自动分析，立即返回。
 ///
 /// 调用方直接给出岗位数据而不是 id：筛选刚通过时岗位还没入库，这条路径必须也能用。
 /// 不满足策略条件时这里什么都不做，调用方不需要自己判断。
 pub fn schedule(job: &JobDetail, trigger: AnalysisTrigger, config: &AppRuntimeConfig) {
-    if !should_analyze(&job.id, trigger, config) {
-        return;
-    }
-
-    // 拿不到运行时说明调用点不在异步上下文里，宁可跳过也不要把 RPA 主流程拖住
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        let _ = logger::warning(format!(
-            "岗位「{}」的自动分析已跳过：当前不在异步运行时中",
-            job.title
-        ));
-        return;
-    };
-
-    // 计数在登记时就加，后台任务排队期间不会被同一批岗位穿透限额
-    ANALYZED_IN_TASK.fetch_add(1, Ordering::SeqCst);
-    let job = job.clone();
-    let config = config.clone();
-    handle.spawn(async move {
-        let _permit = match gate().acquire().await {
-            Ok(permit) => permit,
-            Err(_) => return,
-        };
-        run_once(&job, &config).await;
+    let job_clone = job.clone();
+    let config_clone = config.clone();
+    schedule_with(&job.id, &job.title, trigger, config, move || async move {
+        run_once(&job_clone, &config_clone).await;
     });
 }
 
@@ -129,10 +164,15 @@ async fn run_once(job: &JobDetail, config: &AppRuntimeConfig) {
 mod tests {
     use super::*;
     use crate::config::{default_app_config, AnalysisTrigger, LlmConfig, LlmProviderPreset};
+    use std::sync::{mpsc, Mutex};
+    use std::time::Duration;
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn config_with(trigger: AnalysisTrigger, llm: bool) -> AppRuntimeConfig {
         let mut config = default_app_config();
         config.analysis_config.trigger = trigger;
+        config.analysis_config.skip_analyzed = false;
         if llm {
             config.llm_config = Some(LlmConfig {
                 provider: LlmProviderPreset::DeepSeek,
@@ -146,6 +186,8 @@ mod tests {
 
     #[test]
     fn off_never_triggers() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_task_counter();
         let config = config_with(AnalysisTrigger::Off, true);
         assert!(!strategy_allows(AnalysisTrigger::GreetSent, &config));
         assert!(!strategy_allows(AnalysisTrigger::Off, &config));
@@ -153,6 +195,8 @@ mod tests {
 
     #[test]
     fn only_the_configured_moment_triggers() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_task_counter();
         let config = config_with(AnalysisTrigger::GreetSent, true);
         assert!(strategy_allows(AnalysisTrigger::GreetSent, &config));
         assert!(!strategy_allows(AnalysisTrigger::FilterPassed, &config));
@@ -162,12 +206,15 @@ mod tests {
     /// 没有可用模型链路时开着策略也不该触发，否则每个岗位都会白跑一次失败
     #[test]
     fn without_a_model_chain_nothing_is_analyzed() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_task_counter();
         let config = config_with(AnalysisTrigger::GreetSent, false);
         assert!(!strategy_allows(AnalysisTrigger::GreetSent, &config));
     }
 
     #[test]
     fn per_task_limit_stops_further_analysis() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut config = config_with(AnalysisTrigger::GreetSent, true);
         config.analysis_config.max_per_task = 2;
         ANALYZED_IN_TASK.store(2, Ordering::SeqCst);
@@ -176,6 +223,101 @@ mod tests {
         // 0 表示不限额，计数再高也照跑
         config.analysis_config.max_per_task = 0;
         assert!(strategy_allows(AnalysisTrigger::GreetSent, &config));
+        reset_task_counter();
+    }
+
+    #[test]
+    fn reset_task_counter_re_enables_scheduling_after_cap() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_task_counter();
+        let mut config = config_with(AnalysisTrigger::GreetSent, true);
+        config.analysis_config.max_per_task = 2;
+
+        let (tx, rx) = mpsc::channel();
+        for idx in 0..2 {
+            let tx_clone = tx.clone();
+            assert!(schedule_with(
+                &format!("job-{idx}"),
+                "Rust 工程师",
+                AnalysisTrigger::GreetSent,
+                &config,
+                move || async move {
+                    let _ = tx_clone.send(idx);
+                },
+            ));
+        }
+        assert_eq!(analyzed_in_task(), 2);
+
+        // 达到单任务上限后，不再继续登记
+        assert!(!schedule_with(
+            "job-overflow",
+            "Rust 工程师",
+            AnalysisTrigger::GreetSent,
+            &config,
+            || async {},
+        ));
+        assert_eq!(analyzed_in_task(), 2);
+
+        // 新任务开始时清零计数，恢复可调度
+        reset_task_counter();
+        assert_eq!(analyzed_in_task(), 0);
+        let tx_after_reset = tx.clone();
+        assert!(schedule_with(
+            "job-after-reset",
+            "Rust 工程师",
+            AnalysisTrigger::GreetSent,
+            &config,
+            move || async move {
+                let _ = tx_after_reset.send(99);
+            },
+        ));
+        assert_eq!(analyzed_in_task(), 1);
+
+        let mut received = vec![
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        ];
+        received.sort_unstable();
+        assert_eq!(received, vec![0, 1, 99]);
+        reset_task_counter();
+    }
+
+    #[test]
+    fn scheduled_analysis_survives_ephemeral_worker_runtime_exit() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_task_counter();
+        let config = config_with(AnalysisTrigger::GreetSent, true);
+        let (tx, rx) = mpsc::channel();
+
+        // 模拟 worker 的短命 current-thread 运行时：登记后立刻退出并销毁运行时
+        let ephemeral = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        ephemeral.block_on(async {
+            let tx_clone = tx.clone();
+            assert!(schedule_with(
+                "job-ephemeral",
+                "后端开发",
+                AnalysisTrigger::GreetSent,
+                &config,
+                move || async move {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    let thread_name = std::thread::current()
+                        .name()
+                        .unwrap_or_default()
+                        .to_string();
+                    let _ = tx_clone.send(thread_name);
+                },
+            ));
+        });
+        drop(ephemeral);
+
+        let worker_thread_name = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("后台分析应在短命 worker 运行时退出后继续完成");
+        assert_eq!(worker_thread_name, "offerflow-auto-analysis");
         reset_task_counter();
     }
 }

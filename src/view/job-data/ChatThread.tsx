@@ -8,6 +8,9 @@ import type { ChatMessageRecord, JobDetail } from "../../types/job-detail";
 import {
   FOLLOW_UP_STYLES,
   buildLocalFollowUpDraft,
+  resolveFollowUpDraftPayload,
+  type DraftFollowUpPayload,
+  type FollowUpDraftSource,
   type FollowUpStyle,
 } from "../../lib/follow-up";
 
@@ -147,6 +150,7 @@ export const ChatThreadPanel = ({
   const [loading, setLoading] = useState(false);
   const [activeStyle, setActiveStyle] = useState<FollowUpStyle | null>(null);
   const [draftText, setDraftText] = useState("");
+  const [draftSource, setDraftSource] = useState<FollowUpDraftSource | null>(null);
   const [draftLoading, setDraftLoading] = useState(false);
   const [openingSource, setOpeningSource] = useState(false);
   const [messageApi, contextHolder] = message.useMessage();
@@ -158,6 +162,7 @@ export const ChatThreadPanel = ({
   useEffect(() => {
     setActiveStyle(null);
     setDraftText("");
+    setDraftSource(null);
     setDraftLoading(false);
     draftRequestRef.current += 1;
   }, [job.id]);
@@ -201,21 +206,29 @@ export const ChatThreadPanel = ({
     async (style: FollowUpStyle) => {
       const requestId = ++draftRequestRef.current;
       setActiveStyle(style);
+      setDraftSource(null);
       setDraftLoading(true);
       try {
-        const result = await invoke<CommandResult<string>>("draft_followup_message", {
-          jobId: job.id,
-          style,
-        });
+        const result = await invoke<CommandResult<DraftFollowUpPayload>>(
+          "draft_followup_message",
+          {
+            jobId: job.id,
+            style,
+          },
+        );
         if (requestId !== draftRequestRef.current) return;
-        if (result?.success && result.data?.trim()) {
-          setDraftText(result.data.trim());
+        if (result?.success) {
+          const resolved = resolveFollowUpDraftPayload(result.data, style, job);
+          setDraftText(resolved.text);
+          setDraftSource(resolved.source);
         } else {
           setDraftText(buildLocalFollowUpDraft(style, job));
+          setDraftSource("template");
         }
       } catch {
         if (requestId !== draftRequestRef.current) return;
         setDraftText(buildLocalFollowUpDraft(style, job));
+        setDraftSource("template");
       } finally {
         if (requestId === draftRequestRef.current) {
           setDraftLoading(false);
@@ -302,7 +315,17 @@ export const ChatThreadPanel = ({
       {showFollowUpBar && (
         <div className="chat-followup-bar">
           <div className="chat-followup-head">
-            <span className="chat-followup-title">跟进话术</span>
+            <span className="chat-followup-title-wrap">
+              <span className="chat-followup-title">跟进话术</span>
+              {draftSource && !draftLoading && (
+                <Tag
+                  color={draftSource === "ai" ? "purple" : "default"}
+                  style={{ margin: 0, fontSize: 11, lineHeight: "18px" }}
+                >
+                  {draftSource === "ai" ? "AI 起草" : "本地模板"}
+                </Tag>
+              )}
+            </span>
             <div className="chat-followup-pills">
               {FOLLOW_UP_STYLES.map((styleOpt) => (
                 <button
@@ -326,7 +349,13 @@ export const ChatThreadPanel = ({
             autoSize={{ minRows: 2, maxRows: 5 }}
             placeholder="选择上方场景生成话术，或直接输入"
             value={draftText}
-            onChange={(event) => setDraftText(event.target.value)}
+            onChange={(event) => {
+              const nextValue = event.target.value;
+              setDraftText(nextValue);
+              if (!nextValue.trim()) {
+                setDraftSource(null);
+              }
+            }}
           />
 
           <div className="chat-followup-actions">

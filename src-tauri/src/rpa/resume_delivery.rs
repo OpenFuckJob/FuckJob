@@ -81,9 +81,47 @@ pub fn claims_delivery(text: &str) -> bool {
 
 /// A pending record is written before the irreversible click. A crash or timeout keeps it
 /// pending so polling cannot resubmit the same conversation until the user resolves it.
-pub async fn deliver(page: &Page, platform: &str, requested: Option<&str>, config: &AppRuntimeConfig, context: &ConversationContext) -> Result<bool> {
-    if !config.replay_config.enable_auto_send_resume || config.replay_config.dry_run || !explicit_request(context) { return Ok(false); }
-    if manual_review_dao::get(platform, &context.conversation_id)?.is_some_and(|held| held.reason == ManualReviewReason::ResumeDelivery) {
+pub async fn deliver(
+    page: &Page,
+    platform: &str,
+    requested: Option<&str>,
+    config: &AppRuntimeConfig,
+    context: &ConversationContext,
+) -> Result<bool> {
+    if !explicit_request(context) {
+        return Ok(false);
+    }
+    deliver_inner(page, platform, requested, config, context).await
+}
+
+/// 模型决策经 `reconcile` 批准为 `ReplyAndSendResume` 后的主动投递入口。
+/// 与显式索要路径共用同一套附件选择、防重投锁与送达回执校验，但仅在 `Sendable` 状态下放行。
+pub async fn deliver_proactive(
+    page: &Page,
+    platform: &str,
+    requested: Option<&str>,
+    config: &AppRuntimeConfig,
+    context: &ConversationContext,
+) -> Result<bool> {
+    if context.resume_state != ResumeState::Sendable {
+        return Ok(false);
+    }
+    deliver_inner(page, platform, requested, config, context).await
+}
+
+async fn deliver_inner(
+    page: &Page,
+    platform: &str,
+    requested: Option<&str>,
+    config: &AppRuntimeConfig,
+    context: &ConversationContext,
+) -> Result<bool> {
+    if !config.replay_config.enable_auto_send_resume || config.replay_config.dry_run {
+        return Ok(false);
+    }
+    if manual_review_dao::get(platform, &context.conversation_id)?
+        .is_some_and(|held| held.reason == ManualReviewReason::ResumeDelivery)
+    {
         logger::info("附件投递待办尚未处理，本轮保留，避免重复提交")?;
         return Ok(false);
     }
@@ -92,10 +130,23 @@ pub async fn deliver(page: &Page, platform: &str, requested: Option<&str>, confi
     // Always finish cleanup before returning control to the outer conversation loop.
     cleanup(page, platform)?;
     match result {
-        Ok(true) => { let _ = manual_review_dao::resolve(platform, &context.conversation_id); Ok(true) }
-        Ok(false) => { hold(context, platform, "简历提交结果未确认，保留待办，禁止自动重投".into())?; Ok(false) }
-        Err(error) => { logger::warning(format!("附件投递失败：{error}；已关闭本次弹窗"))?;
-            hold(context, platform, error.to_string())?; Ok(false) }
+        Ok(true) => {
+            let _ = manual_review_dao::resolve(platform, &context.conversation_id);
+            Ok(true)
+        }
+        Ok(false) => {
+            hold(
+                context,
+                platform,
+                "简历提交结果未确认，保留待办，禁止自动重投".into(),
+            )?;
+            Ok(false)
+        }
+        Err(error) => {
+            logger::warning(format!("附件投递失败：{error}；已关闭本次弹窗"))?;
+            hold(context, platform, error.to_string())?;
+            Ok(false)
+        }
     }
 }
 fn hold_with_notify(

@@ -1,12 +1,12 @@
 你是候选人的面试准备助手。请结合岗位 JD、候选人简历和背景补充，生成这个岗位专属的面试准备分析。
 
-候选人简历：{{resume_context}}
+候选人简历：{{__RESUME_CONTEXT__}}
 
 背景补充：
-{{background_context}}
+{{__BACKGROUND_CONTEXT__}}
 
 岗位沟通记录：
-{{chat_context}}
+{{__CHAT_CONTEXT__}}
 
 岗位信息：
 - 职位：{{__JOB_TITLE__}}
