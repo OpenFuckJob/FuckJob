@@ -18,6 +18,22 @@ export interface UpcomingInterview {
   countdown: string;
 }
 
+export type AgendaBucket = "today" | "week" | "later";
+
+export interface AgendaInterviewItem {
+  key: string;
+  job: JobListItem;
+  round?: InterviewRound;
+  date: Date;
+  rawTime: string;
+  note: string;
+  roundLabel: string;
+  meetingLink?: string;
+  interviewer?: string;
+  countdown: string;
+  bucket: AgendaBucket;
+}
+
 export interface FindNextInterviewOptions {
   maxDaysMs?: number;
 }
@@ -384,6 +400,141 @@ export function findNextUpcomingInterview(
   return best;
 }
 
+const AGENDA_LOOKBACK_MS = 30 * 60 * 1000;
+
+function resolveAgendaBucket(date: Date, now: Date): AgendaBucket {
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const targetStart = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+  const dayDiff = Math.round((targetStart - todayStart) / 86_400_000);
+  if (dayDiff <= 0) return "today";
+  if (dayDiff <= 7) return "week";
+  return "later";
+}
+
+/**
+ * Collects all active/upcoming interviews across all non-rejected, non-archived jobs
+ * (including sessions that started within the last 30 minutes), sorted chronologically
+ * and deduplicated by `key`.
+ */
+export function collectAllUpcomingInterviews(
+  jobs: JobListItem[],
+  now: Date = new Date(),
+): AgendaInterviewItem[] {
+  const minMs = now.getTime() - AGENDA_LOOKBACK_MS;
+  const deduped = new Map<string, AgendaInterviewItem>();
+
+  for (const job of jobs) {
+    const stage = job.effective_stage ?? job.pipeline_stage;
+    if (stage === "rejected" || stage === "archived") continue;
+    if (!stage && job.communication_status === "rejected") continue;
+
+    let hasParseableActiveRound = false;
+    const inactiveTimestamps = new Set<number>();
+
+    for (const round of job.interview_rounds ?? []) {
+      const outcome = (round.outcome ?? "scheduled").trim().toLowerCase();
+      const isInactive = outcome === "passed" || outcome === "rejected";
+      const parsedRound = parseInterviewDateTime(round.scheduled_at, now);
+      if (!parsedRound) continue;
+
+      const ms = parsedRound.date.getTime();
+      if (isInactive) {
+        inactiveTimestamps.add(ms);
+        continue;
+      }
+
+      hasParseableActiveRound = true;
+      if (ms < minMs) continue;
+
+      const roundLabel = round.round_name?.trim() || "面试";
+      const interviewer = round.interviewer?.trim() || undefined;
+      const rawLink = round.meeting_link?.trim() || "";
+      const meetingLink = rawLink && isSafeExternalUrl(rawLink) ? rawLink : undefined;
+      const key = `${job.id}:${round.id}:${ms}`;
+
+      if (!deduped.has(key)) {
+        deduped.set(key, {
+          key,
+          job,
+          round,
+          date: parsedRound.date,
+          rawTime: (round.scheduled_at ?? "").trim(),
+          note: parsedRound.note,
+          roundLabel,
+          meetingLink,
+          interviewer,
+          countdown: formatInterviewCountdown(parsedRound.date, now),
+          bucket: resolveAgendaBucket(parsedRound.date, now),
+        });
+      }
+    }
+
+    if (!hasParseableActiveRound) {
+      const parsedAt = parseInterviewDateTime(job.interview_at, now);
+      if (parsedAt) {
+        const ms = parsedAt.date.getTime();
+        if (ms >= minMs && !inactiveTimestamps.has(ms)) {
+          const key = `${job.id}:legacy:${ms}`;
+          if (!deduped.has(key)) {
+            deduped.set(key, {
+              key,
+              job,
+              date: parsedAt.date,
+              rawTime: (job.interview_at ?? "").trim(),
+              note: parsedAt.note,
+              roundLabel: "面试",
+              countdown: formatInterviewCountdown(parsedAt.date, now),
+              bucket: resolveAgendaBucket(parsedAt.date, now),
+            });
+          }
+        }
+      }
+    }
+  }
+
+  return Array.from(deduped.values()).sort(
+    (a, b) => a.date.getTime() - b.date.getTime() || a.key.localeCompare(b.key),
+  );
+}
+
+/**
+ * Detects pairs of agenda interviews whose start times are strictly closer than
+ * `bufferMinutes` (default 60 minutes). Returns a map from item `key` to colliding items.
+ */
+export function detectAgendaConflicts(
+  items: AgendaInterviewItem[],
+  bufferMinutes = 60,
+): Map<string, AgendaInterviewItem[]> {
+  const bufferMs = Math.max(0, bufferMinutes) * 60_000;
+  const conflicts = new Map<string, AgendaInterviewItem[]>();
+  if (bufferMs <= 0 || items.length < 2) return conflicts;
+
+  for (let i = 0; i < items.length; i += 1) {
+    const a = items[i];
+    const aMs = a.date.getTime();
+    for (let j = i + 1; j < items.length; j += 1) {
+      const b = items[j];
+      if (a.key === b.key) continue;
+      if (Math.abs(aMs - b.date.getTime()) < bufferMs) {
+        const listA = conflicts.get(a.key);
+        if (listA) {
+          listA.push(b);
+        } else {
+          conflicts.set(a.key, [b]);
+        }
+        const listB = conflicts.get(b.key);
+        if (listB) {
+          listB.push(a);
+        } else {
+          conflicts.set(b.key, [a]);
+        }
+      }
+    }
+  }
+
+  return conflicts;
+}
+
 function formatIcsUtc(date: Date): string {
   return (
     `${date.getUTCFullYear()}` +
@@ -410,17 +561,13 @@ function buildJdExcerpt(detail?: string | null, maxLen = 240): string {
   return compact.length > maxLen ? `${compact.slice(0, maxLen).trim()}…` : compact;
 }
 
-/**
- * Builds an RFC 5545 compliant VCALENDAR / VEVENT string with CRLF endings,
- * 60-minute duration, and a 30-minute VALARM reminder.
- */
-export function buildInterviewIcs(
+function buildInterviewEventLines(
   job: Pick<JobDetail, "id" | "company_name" | "title" | "salary" | "location" | "source_url" | "detail">,
   startDate: Date,
   note?: string,
   dtStamp: Date = new Date(),
   options?: BuildInterviewIcsOptions,
-): string {
+): string[] {
   const endDate = new Date(startDate.getTime() + 60 * 60 * 1000);
   const company = job.company_name.trim() || "目标公司";
   const title = job.title.trim() || "目标岗位";
@@ -474,11 +621,6 @@ export function buildInterviewIcs(
   const eventUrl = meetingLink || job.source_url?.trim() || "";
 
   const lines: string[] = [
-    "BEGIN:VCALENDAR",
-    "VERSION:2.0",
-    "PRODID:-//OfferFlow//Interview Calendar//ZH",
-    "CALSCALE:GREGORIAN",
-    "METHOD:PUBLISH",
     "BEGIN:VEVENT",
     `UID:${uid}`,
     `DTSTAMP:${formatIcsUtc(dtStamp)}`,
@@ -502,9 +644,59 @@ export function buildInterviewIcs(
     `DESCRIPTION:${escapeIcsText(`面试提醒 · ${company} - ${title}${roundName ? ` · ${roundName}` : ""}`)}`,
     "END:VALARM",
     "END:VEVENT",
-    "END:VCALENDAR",
   );
 
+  return lines;
+}
+
+/**
+ * Builds an RFC 5545 compliant VCALENDAR / VEVENT string with CRLF endings,
+ * 60-minute duration, and a 30-minute VALARM reminder.
+ */
+export function buildInterviewIcs(
+  job: Pick<JobDetail, "id" | "company_name" | "title" | "salary" | "location" | "source_url" | "detail">,
+  startDate: Date,
+  note?: string,
+  dtStamp: Date = new Date(),
+  options?: BuildInterviewIcsOptions,
+): string {
+  const lines: string[] = [
+    "BEGIN:VCALENDAR",
+    "VERSION:2.0",
+    "PRODID:-//OfferFlow//Interview Calendar//ZH",
+    "CALSCALE:GREGORIAN",
+    "METHOD:PUBLISH",
+    ...buildInterviewEventLines(job, startDate, note, dtStamp, options),
+    "END:VCALENDAR",
+  ];
+
+  return `${lines.join("\r\n")}\r\n`;
+}
+
+/**
+ * Builds a single RFC 5545 VCALENDAR containing one VEVENT per agenda interview item.
+ */
+export function buildBatchInterviewsIcs(
+  items: AgendaInterviewItem[],
+  now: Date = new Date(),
+): string {
+  const lines: string[] = [
+    "BEGIN:VCALENDAR",
+    "VERSION:2.0",
+    "PRODID:-//OfferFlow//Interview Calendar//ZH",
+    "CALSCALE:GREGORIAN",
+    "METHOD:PUBLISH",
+  ];
+
+  for (const item of items) {
+    lines.push(
+      ...buildInterviewEventLines(item.job, item.date, item.note || undefined, now, {
+        round: item.round,
+      }),
+    );
+  }
+
+  lines.push("END:VCALENDAR");
   return `${lines.join("\r\n")}\r\n`;
 }
 
@@ -542,3 +734,22 @@ export async function exportInterviewIcsFile(
 }
 
 export const downloadIcsFile = exportInterviewIcsFile;
+
+/**
+ * Exports all given agenda interviews into a single multi-VEVENT `.ics` calendar file.
+ */
+export async function exportBatchInterviewsIcsFile(
+  items: AgendaInterviewItem[],
+  now: Date = new Date(),
+): Promise<ExportTextFileResult> {
+  const icsContent = buildBatchInterviewsIcs(items, now);
+  const dateStamp = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`;
+  const filename = `OfferFlow-面试日程-${dateStamp}.ics`;
+
+  return exportTextFile({
+    defaultFilename: filename,
+    content: icsContent,
+    mimeType: "text/calendar;charset=utf-8",
+    filters: [{ name: "日历文件", extensions: ["ics"] }],
+  });
+}

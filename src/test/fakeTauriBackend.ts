@@ -61,6 +61,49 @@ import {
   type FollowUpStyle,
 } from "@/lib/follow-up";
 
+type JobListItemWithTags = JobListItem & { tags?: string[] };
+type JobCrmPatchWithTags = JobCrmPatch & { tags?: string[] | null };
+
+interface FakeInterviewConflictSide {
+  job_id: string;
+  company_name: string;
+  job_title: string;
+  round_name: string;
+  starts_at: string;
+  starts_at_ms: number;
+  meeting_link?: string | null;
+}
+
+interface FakeInterviewConflictPair {
+  first: FakeInterviewConflictSide;
+  second: FakeInterviewConflictSide;
+  gap_minutes: number;
+}
+
+export interface FakeOfferAdviceDimension {
+  dimension: string;
+  winner_company: string;
+  analysis: string;
+}
+
+export interface FakeOfferAssessment {
+  job_id: string;
+  company_name: string;
+  pros: string[];
+  cons: string[];
+  risk_flags: string[];
+}
+
+export interface FakeOfferAdvisorReport {
+  recommended_job_id: string;
+  summary: string;
+  dimensions: FakeOfferAdviceDimension[];
+  offer_assessments: FakeOfferAssessment[];
+  negotiation_strategy: string[];
+  counter_offer_script: string;
+  deadline_reminders: string[];
+}
+
 export interface FakeUpdateDownloadEvent {
   event: "Started" | "Progress" | "Finished";
   data: {
@@ -129,6 +172,7 @@ export interface FakeBackendState {
     string,
     { text: string; used_llm: boolean; source: "llm" | "template" }
   >;
+  offerAdviceOverride: FakeOfferAdvisorReport | null;
   callLog: FakeCallLogEntry[];
 }
 
@@ -167,6 +211,7 @@ export interface FakeBackendInit {
   logLines?: string[];
   writtenFiles?: Record<string, string>;
   bundles?: Record<string, FakeDataBundleSnapshot>;
+  offerAdviceOverride?: FakeOfferAdvisorReport | null;
 }
 
 type EventHandler = (event: { event: string; id: number; payload: unknown }) => void;
@@ -364,6 +409,109 @@ function isValidHttpUrl(raw: string): boolean {
   }
 }
 
+function normalizeJobTags(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const cleaned = item.trim().replace(/^#+/, "").trim();
+    if (!cleaned) continue;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(cleaned);
+    if (out.length >= 12) break;
+  }
+  return out;
+}
+
+function formatLocalInterviewDateTime(date: Date): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function parseLocalInterviewDateTime(raw?: string | null, now: Date = new Date()): Date | null {
+  if (typeof raw !== "string") return null;
+  const text = raw.trim();
+  if (!text) return null;
+
+  const applyMeridiem = (hour: number, meridiem?: string): number => {
+    if (!meridiem) return hour;
+    if ((meridiem === "下午" || meridiem === "晚上" || meridiem === "晚") && hour >= 1 && hour < 12) {
+      return hour + 12;
+    }
+    if (meridiem === "中午" && hour >= 1 && hour <= 5) {
+      return hour + 12;
+    }
+    return hour;
+  };
+
+  const buildDate = (y: number, m: number, d: number, h: number, min: number): Date | null => {
+    if (m < 1 || m > 12 || d < 1 || d > 31 || h < 0 || h > 23 || min < 0 || min > 59) return null;
+    const dt = new Date(y, m - 1, d, h, min, 0, 0);
+    if (
+      Number.isNaN(dt.getTime()) ||
+      dt.getFullYear() !== y ||
+      dt.getMonth() !== m - 1 ||
+      dt.getDate() !== d
+    ) {
+      return null;
+    }
+    return dt;
+  };
+
+  const fullMatch =
+    /(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})[日号]?(?:[T\s]+)(?:(上午|中午|下午|晚上)\s*)?(\d{1,2})[:：](\d{2})(?:[:：]\d{2})?/.exec(
+      text,
+    );
+  if (fullMatch) {
+    return buildDate(
+      Number(fullMatch[1]),
+      Number(fullMatch[2]),
+      Number(fullMatch[3]),
+      applyMeridiem(Number(fullMatch[5]), fullMatch[4]),
+      Number(fullMatch[6]),
+    );
+  }
+
+  const relMatch =
+    /(大后天|今天|今日|明天|明日|后天)\s*(?:(上午|中午|下午|晚上)\s*)?(\d{1,2})[:：](\d{2})(?:[:：]\d{2})?/.exec(
+      text,
+    );
+  if (relMatch) {
+    const offsets: Record<string, number> = {
+      今天: 0,
+      今日: 0,
+      明天: 1,
+      明日: 1,
+      后天: 2,
+      大后天: 3,
+    };
+    const h = applyMeridiem(Number(relMatch[3]), relMatch[2]);
+    const min = Number(relMatch[4]);
+    if (h < 0 || h > 23 || min < 0 || min > 59) return null;
+    const dt = new Date(now.getFullYear(), now.getMonth(), now.getDate() + offsets[relMatch[1]], h, min, 0, 0);
+    return Number.isNaN(dt.getTime()) ? null : dt;
+  }
+
+  const shortMatch =
+    /(?:(?<!\d)(\d{1,2})[-/月](\d{1,2})[日号]?)\s+(?:(上午|中午|下午|晚上)\s*)?(\d{1,2})[:：](\d{2})(?:[:：]\d{2})?/.exec(
+      text,
+    );
+  if (shortMatch) {
+    return buildDate(
+      now.getFullYear(),
+      Number(shortMatch[1]),
+      Number(shortMatch[2]),
+      applyMeridiem(Number(shortMatch[4]), shortMatch[3]),
+      Number(shortMatch[5]),
+    );
+  }
+
+  return null;
+}
+
 function nowIsoLocal(): string {
   const now = new Date();
   const pad = (n: number) => String(n).padStart(2, "0");
@@ -427,6 +575,7 @@ export class FakeTauriBackend {
       bundles: clone(init.bundles ?? {}),
       openedExternalUrls: [],
       followupDraftOverrides: {},
+      offerAdviceOverride: init.offerAdviceOverride ? clone(init.offerAdviceOverride) : null,
       callLog: [],
     };
   }
@@ -871,13 +1020,13 @@ export class FakeTauriBackend {
 
       case "job_update_crm": {
         const id = String(args.id ?? "");
-        const patch = (args.patch ?? {}) as JobCrmPatch;
+        const patch = (args.patch ?? {}) as JobCrmPatchWithTags;
         const idx = this.state.jobs.findIndex((j) => j.id === id);
         if (idx === -1) {
           return err(`岗位不存在: ${id}`, "validation");
         }
         const current = this.state.jobs[idx];
-        const next: JobListItem = { ...clone(current) };
+        const next: JobListItemWithTags = { ...clone(current) };
 
         if (patch.pipeline_stage !== undefined) {
           next.pipeline_stage = patch.pipeline_stage;
@@ -895,6 +1044,9 @@ export class FakeTauriBackend {
         }
         if (patch.offer_package !== undefined) {
           next.offer_package = clone(patch.offer_package);
+        }
+        if (patch.tags !== undefined) {
+          next.tags = normalizeJobTags(patch.tags);
         }
         // Preserve RPA flags explicitly (never clobber)
         next.is_reply = current.is_reply;
@@ -962,6 +1114,46 @@ export class FakeTauriBackend {
           await this.emit("job-data-changed", {});
         }
         return ok(updated);
+      }
+
+      case "job_batch_update_tags": {
+        const rawIds = Array.isArray(args.ids)
+          ? args.ids
+          : Array.isArray(args.jobIds)
+            ? args.jobIds
+            : [];
+        const targetIds = new Set(rawIds.map(String));
+        const toAdd = normalizeJobTags(args.addTags);
+        const toRemoveSet = new Set(
+          normalizeJobTags(args.removeTags).map((tag) => tag.toLowerCase()),
+        );
+        if (targetIds.size === 0 || (toAdd.length === 0 && toRemoveSet.size === 0)) {
+          return ok(0);
+        }
+        let modified = 0;
+        const nowStr = nowIsoLocal();
+        for (const job of this.state.jobs) {
+          if (!targetIds.has(job.id)) continue;
+          const taggedJob = job as JobListItemWithTags;
+          const rawPrev = Array.isArray(taggedJob.tags) ? taggedJob.tags : [];
+          const prevNormalized = normalizeJobTags(rawPrev);
+          const remaining = prevNormalized.filter(
+            (tag) => !toRemoveSet.has(tag.toLowerCase()),
+          );
+          const nextTags = normalizeJobTags([...remaining, ...toAdd]);
+          const changed =
+            rawPrev.length !== nextTags.length ||
+            rawPrev.some((val, i) => val !== nextTags[i]);
+          if (changed) {
+            taggedJob.tags = nextTags;
+            taggedJob.updated_at = nowStr;
+            modified += 1;
+          }
+        }
+        if (modified > 0) {
+          await this.emit("job-data-changed", {});
+        }
+        return ok(modified);
       }
 
       case "job_batch_blacklist_companies": {
@@ -1496,18 +1688,9 @@ export class FakeTauriBackend {
         if (!resumeContent) {
           return err("简历内容不能为空", "validation");
         }
-        const hasUsablePrimary = isLlmServiceUsable(this.state.config.llm_config);
-        const hasUsableFallback = (this.state.config.llm_fallbacks ?? []).some(
-          (fb) => fb.enabled && isLlmServiceUsable(fb),
-        );
-        const hasAnyConfigured =
-          this.state.config.llm_config !== null ||
-          (this.state.config.llm_fallbacks ?? []).some((fb) => fb.enabled);
-        if (this.state.config.llm_enabled === false && hasAnyConfigured) {
-          return err("大模型已停用，请先启用模型服务", "configuration");
-        }
-        if (!hasUsablePrimary && !hasUsableFallback) {
-          return err("请先配置大模型服务", "configuration");
+        const llmError = this.validateUsableLlm();
+        if (llmError) {
+          return llmError;
         }
         const suggestion: ResumeBootstrapSuggestion = {
           suggested_profile_name: "高级 Rust / 后端开发",
@@ -1810,6 +1993,36 @@ export class FakeTauriBackend {
         return ok(markdown);
       }
 
+      case "list_interview_conflicts": {
+        const rawBuffer =
+          typeof args.bufferMinutes === "number" && Number.isFinite(args.bufferMinutes)
+            ? args.bufferMinutes
+            : 60;
+        const bufferMinutes = Math.max(0, Math.min(1440, Math.floor(rawBuffer)));
+        return ok(this.computeInterviewConflicts(bufferMinutes));
+      }
+
+      case "job_generate_offer_advice": {
+        const jobIds = Array.isArray(args.jobIds)
+          ? args.jobIds.map(String).filter((id) => id.trim().length > 0)
+          : [];
+        if (jobIds.length === 0) {
+          return err("请至少选择一个 Offer 岗位", "validation");
+        }
+        const llmError = this.validateUsableLlm();
+        if (llmError) {
+          return llmError;
+        }
+        if (this.state.offerAdviceOverride) {
+          return ok(clone(this.state.offerAdviceOverride));
+        }
+        const targetJobId =
+          typeof args.targetJobId === "string" && args.targetJobId.trim()
+            ? args.targetJobId.trim()
+            : null;
+        return this.buildOfferAdviceReport(jobIds, targetJobId);
+      }
+
       default:
         return ok(null);
     }
@@ -2023,6 +2236,11 @@ export class FakeTauriBackend {
       if (job.company_name) {
         pushCandidate(evaluateField("company", 95, [job.company_name], jobTokenHits));
       }
+      const tags = normalizeJobTags((job as JobListItemWithTags).tags);
+      if (tags.length > 0) {
+        const tagEntries = tags.length > 1 ? [...tags, tags.join(" · ")] : tags;
+        pushCandidate(evaluateField("tags", 90, tagEntries, jobTokenHits));
+      }
       if (job.notes?.trim()) {
         pushCandidate(evaluateField("notes", 85, [job.notes], jobTokenHits));
       }
@@ -2216,6 +2434,212 @@ export class FakeTauriBackend {
       }
     }
     return lines.join("\n");
+  }
+
+  private validateUsableLlm(): CommandResult<never> | null {
+    const hasUsablePrimary = isLlmServiceUsable(this.state.config.llm_config);
+    const hasUsableFallback = (this.state.config.llm_fallbacks ?? []).some(
+      (fb) => fb.enabled && isLlmServiceUsable(fb),
+    );
+    const hasAnyConfigured =
+      this.state.config.llm_config !== null ||
+      (this.state.config.llm_fallbacks ?? []).some((fb) => fb.enabled);
+    if (this.state.config.llm_enabled === false && hasAnyConfigured) {
+      return err("大模型已停用，请先启用模型服务", "configuration");
+    }
+    if (!hasUsablePrimary && !hasUsableFallback) {
+      return err("请先配置大模型服务", "configuration");
+    }
+    return null;
+  }
+
+  private computeInterviewConflicts(bufferMinutes: number): FakeInterviewConflictPair[] {
+    if (bufferMinutes <= 0) return [];
+    const bufferMs = bufferMinutes * 60_000;
+    const now = new Date();
+    const slots: FakeInterviewConflictSide[] = [];
+
+    for (const job of this.state.jobs) {
+      const stage = computeEffectiveStage(job);
+      if (stage === "rejected" || stage === "archived") continue;
+
+      const activeTimestamps = new Set<number>();
+      const inactiveTimestamps = new Set<number>();
+
+      for (const round of job.interview_rounds ?? []) {
+        const outcome = (round.outcome ?? "scheduled").trim().toLowerCase();
+        const isInactive = outcome === "passed" || outcome === "rejected";
+        const parsed = parseLocalInterviewDateTime(round.scheduled_at, now);
+        if (!parsed) continue;
+        const ms = parsed.getTime();
+        if (isInactive) {
+          inactiveTimestamps.add(ms);
+          continue;
+        }
+        activeTimestamps.add(ms);
+        slots.push({
+          job_id: job.id,
+          company_name: job.company_name,
+          job_title: job.title,
+          round_name: round.round_name?.trim() || "面试",
+          starts_at: formatLocalInterviewDateTime(parsed),
+          starts_at_ms: ms,
+          meeting_link: round.meeting_link?.trim() || null,
+        });
+      }
+
+      const parsedAt = parseLocalInterviewDateTime(job.interview_at, now);
+      if (parsedAt) {
+        const ms = parsedAt.getTime();
+        if (!inactiveTimestamps.has(ms) && !activeTimestamps.has(ms)) {
+          slots.push({
+            job_id: job.id,
+            company_name: job.company_name,
+            job_title: job.title,
+            round_name: "面试",
+            starts_at: formatLocalInterviewDateTime(parsedAt),
+            starts_at_ms: ms,
+            meeting_link: null,
+          });
+        }
+      }
+    }
+
+    slots.sort(
+      (a, b) =>
+        a.starts_at_ms - b.starts_at_ms ||
+        a.job_id.localeCompare(b.job_id) ||
+        a.round_name.localeCompare(b.round_name),
+    );
+
+    const pairs: FakeInterviewConflictPair[] = [];
+    for (let i = 0; i < slots.length; i += 1) {
+      const first = slots[i];
+      for (let j = i + 1; j < slots.length; j += 1) {
+        const second = slots[j];
+        const diffMs = second.starts_at_ms - first.starts_at_ms;
+        if (diffMs >= bufferMs) break;
+        if (first.job_id === second.job_id) continue;
+        pairs.push({
+          first,
+          second,
+          gap_minutes: Math.round(diffMs / 60_000),
+        });
+      }
+    }
+    return pairs;
+  }
+
+  private buildOfferAdviceReport(
+    jobIds: string[],
+    targetJobId: string | null,
+  ): CommandResult<FakeOfferAdvisorReport> {
+    const selectedJobs = jobIds
+      .map((id) => this.state.jobs.find((job) => job.id === id))
+      .filter((job): job is JobListItem => Boolean(job));
+
+    if (selectedJobs.length === 0) {
+      return err("未找到对应的 Offer 岗位", "validation");
+    }
+
+    const calcAnnualWan = (job: JobListItem): number => {
+      const base = job.offer_package?.base_monthly_k;
+      const months = job.offer_package?.months;
+      if (
+        typeof base === "number" &&
+        Number.isFinite(base) &&
+        base > 0 &&
+        typeof months === "number" &&
+        Number.isFinite(months) &&
+        months > 0
+      ) {
+        return Number(((base * months) / 10).toFixed(1));
+      }
+      return -1;
+    };
+
+    const getMatchScore = (job: JobListItem): number => {
+      const analysis = this.state.analyses[job.id];
+      if (analysis && hasCompletedAnalysisScore(analysis)) {
+        return analysis.match_score;
+      }
+      return typeof job.pre_match_score === "number" ? job.pre_match_score : 0;
+    };
+
+    const byAnnual = [...selectedJobs].sort(
+      (a, b) => calcAnnualWan(b) - calcAnnualWan(a) || getMatchScore(b) - getMatchScore(a),
+    );
+    const byMatch = [...selectedJobs].sort(
+      (a, b) => getMatchScore(b) - getMatchScore(a) || calcAnnualWan(b) - calcAnnualWan(a),
+    );
+
+    const recommendedJob = byAnnual[0];
+    const bestMatchJob = byMatch[0];
+    const targetJob =
+      (targetJobId ? selectedJobs.find((job) => job.id === targetJobId) : null) ??
+      selectedJobs[0];
+    const topAnnual = calcAnnualWan(recommendedJob);
+
+    const deadlineReminders = selectedJobs
+      .filter((job) => Boolean(job.offer_package?.deadline?.trim()))
+      .map(
+        (job) =>
+          `${job.company_name} 截止日期 ${job.offer_package?.deadline?.trim()}，建议提前 2 天完成谈薪与确认`,
+      );
+    if (deadlineReminders.length === 0) {
+      deadlineReminders.push("建议向各家 HR 确认书面 Offer 有效期，避免错过决策窗口");
+    }
+
+    const report: FakeOfferAdvisorReport = {
+      recommended_job_id: recommendedJob.id,
+      summary: `综合年包、岗位匹配度与成长空间，优先推荐 ${recommendedJob.company_name} 的 ${recommendedJob.title}，并可将竞品方案作为锚点与 ${targetJob.company_name} 沟通提升总包。`,
+      dimensions: [
+        {
+          dimension: "现金总包",
+          winner_company: recommendedJob.company_name,
+          analysis:
+            topAnnual > 0
+              ? `${recommendedJob.company_name} 预估年包约 ${topAnnual.toFixed(1)} 万，现金回报更具优势。`
+              : `${recommendedJob.company_name} 薪资结构相对明确，可作为谈薪基准。`,
+        },
+        {
+          dimension: "岗位匹配度",
+          winner_company: bestMatchJob.company_name,
+          analysis: `${bestMatchJob.company_name} 与当前技术栈及长期职业路径契合度更高。`,
+        },
+      ],
+      offer_assessments: selectedJobs.map((job) => {
+        const annual = calcAnnualWan(job);
+        const score = getMatchScore(job);
+        return {
+          job_id: job.id,
+          company_name: job.company_name,
+          pros: [
+            `${job.title} 核心职责清晰`,
+            annual > 0 ? `预估年包约 ${annual.toFixed(1)} 万` : "薪酬框架明确",
+            ...(score > 0 ? [`岗位匹配度 ${score} 分`] : []),
+          ],
+          cons: [
+            job.offer_package?.equity_note?.trim()
+              ? "需进一步核实股票归属与行权条件"
+              : "缺少明确长期激励条款",
+          ],
+          risk_flags: [
+            job.offer_package?.deadline?.trim()
+              ? `需在 ${job.offer_package.deadline.trim()} 前确认答复`
+              : "建议书面确认试用期薪资与年终奖基数",
+          ],
+        };
+      }),
+      negotiation_strategy: [
+        `以 ${targetJob.company_name} 作为重点谈薪对象，突出核心交付业绩与岗位稀缺性。`,
+        "优先争取 Base 月薪或一次性签字费上浮，并同步确认年终奖发放基数。",
+      ],
+      counter_offer_script: `您好，非常感谢 ${targetJob.company_name} 团队对我的认可。我对「${targetJob.title}」的业务方向很有热情，目前手里也有其他接近最终确认的 Offer，综合考虑总包与通勤成本，如果贵司能在 Base 或签字费上再做一定幅度提升，我可以优先确认入职，期待您的反馈。`,
+      deadline_reminders: deadlineReminders,
+    };
+
+    return ok(report);
   }
 }
 

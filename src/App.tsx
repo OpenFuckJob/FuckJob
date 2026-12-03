@@ -166,6 +166,7 @@ function areJobListsEqual(prev: JobListItem[], next: JobListItem[]): boolean {
       a.source_url !== b.source_url ||
       JSON.stringify(a.interview_rounds ?? null) !== JSON.stringify(b.interview_rounds ?? null) ||
       JSON.stringify(a.offer_package ?? null) !== JSON.stringify(b.offer_package ?? null) ||
+      JSON.stringify(a.tags ?? null) !== JSON.stringify(b.tags ?? null) ||
       JSON.stringify(a.extracted_interview_hint ?? null) !==
         JSON.stringify(b.extracted_interview_hint ?? null) ||
       JSON.stringify(a.cross_platform_siblings ?? null) !==
@@ -212,6 +213,7 @@ function MainShell({
   const [focusJobId, setFocusJobId] = useState<string | null>(null);
   const [inspectJobId, setInspectJobId] = useState<string | null>(null);
   const [openInsightsToken, setOpenInsightsToken] = useState(0);
+  const [openAgendaToken, setOpenAgendaToken] = useState(0);
   const [cachedJobs, setCachedJobs] = useState<JobListItem[]>([]);
   const [jobsLoaded, setJobsLoaded] = useState(false);
   const [syncMetaList, setSyncMetaList] = useState<PlatformSyncMeta[]>([]);
@@ -433,6 +435,11 @@ function MainShell({
   const openInsights = useCallback(() => {
     setActiveTab("job-data");
     setOpenInsightsToken((token) => token + 1);
+  }, []);
+
+  const openInterviewAgenda = useCallback(() => {
+    setActiveTab("job-data");
+    setOpenAgendaToken((token) => token + 1);
   }, []);
 
   const openQuickFilter = useCallback((filter: QuickFilter) => {
@@ -1243,6 +1250,7 @@ function MainShell({
           highMatchScore={getAnalysisConfig(activeProfile).high_match_score}
           onBlacklistCompany={blacklistCompany}
           openInsightsToken={openInsightsToken}
+          openAgendaToken={openAgendaToken}
           inspectJobId={inspectJobId}
           onInspectHandled={clearInspectJob}
           onConfigRefresh={onConfigImported}
@@ -1393,6 +1401,7 @@ function MainShell({
             onOpenInsights={openInsights}
             onOpenManualReview={openReviewDrawer}
             onOpenQuickFilter={openQuickFilter}
+            onOpenInterviewAgenda={openInterviewAgenda}
             onOpenOfferComparison={openOfferComparison}
             onOpenDecisionAudit={openDecisionAudit}
             onSendDailyDigest={handleSendDailyDigestFromPalette}

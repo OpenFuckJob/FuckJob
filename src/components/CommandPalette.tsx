@@ -58,6 +58,7 @@ export interface CommandPaletteProps {
   onOpenInsights: () => void;
   onOpenManualReview: () => void;
   onOpenQuickFilter: (filter: QuickFilter) => void;
+  onOpenInterviewAgenda?: () => void;
   onOpenOfferComparison: () => void;
   onOpenDecisionAudit: () => void;
   onSendDailyDigest: () => void;
@@ -155,6 +156,7 @@ export default function CommandPalette({
   onOpenInsights,
   onOpenManualReview,
   onOpenQuickFilter,
+  onOpenInterviewAgenda,
   onOpenOfferComparison,
   onOpenDecisionAudit,
   onSendDailyDigest,
@@ -352,6 +354,20 @@ export default function CommandPalette({
         onSelect: () => onOpenQuickFilter("high_match"),
       },
       {
+        id: "action:open-agenda",
+        group: "actions",
+        title: "打开面试日程",
+        keywords: "agenda schedule 面试 日程 冲突 日历",
+        icon: <IconCalendarSpark size={15} />,
+        onSelect: () => {
+          if (onOpenInterviewAgenda) {
+            onOpenInterviewAgenda();
+          } else {
+            onOpenQuickFilter("interview");
+          }
+        },
+      },
+      {
         id: "action:open-offer-compare",
         group: "actions",
         title: "打开 Offer 对比",
@@ -495,15 +511,21 @@ export default function CommandPalette({
 
       const notesText = job.notes?.trim() ?? "";
       const latestMsgText = job.latest_message?.trim() ?? "";
+      const tagsText = (job.tags ?? []).join(" ").trim();
       const notesScore = hasQuery && notesText ? fuzzyScore(query, notesText) : 0;
       const latestMsgScore = hasQuery && latestMsgText ? fuzzyScore(query, latestMsgText) : 0;
+      const tagsScore = hasQuery && tagsText ? fuzzyScore(query, tagsText) : 0;
 
       let score = primaryScore;
       let matchFieldLabel: string | undefined;
       let snippet: string | undefined;
 
       if (hasQuery && primaryScore <= 0) {
-        if (notesScore >= latestMsgScore && notesScore > 0) {
+        if (tagsScore >= notesScore && tagsScore >= latestMsgScore && tagsScore > 0) {
+          score = Math.max(1, Math.round(tagsScore * 0.9));
+          matchFieldLabel = formatWorkspaceSearchField("tags");
+          snippet = (job.tags ?? []).join(" · ");
+        } else if (notesScore >= latestMsgScore && notesScore > 0) {
           score = Math.max(1, Math.round(notesScore * 0.85));
           matchFieldLabel = formatWorkspaceSearchField("notes");
           snippet = extractLocalSnippet(notesText, query);
@@ -610,6 +632,7 @@ export default function CommandPalette({
     onNavigateTab,
     onOpenDecisionAudit,
     onOpenInsights,
+    onOpenInterviewAgenda,
     onOpenManualReview,
     onOpenOfferComparison,
     onOpenQuickFilter,

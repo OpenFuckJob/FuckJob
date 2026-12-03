@@ -61,6 +61,7 @@ pub fn canonical_task_kind(task_name: &str) -> &str {
         "51job直接投递决策" | "job51_apply" => "job51_apply",
         "简历解析" | "resume_parse" => "resume_parse",
         "简历生成方案" | "resume_bootstrap" => "resume_bootstrap",
+        "Offer 对比与谈薪建议" | "offer_advisor" => "offer_advisor",
         other if !other.is_empty() => other,
         _ => "other",
     }
@@ -2178,6 +2179,11 @@ mod tests {
         assert_eq!(super::canonical_task_kind("筛选关键词提取"), "keyword_filter");
         assert_eq!(super::canonical_task_kind("resume_bootstrap"), "resume_bootstrap");
         assert_eq!(super::canonical_task_kind("简历生成方案"), "resume_bootstrap");
+        assert_eq!(super::canonical_task_kind("offer_advisor"), "offer_advisor");
+        assert_eq!(
+            super::canonical_task_kind("Offer 对比与谈薪建议"),
+            "offer_advisor"
+        );
         assert_eq!(super::canonical_task_kind("preview_greet"), "preview_greet");
         assert_eq!(super::canonical_task_kind("preview_reply"), "preview_reply");
         assert_eq!(super::canonical_task_kind(""), "other");

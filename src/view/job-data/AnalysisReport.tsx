@@ -5,9 +5,11 @@ import {
   Collapse,
   Descriptions,
   Empty,
+  Input,
   Progress,
   Row,
   Col,
+  Segmented,
   Select,
   Space,
   Spin,
@@ -18,6 +20,7 @@ import {
 } from "antd";
 import {
   ArrowLeftOutlined,
+  CheckOutlined,
   CopyOutlined,
   DownloadOutlined,
   ThunderboltOutlined,
@@ -733,15 +736,92 @@ const SkillMatrixTab = ({ a }: { a: InterviewJobAnalysis }) => {
   );
 };
 
+export const SELF_TEST_STORAGE_KEY = "offerflow.interview_self_test.v1";
+
+function readSelfTestStore(): Record<string, string[]> {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return {};
+    const raw = window.localStorage.getItem(SELF_TEST_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return {};
+    }
+    const result: Record<string, string[]> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (Array.isArray(v)) {
+        result[k] = v.filter((item): item is string => typeof item === "string");
+      }
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+export function readMasteredQuestions(jobId: string): string[] {
+  if (!jobId) return [];
+  const store = readSelfTestStore();
+  return Array.from(new Set(store[jobId] ?? []));
+}
+
+export function writeMasteredQuestions(jobId: string, masteredIds: string[]): void {
+  if (!jobId) return;
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return;
+    const store = readSelfTestStore();
+    const unique = Array.from(
+      new Set(masteredIds.filter((id) => typeof id === "string" && id.length > 0)),
+    );
+    if (unique.length === 0) {
+      delete store[jobId];
+    } else {
+      store[jobId] = unique;
+    }
+    window.localStorage.setItem(SELF_TEST_STORAGE_KEY, JSON.stringify(store));
+  } catch {
+    // Ignore storage quota or restricted environment errors
+  }
+}
+
+type QuestionStudyMode = "read" | "quiz";
+
+const QUESTION_MODE_OPTIONS: Array<{ label: string; value: QuestionStudyMode }> = [
+  { label: "阅读模式", value: "read" },
+  { label: "自测模式", value: "quiz" },
+];
+
 const InterviewQuestionsTab = ({ a }: { a: InterviewJobAnalysis }) => {
   const allKeys = useMemo(
     () => a.likely_questions.map((_, idx) => String(idx)),
     [a.likely_questions],
   );
+  const questionEntries = useMemo(
+    () =>
+      a.likely_questions.map((q, index) => ({
+        q,
+        index,
+        questionKey: `${index}:${q.question.trim().slice(0, 48)}`,
+      })),
+    [a.likely_questions],
+  );
+  const validKeySet = useMemo(
+    () => new Set(questionEntries.map((entry) => entry.questionKey)),
+    [questionEntries],
+  );
+  const [mode, setMode] = useState<QuestionStudyMode>("read");
   const [activeKeys, setActiveKeys] = useState<string[]>([]);
+  const [revealedKeys, setRevealedKeys] = useState<Record<string, boolean>>({});
+  const [draftAnswers, setDraftAnswers] = useState<Record<string, string>>({});
+  const [masteredKeys, setMasteredKeys] = useState<string[]>(() =>
+    readMasteredQuestions(a.job_id),
+  );
 
   useEffect(() => {
     setActiveKeys([]);
+    setRevealedKeys({});
+    setDraftAnswers({});
+    setMasteredKeys(readMasteredQuestions(a.job_id));
   }, [a.job_id, a.analyzed_at]);
 
   if (a.likely_questions.length === 0) {
@@ -749,49 +829,184 @@ const InterviewQuestionsTab = ({ a }: { a: InterviewJobAnalysis }) => {
   }
 
   const allExpanded = activeKeys.length === allKeys.length;
+  const masteredSet = new Set(masteredKeys.filter((k) => validKeySet.has(k)));
+  const masteredCount = masteredSet.size;
+
+  const handleToggleMastered = (questionKey: string) => {
+    setMasteredKeys((prev) => {
+      const nextSet = new Set(prev);
+      if (nextSet.has(questionKey)) {
+        nextSet.delete(questionKey);
+      } else {
+        nextSet.add(questionKey);
+      }
+      const next = Array.from(nextSet);
+      writeMasteredQuestions(a.job_id, next);
+      return next;
+    });
+  };
+
+  const handleResetProgress = () => {
+    setMasteredKeys([]);
+    writeMasteredQuestions(a.job_id, []);
+  };
 
   return (
     <div className="analysis-inline-list">
-      <div className="analysis-inline-toolbar">
-        <Button
+      <div
+        className="analysis-inline-toolbar"
+        style={{
+          justifyContent: "space-between",
+          alignItems: "center",
+          flexWrap: "wrap",
+          gap: 8,
+        }}
+      >
+        <Segmented<QuestionStudyMode>
           size="small"
-          type="link"
-          style={{ padding: 0 }}
-          onClick={() => setActiveKeys(allExpanded ? [] : allKeys)}
-        >
-          {allExpanded ? "全部收起" : "全部展开"}
-        </Button>
+          value={mode}
+          onChange={setMode}
+          options={QUESTION_MODE_OPTIONS}
+        />
+        {mode === "read" ? (
+          <Button
+            size="small"
+            type="link"
+            style={{ padding: 0 }}
+            onClick={() => setActiveKeys(allExpanded ? [] : allKeys)}
+          >
+            {allExpanded ? "全部收起" : "全部展开"}
+          </Button>
+        ) : (
+          <Space size={8} align="center">
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              已掌握 {masteredCount} · 总计 {a.likely_questions.length}
+            </Typography.Text>
+            {masteredCount > 0 && (
+              <Button
+                size="small"
+                type="link"
+                style={{ padding: 0 }}
+                onClick={handleResetProgress}
+              >
+                重置进度
+              </Button>
+            )}
+          </Space>
+        )}
       </div>
-      <Collapse
-        size="small"
-        activeKey={activeKeys}
-        onChange={(keys) =>
-          setActiveKeys(Array.isArray(keys) ? keys.map(String) : [String(keys)])
-        }
-        items={a.likely_questions.map((q, idx) => ({
-          key: String(idx),
-          label: (
-            <div style={{ display: "flex", alignItems: "flex-start", gap: 8 }}>
-              <Tag style={{ margin: 0, flexShrink: 0 }}>{q.category}</Tag>
-              <Typography.Text strong style={{ lineHeight: 1.6 }}>
-                {q.question}
-              </Typography.Text>
-            </div>
-          ),
-          children: (
-            <div className="analysis-detail-grid">
-              <div className="analysis-detail-row">
-                <span className="analysis-detail-label">提问意图</span>
-                <div style={detailTextStyle}>{q.why}</div>
+      {mode === "read" ? (
+        <Collapse
+          size="small"
+          activeKey={activeKeys}
+          onChange={(keys) =>
+            setActiveKeys(Array.isArray(keys) ? keys.map(String) : [String(keys)])
+          }
+          items={a.likely_questions.map((q, idx) => ({
+            key: String(idx),
+            label: (
+              <div style={{ display: "flex", alignItems: "flex-start", gap: 8 }}>
+                <Tag style={{ margin: 0, flexShrink: 0 }}>{q.category}</Tag>
+                <Typography.Text strong style={{ lineHeight: 1.6 }}>
+                  {q.question}
+                </Typography.Text>
               </div>
-              <div className="analysis-detail-row">
-                <span className="analysis-detail-label">回答思路</span>
-                <div style={detailTextStyle}>{q.answer_outline}</div>
+            ),
+            children: (
+              <div className="analysis-detail-grid">
+                <div className="analysis-detail-row">
+                  <span className="analysis-detail-label">提问意图</span>
+                  <div style={detailTextStyle}>{q.why}</div>
+                </div>
+                <div className="analysis-detail-row">
+                  <span className="analysis-detail-label">回答思路</span>
+                  <div style={detailTextStyle}>{q.answer_outline}</div>
+                </div>
               </div>
-            </div>
-          ),
-        }))}
-      />
+            ),
+          }))}
+        />
+      ) : (
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          {questionEntries.map(({ q, index, questionKey }) => {
+            const isRevealed = Boolean(revealedKeys[questionKey]);
+            const isMastered = masteredSet.has(questionKey);
+            return (
+              <Card key={questionKey} size="small">
+                <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  <div style={{ display: "flex", alignItems: "flex-start", gap: 8 }}>
+                    <Tag style={{ margin: 0, flexShrink: 0 }}>{q.category}</Tag>
+                    <Typography.Text strong style={{ lineHeight: 1.6 }}>
+                      {q.question}
+                    </Typography.Text>
+                  </div>
+                  {q.why?.trim() && (
+                    <div className="analysis-detail-row">
+                      <span className="analysis-detail-label">提问意图</span>
+                      <div style={detailTextStyle}>{q.why}</div>
+                    </div>
+                  )}
+                  <Input.TextArea
+                    rows={2}
+                    value={draftAnswers[questionKey] ?? ""}
+                    onChange={(event) =>
+                      setDraftAnswers((prev) => ({
+                        ...prev,
+                        [questionKey]: event.target.value,
+                      }))
+                    }
+                    placeholder="先写下你的回答要点..."
+                    aria-label={`回答要点 ${index + 1}`}
+                  />
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      flexWrap: "wrap",
+                      gap: 8,
+                    }}
+                  >
+                    <Button
+                      size="small"
+                      onClick={() =>
+                        setRevealedKeys((prev) => ({
+                          ...prev,
+                          [questionKey]: !prev[questionKey],
+                        }))
+                      }
+                    >
+                      {isRevealed ? "收起参考要点" : "显示参考要点"}
+                    </Button>
+                    <Button
+                      size="small"
+                      type={isMastered ? "primary" : "default"}
+                      icon={isMastered ? <CheckOutlined /> : undefined}
+                      onClick={() => handleToggleMastered(questionKey)}
+                    >
+                      {isMastered ? "已掌握" : "标记已掌握"}
+                    </Button>
+                  </div>
+                  {isRevealed && (
+                    <div
+                      className="analysis-detail-row"
+                      style={{
+                        padding: "8px 10px",
+                        borderRadius: 8,
+                        border: "1px solid var(--of-border)",
+                        background: "var(--of-surface-subtle)",
+                      }}
+                    >
+                      <span className="analysis-detail-label">参考要点</span>
+                      <div style={detailTextStyle}>{q.answer_outline}</div>
+                    </div>
+                  )}
+                </div>
+              </Card>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 };

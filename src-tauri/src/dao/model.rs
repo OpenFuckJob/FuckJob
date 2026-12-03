@@ -245,6 +245,10 @@ pub struct JobDetail {
     #[serde(default)]
     pub offer_package: Option<OfferPackage>,
 
+    /// 用户自定义标签（去重后最多 12 个）
+    #[serde(default)]
+    pub tags: Vec<String>,
+
     /// 招聘者活跃度文本（例如：刚刚活跃 / 本周活跃 / 2天前在线）
     #[serde(default)]
     pub recruiter_active_time: Option<String>,

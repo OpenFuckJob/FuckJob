@@ -1146,6 +1146,210 @@ impl AgentTask for ResumeBootstrapTask<'_> {
     }
 }
 
+// ================================
+// Offer 权衡对比与谈薪建议
+// ================================
+
+const OFFER_SUMMARY_LIMIT: usize = 12_000;
+const MAX_OFFER_ADVICE_DIMENSIONS: usize = 8;
+const MAX_OFFER_ADVICE_ASSESSMENTS: usize = 8;
+const MAX_OFFER_ADVICE_BULLETS: usize = 6;
+const MAX_OFFER_ADVICE_STRATEGIES: usize = 8;
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct OfferAdviceDimension {
+    #[serde(default)]
+    pub dimension: String,
+    #[serde(default)]
+    pub winner_company: String,
+    #[serde(default)]
+    pub analysis: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct OfferAssessment {
+    #[serde(default)]
+    pub job_id: String,
+    #[serde(default)]
+    pub company_name: String,
+    #[serde(default)]
+    pub pros: Vec<String>,
+    #[serde(default)]
+    pub cons: Vec<String>,
+    #[serde(default)]
+    pub risk_flags: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct OfferAdvisorReport {
+    #[serde(default)]
+    pub recommended_job_id: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub dimensions: Vec<OfferAdviceDimension>,
+    #[serde(default)]
+    pub offer_assessments: Vec<OfferAssessment>,
+    #[serde(default)]
+    pub negotiation_strategy: Vec<String>,
+    #[serde(default)]
+    pub counter_offer_script: String,
+    #[serde(default)]
+    pub deadline_reminders: Vec<String>,
+}
+
+/// 按需跨 Offer 综合权衡与只读谈薪话术生成任务。
+///
+/// 使用 `prompts::compose` 单趟替换外部不可信文本（Offer 摘要、备注、标签、简历），
+/// 避免 `{{var}}` 模板语法触发渲染异常；结果经过占位符与拒答体检。
+pub struct OfferAdvisorTask<'a> {
+    offers_summary: &'a str,
+    target_company: &'a str,
+    resume_context: &'a str,
+}
+
+impl<'a> OfferAdvisorTask<'a> {
+    pub fn new(
+        offers_summary: &'a str,
+        target_company: &'a str,
+        resume_context: &'a str,
+    ) -> Self {
+        Self {
+            offers_summary,
+            target_company,
+            resume_context,
+        }
+    }
+}
+
+impl AgentTask for OfferAdvisorTask<'_> {
+    type Output = OfferAdvisorReport;
+
+    fn name(&self) -> &'static str {
+        "offer_advisor"
+    }
+
+    fn prompt_template(&self) -> Result<String, AppError> {
+        Ok(prompts::with_shared(prompts::OFFER_ADVISOR))
+    }
+
+    fn params(&self) -> Result<Value, AppError> {
+        Ok(json!({}))
+    }
+
+    fn build_prompt(&self) -> Result<String, AppError> {
+        let trimmed_offers = self.offers_summary.trim();
+        if trimmed_offers.is_empty() {
+            return Err(AppError::validation("至少需要提供一个 Offer 岗位信息"));
+        }
+        let offers = clip(trimmed_offers, OFFER_SUMMARY_LIMIT);
+        let target_company = {
+            let trimmed = self.target_company.trim();
+            if trimmed.is_empty() {
+                "最优先的目标 Offer 公司"
+            } else {
+                trimmed
+            }
+        };
+        let resume = normalize_optional_context(self.resume_context);
+
+        Ok(prompts::compose(
+            &self.prompt_template()?,
+            &[
+                ("OFFERS_SUMMARY", &offers),
+                ("TARGET_COMPANY", target_company),
+                ("RESUME_CONTEXT", &resume),
+            ],
+        ))
+    }
+
+    fn parse(&self, raw: &str) -> Result<Self::Output, String> {
+        let sanitized = output::sanitize(raw);
+        let json = output::extract_json(&sanitized)
+            .or_else(|| output::extract_json(raw))
+            .ok_or_else(|| "输出里没有找到 JSON 对象".to_string())?;
+        let parsed: OfferAdvisorReport =
+            serde_json::from_str(json).map_err(|error| format!("JSON 结构不符合要求：{error}"))?;
+
+        let dimensions = parsed
+            .dimensions
+            .into_iter()
+            .filter_map(|item| {
+                let dimension = item.dimension.trim().to_string();
+                let winner_company = item.winner_company.trim().to_string();
+                let analysis = item.analysis.trim().to_string();
+                (!dimension.is_empty() || !analysis.is_empty()).then_some(OfferAdviceDimension {
+                    dimension,
+                    winner_company,
+                    analysis,
+                })
+            })
+            .take(MAX_OFFER_ADVICE_DIMENSIONS)
+            .collect();
+
+        let offer_assessments = parsed
+            .offer_assessments
+            .into_iter()
+            .filter_map(|item| {
+                let job_id = item.job_id.trim().to_string();
+                let company_name = item.company_name.trim().to_string();
+                (!job_id.is_empty() || !company_name.is_empty()).then_some(OfferAssessment {
+                    job_id,
+                    company_name,
+                    pros: normalize_bounded_terms(item.pros, MAX_OFFER_ADVICE_BULLETS),
+                    cons: normalize_bounded_terms(item.cons, MAX_OFFER_ADVICE_BULLETS),
+                    risk_flags: normalize_bounded_terms(item.risk_flags, MAX_OFFER_ADVICE_BULLETS),
+                })
+            })
+            .take(MAX_OFFER_ADVICE_ASSESSMENTS)
+            .collect();
+
+        Ok(OfferAdvisorReport {
+            recommended_job_id: parsed.recommended_job_id.trim().to_string(),
+            summary: parsed.summary.trim().to_string(),
+            dimensions,
+            offer_assessments,
+            negotiation_strategy: normalize_bounded_terms(
+                parsed.negotiation_strategy,
+                MAX_OFFER_ADVICE_STRATEGIES,
+            ),
+            counter_offer_script: parsed.counter_offer_script.trim().to_string(),
+            deadline_reminders: normalize_bounded_terms(
+                parsed.deadline_reminders,
+                MAX_OFFER_ADVICE_STRATEGIES,
+            ),
+        })
+    }
+
+    fn validate(&self, report: &Self::Output) -> Result<(), String> {
+        if report.summary.trim().is_empty() {
+            return Err("summary 不能为空，请给出 Offer 综合权衡结论".to_string());
+        }
+        if report.counter_offer_script.trim().is_empty() {
+            return Err(
+                "counter_offer_script 不能为空，请生成可直接复制发给 HR 的礼貌谈薪话术".to_string(),
+            );
+        }
+        if output::looks_like_refusal(&report.summary)
+            || output::looks_like_refusal(&report.counter_offer_script)
+        {
+            return Err("输出包含拒答话术，请直接给出 Offer 权衡建议与可用谈薪话术".to_string());
+        }
+        if output::has_placeholder(&report.counter_offer_script) {
+            return Err(
+                "counter_offer_script 里残留了未填充的占位符，请使用真实公司名、具体薪资区间或自然稳妥的表述替换"
+                    .to_string(),
+            );
+        }
+        if output::has_placeholder(&report.summary) {
+            return Err(
+                "summary 里残留了未填充的占位符，请使用真实公司名与具体对比事实表述".to_string(),
+            );
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1401,6 +1605,7 @@ mod tests {
             interview_at: None,
             interview_rounds: Vec::new(),
             offer_package: None,
+            tags: Vec::new(),
             recruiter_active_time: None,
             pre_match_score: None,
             pre_match_reason: None,
@@ -1455,6 +1660,7 @@ mod tests {
             interview_at: None,
             interview_rounds: Vec::new(),
             offer_package: None,
+            tags: Vec::new(),
             recruiter_active_time: None,
             pre_match_score: None,
             pre_match_reason: None,
@@ -1524,6 +1730,7 @@ mod tests {
             interview_at: None,
             interview_rounds: Vec::new(),
             offer_package: None,
+            tags: Vec::new(),
             recruiter_active_time: None,
             pre_match_score: None,
             pre_match_reason: None,
@@ -1587,6 +1794,7 @@ mod tests {
             interview_at: None,
             interview_rounds: Vec::new(),
             offer_package: None,
+            tags: Vec::new(),
             recruiter_active_time: None,
             pre_match_score: None,
             pre_match_reason: None,
@@ -1726,5 +1934,115 @@ mod tests {
         let mut with_placeholder = minimal.clone();
         with_placeholder.greeting_template = "您好，我有X年Rust经验，期待加入XX公司".into();
         assert!(task.validate(&with_placeholder).is_err());
+    }
+
+    #[test]
+    fn offer_advisor_prompt_includes_anti_injection_and_passes_through_template_braces_safely() {
+        let offers = "1. 星辰科技 Rust 架构师（job_id: boss:1）：45K*15薪，备注含 {{user.salary}} 与 {{__OFFERS_SUMMARY__}}";
+        let resume = "6年分布式研发，精通 Helm {{ .Values.tag }} 与 {{__NO_INJECTION__}}";
+        let task = OfferAdvisorTask::new(offers, "星辰科技", resume);
+        assert_eq!(task.name(), "offer_advisor");
+        assert_eq!(task.max_rounds(), 2);
+
+        let prompt = task
+            .build_prompt()
+            .expect("含模板花括号与双下划线记号的 Offer 摘要必须安全渲染");
+
+        assert!(prompt.contains("星辰科技"));
+        assert!(prompt.contains("{{user.salary}}"));
+        assert!(prompt.contains("{{__OFFERS_SUMMARY__}}"));
+        assert!(prompt.contains("{{ .Values.tag }}"));
+        assert!(prompt.contains("{{__NO_INJECTION__}}"));
+        assert!(prompt.contains(prompts::NO_INJECTION));
+        assert!(prompt.contains(prompts::JSON_ONLY));
+        assert!(!prompt.contains("{{__JSON_ONLY__}}"));
+        assert!(!prompt.contains("{{__TARGET_COMPANY__}}"));
+        assert!(!prompt.contains("{{__RESUME_CONTEXT__}}"));
+
+        // 空白 Offer 摘要直接拒绝
+        assert!(OfferAdvisorTask::new("   \n ", "星辰科技", "")
+            .build_prompt()
+            .is_err());
+    }
+
+    #[test]
+    fn offer_advisor_parses_normalizes_and_rejects_placeholders_and_missing_fields() {
+        let task = OfferAdvisorTask::new("1. 星辰科技 45K*15\n2. 极光云 42K*16", "星辰科技", "");
+        let raw = r#"<think>先算一下税前总包和期权折价 {内部草稿}</think>
+好的，以下是我为您整理的 Offer 对比与谈薪建议：
+```json
+{
+  "recommended_job_id": "  boss:1  ",
+  "summary": "  综合现金确定性与通勤成本，优先推荐星辰科技，可借极光云的 16 薪总包向星辰科技争取小幅上调签字费或月薪。  ",
+  "dimensions": [
+    { "dimension": " 薪酬回报 ", "winner_company": " 极光云 ", "analysis": " 账面年包略高约 2 万 " },
+    { "dimension": " ", "winner_company": " ", "analysis": " " }
+  ],
+  "offer_assessments": [
+    {
+      "job_id": " boss:1 ",
+      "company_name": " 星辰科技 ",
+      "pros": [" 核心架构组 ", "核心架构组", "通勤25分钟"],
+      "cons": [" 年终浮动较大 "],
+      "risk_flags": [" 截止日期临近 ", ""]
+    }
+  ],
+  "negotiation_strategy": [
+    " 强调已拿到同级别竞争 Offer，聚焦总包差额而非单点压价 ",
+    "强调已拿到同级别竞争 Offer，聚焦总包差额而非单点压价",
+    " 同步申请延长 3 个工作日做最终决策 "
+  ],
+  "counter_offer_script": "  您好，非常感谢星辰科技团队的认可，我对核心架构组的工作方向非常有期待。目前我手头还有另一份总包略高的正式 Offer，考虑到更倾向加入星辰科技，不知在月薪或签字费上是否还有进一步沟通的空间？如能适当拉近差距，我这边可以尽快确认入职意向。  ",
+  "deadline_reminders": [" 请在 2026-12-10 前完成星辰科技书面确认 "]
+}
+```
+祝您谈薪顺利！"#;
+
+        let parsed = task
+            .parse(raw)
+            .expect("应从思考标签、前言与围栏中提取并归一化 Offer 建议");
+        assert_eq!(parsed.recommended_job_id, "boss:1");
+        assert!(parsed.summary.contains("优先推荐星辰科技"));
+        assert_eq!(parsed.dimensions.len(), 1);
+        assert_eq!(parsed.dimensions[0].dimension, "薪酬回报");
+        assert_eq!(parsed.dimensions[0].winner_company, "极光云");
+        assert_eq!(parsed.offer_assessments.len(), 1);
+        assert_eq!(parsed.offer_assessments[0].job_id, "boss:1");
+        assert_eq!(
+            parsed.offer_assessments[0].pros,
+            vec!["核心架构组", "通勤25分钟"]
+        );
+        assert_eq!(parsed.offer_assessments[0].risk_flags, vec!["截止日期临近"]);
+        assert_eq!(parsed.negotiation_strategy.len(), 2);
+        assert!(parsed.counter_offer_script.contains("星辰科技"));
+        assert_eq!(parsed.deadline_reminders.len(), 1);
+        assert!(task.validate(&parsed).is_ok());
+
+        // 缺少 summary 或 counter_offer_script 校验失败
+        let empty = task.parse("{}").unwrap();
+        assert!(task.validate(&empty).is_err());
+
+        let mut missing_script = parsed.clone();
+        missing_script.counter_offer_script = "   ".into();
+        assert!(task.validate(&missing_script).is_err());
+
+        // 话术残留占位符（[公司名] / XXX / X万）必须被拦截
+        for bad_script in [
+            "您好，非常感谢[公司名]的认可，希望能再沟通一下薪资。",
+            "您好，XXX团队的岗位很吸引我，希望能提升到50K。",
+            "您好，目前有另一份X万总包的竞争Offer，不知是否有调整空间？",
+        ] {
+            let mut bad = parsed.clone();
+            bad.counter_offer_script = bad_script.into();
+            assert!(
+                task.validate(&bad).is_err(),
+                "placeholder script must be rejected: {bad_script}"
+            );
+        }
+
+        // 拒答话术必须被拦截
+        let mut refusal = parsed.clone();
+        refusal.counter_offer_script = "作为一个AI，我无法提供薪资谈判话术。".into();
+        assert!(task.validate(&refusal).is_err());
     }
 }

@@ -1,14 +1,53 @@
-import { useMemo, useState } from "react";
-import { Button, Drawer, Empty, Segmented, Space, Table, Tag, message } from "antd";
-import { CopyOutlined, DownloadOutlined } from "@ant-design/icons";
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  Alert,
+  Button,
+  Card,
+  Drawer,
+  Empty,
+  Segmented,
+  Select,
+  Space,
+  Table,
+  Tag,
+  Typography,
+  message,
+} from "antd";
+import { CopyOutlined, DownloadOutlined, ThunderboltOutlined } from "@ant-design/icons";
 import type { ColumnsType } from "antd/es/table";
+import { invoke } from "@tauri-apps/api/core";
 import { copyTextToClipboard } from "../../lib/clipboard";
 import { exportTextFile } from "../../lib/export-file";
 import {
   hasCompletedAnalysisScore,
   type InterviewJobAnalysis,
 } from "../../types/analysis";
+import { commandErrorMessage, type CommandResult } from "../../types/command";
 import type { JobListItem, JobPipelineStage, OfferPackage } from "../../types/job-detail";
+
+export interface OfferAdviceDimension {
+  dimension: string;
+  winner_company: string;
+  analysis: string;
+}
+
+export interface OfferAssessment {
+  job_id: string;
+  company_name: string;
+  pros: string[];
+  cons: string[];
+  risk_flags: string[];
+}
+
+export interface OfferAdvisorReport {
+  recommended_job_id: string;
+  summary: string;
+  dimensions: OfferAdviceDimension[];
+  offer_assessments: OfferAssessment[];
+  negotiation_strategy: string[];
+  counter_offer_script: string;
+  deadline_reminders: string[];
+}
 
 export interface OfferComparisonDrawerProps {
   open: boolean;
@@ -331,12 +370,58 @@ export default function OfferComparisonDrawer({
 }: OfferComparisonDrawerProps) {
   const [sortMode, setSortMode] = useState<OfferComparisonSortMode>("annual_desc");
   const [exportingMarkdown, setExportingMarkdown] = useState(false);
+  const [selectedTargetJobId, setSelectedTargetJobId] = useState<string | null>(null);
+  const [adviceLoading, setAdviceLoading] = useState(false);
+  const [adviceReport, setAdviceReport] = useState<OfferAdvisorReport | null>(null);
+  const [adviceError, setAdviceError] = useState<string | null>(null);
+  const reqSeqRef = useRef(0);
   const [messageApi, messageContextHolder] = message.useMessage();
 
   const rows = useMemo(
     () => buildOfferComparisonRows(jobs, analyses, sortMode),
     [analyses, jobs, sortMode],
   );
+
+  const offerJobIdsKey = useMemo(
+    () => [...rows.map((row) => row.job.id)].sort().join("|"),
+    [rows],
+  );
+
+  const effectiveTargetJobId = useMemo(() => {
+    if (selectedTargetJobId && rows.some((row) => row.job.id === selectedTargetJobId)) {
+      return selectedTargetJobId;
+    }
+    return rows[0]?.job.id ?? null;
+  }, [rows, selectedTargetJobId]);
+
+  const targetOfferOptions = useMemo(
+    () =>
+      rows.map((row) => ({
+        value: row.job.id,
+        label: `${row.job.company_name || "未知公司"} · ${row.job.title}`,
+      })),
+    [rows],
+  );
+
+  useEffect(() => {
+    reqSeqRef.current += 1;
+    setAdviceLoading(false);
+    setAdviceReport(null);
+    setAdviceError(null);
+    if (!open) {
+      setSelectedTargetJobId(null);
+    }
+  }, [open, offerJobIdsKey]);
+
+  const recommendedCompany = useMemo(() => {
+    if (!adviceReport) return "";
+    const matchedRow = rows.find((row) => row.job.id === adviceReport.recommended_job_id);
+    if (matchedRow?.job.company_name) return matchedRow.job.company_name;
+    const matchedAssessment = adviceReport.offer_assessments.find(
+      (item) => item.job_id === adviceReport.recommended_job_id,
+    );
+    return matchedAssessment?.company_name || "";
+  }, [adviceReport, rows]);
 
   const summary = useMemo(() => {
     const annualValues = rows
@@ -544,6 +629,50 @@ export default function OfferComparisonDrawer({
     }
   };
 
+  const handleGenerateAdvice = async () => {
+    if (rows.length === 0) return;
+    const seq = ++reqSeqRef.current;
+    const jobIds = rows.map((row) => row.job.id);
+    const targetJobId = effectiveTargetJobId;
+    setAdviceLoading(true);
+    setAdviceError(null);
+    try {
+      const result = await invoke<CommandResult<OfferAdvisorReport>>(
+        "job_generate_offer_advice",
+        {
+          jobIds,
+          targetJobId,
+        },
+      );
+      if (reqSeqRef.current !== seq) return;
+      if (!result.success || !result.data) {
+        setAdviceReport(null);
+        setAdviceError(commandErrorMessage(result.error, "生成 Offer 权衡建议失败"));
+        return;
+      }
+      setAdviceReport(result.data);
+    } catch (error: unknown) {
+      if (reqSeqRef.current !== seq) return;
+      setAdviceReport(null);
+      setAdviceError(error instanceof Error ? error.message : "生成 Offer 权衡建议失败");
+    } finally {
+      if (reqSeqRef.current === seq) {
+        setAdviceLoading(false);
+      }
+    }
+  };
+
+  const handleCopyCounterOfferScript = async () => {
+    const script = adviceReport?.counter_offer_script?.trim();
+    if (!script) return;
+    const ok = await copyTextToClipboard(script);
+    if (ok) {
+      messageApi.success("已复制谈薪话术");
+    } else {
+      messageApi.warning("复制失败，请手动选中复制");
+    }
+  };
+
   return (
     <Drawer
       title={rows.length > 0 ? `Offer 对比 · ${rows.length}` : "Offer 对比"}
@@ -636,6 +765,295 @@ export default function OfferComparisonDrawer({
               pagination={false}
               scroll={{ x: "max-content" }}
             />
+
+            <Card
+              size="small"
+              title={<Typography.Text strong>Offer 权衡建议</Typography.Text>}
+              styles={
+                !adviceError && !adviceReport
+                  ? { body: { display: "none" } }
+                  : undefined
+              }
+              extra={
+                <Space size={8} wrap>
+                  {rows.length >= 2 && (
+                    <Select
+                      size="small"
+                      aria-label="目标谈薪 Offer"
+                      style={{ minWidth: 210, maxWidth: 300 }}
+                      value={effectiveTargetJobId ?? undefined}
+                      options={targetOfferOptions}
+                      onChange={setSelectedTargetJobId}
+                    />
+                  )}
+                  <Button
+                    type="primary"
+                    size="small"
+                    icon={<ThunderboltOutlined />}
+                    loading={adviceLoading}
+                    onClick={() => void handleGenerateAdvice()}
+                  >
+                    AI 权衡与谈薪建议
+                  </Button>
+                </Space>
+              }
+            >
+              <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+                {adviceError && <Alert type="error" showIcon title={adviceError} />}
+
+                {adviceReport && (
+                  <>
+                    <div
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 6,
+                        padding: "10px 12px",
+                        borderRadius: 10,
+                        border: "1px solid var(--of-accent-ring, rgba(79, 70, 229, 0.24))",
+                        background: "var(--of-accent-soft, rgba(79, 70, 229, 0.08))",
+                      }}
+                    >
+                      <Space size={6} wrap>
+                        <Typography.Text strong>综合建议</Typography.Text>
+                        {recommendedCompany && (
+                          <Tag color="green" style={{ margin: 0 }}>
+                            {recommendedCompany}
+                          </Tag>
+                        )}
+                      </Space>
+                      <div style={{ fontSize: 13, lineHeight: 1.7, color: "var(--of-text)" }}>
+                        {adviceReport.summary}
+                      </div>
+                    </div>
+
+                    {adviceReport.dimensions.length > 0 && (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                        <Typography.Text strong style={{ fontSize: 13 }}>
+                          维度对比
+                        </Typography.Text>
+                        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                          {adviceReport.dimensions.map((dim, idx) => (
+                            <div
+                              key={`${dim.dimension}-${idx}`}
+                              style={{
+                                display: "flex",
+                                flexDirection: "column",
+                                gap: 4,
+                                padding: "9px 11px",
+                                borderRadius: 9,
+                                border: "1px solid var(--of-border)",
+                                background: "var(--of-surface-subtle)",
+                              }}
+                            >
+                              <Space size={6} wrap>
+                                <Tag color="blue" style={{ margin: 0 }}>
+                                  {dim.dimension}
+                                </Tag>
+                                {dim.winner_company && (
+                                  <Tag color="gold" style={{ margin: 0 }}>
+                                    {dim.winner_company}
+                                  </Tag>
+                                )}
+                              </Space>
+                              <div
+                                style={{
+                                  fontSize: 12.5,
+                                  lineHeight: 1.65,
+                                  color: "var(--of-text)",
+                                }}
+                              >
+                                {dim.analysis}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {adviceReport.offer_assessments.length > 0 && (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                        <Typography.Text strong style={{ fontSize: 13 }}>
+                          逐份评估
+                        </Typography.Text>
+                        <div
+                          style={{
+                            display: "grid",
+                            gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))",
+                            gap: 10,
+                          }}
+                        >
+                          {adviceReport.offer_assessments.map((assessment, idx) => (
+                            <div
+                              key={`${assessment.job_id}-${idx}`}
+                              style={{
+                                display: "flex",
+                                flexDirection: "column",
+                                gap: 8,
+                                padding: "10px 12px",
+                                borderRadius: 10,
+                                border: "1px solid var(--of-border)",
+                                background: "var(--of-surface-subtle)",
+                              }}
+                            >
+                              <Space size={6} wrap>
+                                <Typography.Text strong>{assessment.company_name}</Typography.Text>
+                                {assessment.job_id === adviceReport.recommended_job_id && (
+                                  <Tag color="green" style={{ margin: 0 }}>
+                                    优先推荐
+                                  </Tag>
+                                )}
+                              </Space>
+                              {assessment.pros.length > 0 && (
+                                <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                                  <Tag color="green" style={{ margin: 0, width: "fit-content" }}>
+                                    优势
+                                  </Tag>
+                                  <ul
+                                    style={{
+                                      margin: 0,
+                                      paddingLeft: 18,
+                                      fontSize: 12.5,
+                                      lineHeight: 1.7,
+                                    }}
+                                  >
+                                    {assessment.pros.map((item, i) => (
+                                      <li key={i}>{item}</li>
+                                    ))}
+                                  </ul>
+                                </div>
+                              )}
+                              {assessment.cons.length > 0 && (
+                                <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                                  <Tag color="orange" style={{ margin: 0, width: "fit-content" }}>
+                                    短板
+                                  </Tag>
+                                  <ul
+                                    style={{
+                                      margin: 0,
+                                      paddingLeft: 18,
+                                      fontSize: 12.5,
+                                      lineHeight: 1.7,
+                                    }}
+                                  >
+                                    {assessment.cons.map((item, i) => (
+                                      <li key={i}>{item}</li>
+                                    ))}
+                                  </ul>
+                                </div>
+                              )}
+                              {assessment.risk_flags.length > 0 && (
+                                <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                                  <Tag color="red" style={{ margin: 0, width: "fit-content" }}>
+                                    风险提示
+                                  </Tag>
+                                  <ul
+                                    style={{
+                                      margin: 0,
+                                      paddingLeft: 18,
+                                      fontSize: 12.5,
+                                      lineHeight: 1.7,
+                                    }}
+                                  >
+                                    {assessment.risk_flags.map((item, i) => (
+                                      <li key={i}>{item}</li>
+                                    ))}
+                                  </ul>
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {adviceReport.negotiation_strategy.length > 0 && (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                        <Typography.Text strong style={{ fontSize: 13 }}>
+                          谈薪策略
+                        </Typography.Text>
+                        <ul
+                          style={{
+                            margin: 0,
+                            paddingLeft: 20,
+                            fontSize: 12.5,
+                            lineHeight: 1.8,
+                          }}
+                        >
+                          {adviceReport.negotiation_strategy.map((step, idx) => (
+                            <li key={idx}>{step}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+
+                    {adviceReport.counter_offer_script.trim() && (
+                      <div
+                        style={{
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 8,
+                          padding: "10px 12px",
+                          borderRadius: 10,
+                          border: "1px solid var(--of-border)",
+                          background: "var(--of-surface-subtle)",
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                          }}
+                        >
+                          <Typography.Text strong style={{ fontSize: 13 }}>
+                            谈薪沟通话术
+                          </Typography.Text>
+                          <Button
+                            size="small"
+                            icon={<CopyOutlined />}
+                            onClick={() => void handleCopyCounterOfferScript()}
+                          >
+                            复制话术
+                          </Button>
+                        </div>
+                        <div
+                          style={{
+                            whiteSpace: "pre-wrap",
+                            fontSize: 12.5,
+                            lineHeight: 1.75,
+                            color: "var(--of-text)",
+                          }}
+                        >
+                          {adviceReport.counter_offer_script}
+                        </div>
+                      </div>
+                    )}
+
+                    {adviceReport.deadline_reminders.length > 0 && (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                        <Typography.Text strong style={{ fontSize: 13 }}>
+                          截止时间提醒
+                        </Typography.Text>
+                        <ul
+                          style={{
+                            margin: 0,
+                            paddingLeft: 20,
+                            fontSize: 12.5,
+                            lineHeight: 1.8,
+                          }}
+                        >
+                          {adviceReport.deadline_reminders.map((reminder, idx) => (
+                            <li key={idx}>{reminder}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            </Card>
           </>
         )}
       </div>

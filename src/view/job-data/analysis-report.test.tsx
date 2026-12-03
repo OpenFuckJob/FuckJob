@@ -16,7 +16,7 @@ vi.mock("@tauri-apps/plugin-dialog", async () => {
 });
 
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { Modal, message as antdMessage } from "antd";
+import { Modal } from "antd";
 import { invoke } from "@tauri-apps/api/core";
 import {
   bindFakeTauriBackend,
@@ -26,9 +26,12 @@ import {
   type FakeTauriBackend,
 } from "@/test/fakeTauriBackend";
 import AnalysisReport, {
+  SELF_TEST_STORAGE_KEY,
   buildPrepPackFilename,
   formatAnalysisMarkdown,
   formatPrepPackMarkdown,
+  readMasteredQuestions,
+  writeMasteredQuestions,
 } from "./AnalysisReport";
 import type { InterviewJobAnalysis, InterviewPrepPack } from "../../types/analysis";
 import type { JobDetail, JobListItem } from "../../types/job-detail";
@@ -45,8 +48,8 @@ function setupBackend(init: FakeBackendInit = {}): FakeTauriBackend {
 
 afterEach(() => {
   Modal.destroyAll();
-  antdMessage.destroy();
   cleanup();
+  window.localStorage.removeItem(SELF_TEST_STORAGE_KEY);
   vi.restoreAllMocks();
 });
 
@@ -767,5 +770,128 @@ describe("AnalysisReport", () => {
     expect(await screen.findByText(sampleAnalysis.fit_summary)).toBeInTheDocument();
     expect(screen.queryByText("联网搜索资料")).not.toBeInTheDocument();
     expect(screen.queryByText("历史遗留联网摘要")).not.toBeInTheDocument();
+  });
+
+  it("面试问题预测支持阅读模式与自测模式切换、显示参考要点、本地持久化掌握进度与重置进度", async () => {
+    const twoQuestionAnalysis: InterviewJobAnalysis = {
+      ...sampleAnalysis,
+      likely_questions: [
+        {
+          category: "系统设计",
+          question: "如何设计支持十万并发的长连接消息网关？",
+          why: "考察底层网络模型与背压治理能力",
+          answer_outline: "从连接分层、心跳剔除、水平扩缩与背压丢弃策略展开",
+        },
+        {
+          category: "工程实践",
+          question: "如何定位并治理复杂前端内存泄漏？",
+          why: "考察线上稳定性排查经验",
+          answer_outline: "结合 Heap Snapshot 对比、事件监听解绑与弱引用缓存定位根因",
+        },
+      ],
+    };
+
+    setupBackend({
+      jobs: [{ ...job, communication_status: "interview_invited", effective_stage: "interview_scheduled" }],
+      analyses: { [job.id]: twoQuestionAnalysis },
+    });
+
+    const { unmount } = render(
+      <AnalysisReport
+        job={job}
+        aiConfigured
+        llmConfigured
+        onConfigureAi={() => {}}
+        initialTab="questions"
+      />,
+    );
+
+    // 默认「阅读模式」：点击问题展开即可直接查看回答思路
+    const firstQuestion = await screen.findByText("如何设计支持十万并发的长连接消息网关？");
+    expect(screen.getByText("阅读模式")).toBeInTheDocument();
+    expect(screen.getByText("自测模式")).toBeInTheDocument();
+    fireEvent.click(firstQuestion);
+    expect(
+      await screen.findByText("从连接分层、心跳剔除、水平扩缩与背压丢弃策略展开"),
+    ).toBeInTheDocument();
+
+    // 切到「自测模式」：默认隐藏参考要点，展示进度 0 / 2 与作答输入框
+    fireEvent.click(screen.getByText("自测模式"));
+    expect(screen.getByText("已掌握 0 · 总计 2")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "重置进度" })).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("从连接分层、心跳剔除、水平扩缩与背压丢弃策略展开"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("结合 Heap Snapshot 对比、事件监听解绑与弱引用缓存定位根因"),
+    ).not.toBeInTheDocument();
+
+    // 可在自测输入框写草稿
+    const scratchpad = screen.getByRole("textbox", { name: "回答要点 1" });
+    fireEvent.change(scratchpad, { target: { value: "先拆分接入层与业务路由层" } });
+    expect(scratchpad).toHaveValue("先拆分接入层与业务路由层");
+
+    // 点击「显示参考要点」展开第 1 题参考要点，再次点击「收起参考要点」隐藏
+    const revealButtons = screen.getAllByRole("button", { name: "显示参考要点" });
+    expect(revealButtons).toHaveLength(2);
+    fireEvent.click(revealButtons[0]);
+    expect(
+      screen.getByText("从连接分层、心跳剔除、水平扩缩与背压丢弃策略展开"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("结合 Heap Snapshot 对比、事件监听解绑与弱引用缓存定位根因"),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "收起参考要点" }));
+    expect(
+      screen.queryByText("从连接分层、心跳剔除、水平扩缩与背压丢弃策略展开"),
+    ).not.toBeInTheDocument();
+
+    // 标记第 1 题已掌握，进度更新为 1 / 2 并持久化到 localStorage
+    const markButtons = screen.getAllByRole("button", { name: "标记已掌握" });
+    fireEvent.click(markButtons[0]);
+    expect(screen.getByText("已掌握 1 · 总计 2")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "重置进度" })).toBeInTheDocument();
+    expect(readMasteredQuestions(job.id)).toHaveLength(1);
+
+    // 卸载并重新挂载，验证已掌握状态持久化
+    unmount();
+    render(
+      <AnalysisReport
+        job={job}
+        aiConfigured
+        llmConfigured
+        onConfigureAi={() => {}}
+        initialTab="questions"
+      />,
+    );
+
+    await screen.findByText("如何设计支持十万并发的长连接消息网关？");
+    fireEvent.click(screen.getByText("自测模式"));
+    expect(screen.getByText("已掌握 1 · 总计 2")).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: "标记已掌握" })).toHaveLength(1);
+    expect(screen.getByText("已掌握")).toBeInTheDocument();
+
+    // 重置进度后归零并清空存储
+    fireEvent.click(screen.getByRole("button", { name: "重置进度" }));
+    expect(screen.getByText("已掌握 0 · 总计 2")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "重置进度" })).not.toBeInTheDocument();
+    expect(readMasteredQuestions(job.id)).toEqual([]);
+  });
+
+  it("readMasteredQuestions 与 writeMasteredQuestions 在受限存储环境下安全兜底不抛错", () => {
+    const getItemSpy = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("storage disabled");
+    });
+    const setItemSpy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("quota exceeded");
+    });
+
+    expect(() => readMasteredQuestions("boss:err")).not.toThrow();
+    expect(readMasteredQuestions("boss:err")).toEqual([]);
+    expect(() => writeMasteredQuestions("boss:err", ["0:q"])).not.toThrow();
+
+    getItemSpy.mockRestore();
+    setItemSpy.mockRestore();
   });
 });

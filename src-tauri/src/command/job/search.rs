@@ -16,6 +16,7 @@ const SNIPPET_LEAD_CHARS: usize = 40;
 
 const SCORE_TITLE: u32 = 100;
 const SCORE_COMPANY: u32 = 95;
+const SCORE_TAGS: u32 = 90;
 const SCORE_NOTES: u32 = 85;
 const SCORE_ROUND_NOTES: u32 = 82;
 const SCORE_OFFER: u32 = 80;
@@ -29,7 +30,7 @@ pub struct WorkspaceSearchHit {
     pub title: String,
     pub company_name: String,
     pub platform: String,
-    /// "title" | "company" | "notes" | "round_notes" | "offer" | "chat" | "jd" | "analysis"
+    /// "title" | "company" | "tags" | "notes" | "round_notes" | "offer" | "chat" | "jd" | "analysis"
     pub match_field: String,
     pub snippet: String,
     pub score: u32,
@@ -340,6 +341,29 @@ pub(super) fn search_workspace_records(
             candidates.push(m);
         }
 
+        if !job.tags.is_empty() {
+            let joined = job
+                .tags
+                .iter()
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            if !joined.is_empty() {
+                let tag_entries = [joined];
+                if let Some(m) = evaluate_field_entries(
+                    "tags",
+                    SCORE_TAGS,
+                    &tag_entries,
+                    &tokens,
+                    &mut job_token_hits,
+                ) {
+                    candidates.push(m);
+                }
+            }
+        }
+
         if let Some(notes) = job.notes.as_deref().filter(|s| !s.trim().is_empty()) {
             let notes_entries = [notes.to_string()];
             if let Some(m) = evaluate_field_entries(
@@ -530,6 +554,7 @@ mod tests {
             interview_at: None,
             interview_rounds: Vec::new(),
             offer_package: None,
+            tags: Vec::new(),
             recruiter_active_time: None,
             pre_match_score: None,
             pre_match_reason: None,
@@ -760,5 +785,46 @@ mod tests {
         // 短文本原样折叠后返回，不加省略号
         let short = build_centered_snippet("你好\n\t世界  Rust", &["rust".to_string()]);
         assert_eq!(short, "你好 世界 Rust");
+    }
+
+    #[test]
+    fn searches_custom_tags_with_tags_field_score_and_cross_token_company_queries() {
+        let j_company = job("j-company", "后端工程师", "内推严选科技", "2026-12-03 10:00:00");
+
+        let mut j_tags = job("j-tags", "Rust 工程师", "星辰科技", "2026-12-03 10:00:00");
+        j_tags.tags = vec!["内推".into(), "高薪".into(), "核心组".into()];
+
+        let mut j_notes = job("j-notes", "后端工程师", "丙公司", "2026-12-03 10:00:00");
+        j_notes.notes = Some("朋友内推的岗位".into());
+
+        // Single-token query "内推": company(95+15=110) > tags(90+15=105) > notes(85+15=100)
+        let hits = search_workspace_records(
+            "内推",
+            &[j_notes.clone(), j_tags.clone(), j_company.clone()],
+            &[],
+            &[],
+            None,
+        );
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[0].match_field, "company");
+        assert_eq!(hits[1].job_id, "j-tags");
+        assert_eq!(hits[1].match_field, "tags");
+        assert_eq!(hits[1].score, SCORE_TAGS + SAME_FIELD_ALL_TOKENS_BONUS);
+        assert_eq!(hits[1].snippet, "内推 · 高薪 · 核心组");
+        assert_eq!(hits[2].match_field, "notes");
+
+        // Multi-token same-field tag query
+        let tag_multi = search_workspace_records("内推 高薪", &[j_tags.clone(), j_notes], &[], &[], None);
+        assert_eq!(tag_multi.len(), 1);
+        assert_eq!(tag_multi[0].job_id, "j-tags");
+        assert_eq!(tag_multi[0].match_field, "tags");
+        assert_eq!(tag_multi[0].score, SCORE_TAGS + SAME_FIELD_ALL_TOKENS_BONUS);
+
+        // Cross-token tag + company query
+        let cross = search_workspace_records("星辰 核心组", &[j_tags, j_company], &[], &[], None);
+        assert_eq!(cross.len(), 1);
+        assert_eq!(cross[0].job_id, "j-tags");
+        assert_eq!(cross[0].match_field, "company");
+        assert_eq!(cross[0].score, SCORE_COMPANY);
     }
 }
