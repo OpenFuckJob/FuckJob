@@ -2,7 +2,7 @@ use crate::command::base::CommandResult;
 use crate::dao::{
     analysis_dao, auto_reply_log_dao, chat_message_dao, company_history_dao, decision_audit_dao,
     job_detail_dao, llm_usage_dao, manual_review_dao, model::*, processed_job_dao,
-    profile_snapshot_dao, store::BatchResult, sync_state_dao,
+    profile_snapshot_dao, store::BatchResult, sync_state_dao, task_history_dao,
 };
 use crate::storage::atomic::{atomic_write, atomic_write_with};
 use crate::storage::migration::UserResumes;
@@ -36,6 +36,8 @@ pub struct BackupStats {
     pub llm_usage_records_count: usize,
     #[serde(default)]
     pub decision_audit_records_count: usize,
+    #[serde(default)]
+    pub task_history_records_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,6 +80,8 @@ pub struct ImportResultStats {
     pub llm_usage_records_updated: usize,
     #[serde(default)]
     pub decision_audit_records_added: usize,
+    #[serde(default)]
+    pub task_history_records_added: usize,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -105,6 +109,7 @@ trait BackupStoreOps {
     fn list_company_history(&self) -> Vec<company_history_dao::CompanyHistoryRecord>;
     fn list_llm_usage(&self) -> Vec<llm_usage_dao::LlmUsageRecord>;
     fn list_decision_audit(&self) -> Vec<decision_audit_dao::DecisionAuditRecord>;
+    fn list_task_history(&self) -> Vec<task_history_dao::TaskRunRecord>;
 
     fn replace_jobs(&self, items: Vec<JobDetail>) -> Result<()>;
     fn merge_jobs(&self, items: Vec<JobDetail>) -> Result<BatchResult>;
@@ -143,6 +148,8 @@ trait BackupStoreOps {
         &self,
         items: Vec<decision_audit_dao::DecisionAuditRecord>,
     ) -> Result<usize>;
+    fn replace_task_history(&self, items: Vec<task_history_dao::TaskRunRecord>) -> Result<()>;
+    fn merge_task_history(&self, items: Vec<task_history_dao::TaskRunRecord>) -> Result<usize>;
 }
 
 struct GlobalDaoOps;
@@ -180,6 +187,9 @@ impl BackupStoreOps for GlobalDaoOps {
     }
     fn list_decision_audit(&self) -> Vec<decision_audit_dao::DecisionAuditRecord> {
         decision_audit_dao::list_all().unwrap_or_default()
+    }
+    fn list_task_history(&self) -> Vec<task_history_dao::TaskRunRecord> {
+        task_history_dao::list_all().unwrap_or_default()
     }
 
     fn replace_jobs(&self, items: Vec<JobDetail>) -> Result<()> {
@@ -274,6 +284,12 @@ impl BackupStoreOps for GlobalDaoOps {
     ) -> Result<usize> {
         decision_audit_dao::merge_records(items)
     }
+    fn replace_task_history(&self, items: Vec<task_history_dao::TaskRunRecord>) -> Result<()> {
+        task_history_dao::replace_all(items)
+    }
+    fn merge_task_history(&self, items: Vec<task_history_dao::TaskRunRecord>) -> Result<usize> {
+        task_history_dao::merge_records(items)
+    }
 }
 
 #[tauri::command]
@@ -341,6 +357,7 @@ fn export_bundle_with_ops(
     let company_history = ops.list_company_history();
     let llm_usage = ops.list_llm_usage();
     let decision_audit = ops.list_decision_audit();
+    let task_history = ops.list_task_history();
 
     let user_resumes_file = user_resumes_path(data_dir);
     let user_resumes_content = if user_resumes_file.exists() {
@@ -365,6 +382,7 @@ fn export_bundle_with_ops(
         company_history_count: company_history.len(),
         llm_usage_records_count: llm_usage.len(),
         decision_audit_records_count: decision_audit.len(),
+        task_history_records_count: task_history.len(),
     };
 
     let manifest = ExportManifest {
@@ -387,6 +405,7 @@ fn export_bundle_with_ops(
     let company_history_bytes = serde_json::to_vec_pretty(&company_history)?;
     let llm_usage_bytes = serde_json::to_vec_pretty(&llm_usage)?;
     let decision_audit_bytes = serde_json::to_vec_pretty(&decision_audit)?;
+    let task_history_bytes = serde_json::to_vec_pretty(&task_history)?;
 
     atomic_write_with(Path::new(trimmed_target), |temp_file| {
         let mut zip = ZipWriter::new(temp_file);
@@ -416,6 +435,7 @@ fn export_bundle_with_ops(
         write_entry(&mut zip, "data/company_history.json", &company_history_bytes)?;
         write_entry(&mut zip, "data/llm_usage_ledger.json", &llm_usage_bytes)?;
         write_entry(&mut zip, "data/decision_audit.json", &decision_audit_bytes)?;
+        write_entry(&mut zip, "data/task_history.json", &task_history_bytes)?;
         write_entry(
             &mut zip,
             "data/user_resumes.json",
@@ -617,6 +637,12 @@ where
                     .context("解析备份中的决策审计记录 (decision_audit.json) 失败")
             })
             .transpose()?;
+    let incoming_task_history = read_optional_zip_entry(&mut zip, "data/task_history.json")?
+        .map(|content| {
+            serde_json::from_str::<Vec<task_history_dao::TaskRunRecord>>(&content)
+                .context("解析备份中的任务运行历史 (task_history.json) 失败")
+        })
+        .transpose()?;
     let incoming_resumes = read_optional_zip_entry(&mut zip, "data/user_resumes.json")?
         .map(|content| {
             if content.trim().is_empty() {
@@ -847,6 +873,27 @@ where
         None => {}
     }
 
+    // 8.8 导入/合并任务运行历史（老备份不含此文件，覆盖恢复时清空本地陈旧记录）
+    match incoming_task_history {
+        Some(incoming) => match strategy {
+            ImportStrategy::Overwrite => {
+                let count = incoming
+                    .len()
+                    .min(task_history_dao::MAX_TASK_HISTORY_RECORDS);
+                ops.replace_task_history(incoming)?;
+                result_stats.task_history_records_added = count;
+            }
+            ImportStrategy::Merge => {
+                let added = ops.merge_task_history(incoming)?;
+                result_stats.task_history_records_added = added;
+            }
+        },
+        None if matches!(strategy, ImportStrategy::Overwrite) => {
+            ops.replace_task_history(Vec::new())?;
+        }
+        None => {}
+    }
+
     // 9. 导入/合并 UserResumes
     if let Some(incoming_resumes) = incoming_resumes {
         let target_file = user_resumes_path(data_dir);
@@ -899,6 +946,7 @@ mod tests {
         company_history: JsonStore<company_history_dao::CompanyHistoryRecord>,
         llm_usage: JsonStore<llm_usage_dao::LlmUsageRecord>,
         decision_audit: JsonStore<decision_audit_dao::DecisionAuditRecord>,
+        task_history: JsonStore<task_history_dao::TaskRunRecord>,
     }
 
     impl TempDirDaoOps {
@@ -915,6 +963,7 @@ mod tests {
                 company_history: JsonStore::new(dir, "company_history.json").unwrap(),
                 llm_usage: JsonStore::new(dir, "llm_usage_ledger.json").unwrap(),
                 decision_audit: JsonStore::new(dir, "decision_audit.json").unwrap(),
+                task_history: JsonStore::new(dir, "task_history.json").unwrap(),
             }
         }
     }
@@ -952,6 +1001,9 @@ mod tests {
         }
         fn list_decision_audit(&self) -> Vec<decision_audit_dao::DecisionAuditRecord> {
             decision_audit_dao::list_all_in(&self.decision_audit).unwrap_or_default()
+        }
+        fn list_task_history(&self) -> Vec<task_history_dao::TaskRunRecord> {
+            task_history_dao::list_all_in(&self.task_history).unwrap_or_default()
         }
 
         fn replace_jobs(&self, items: Vec<JobDetail>) -> Result<()> {
@@ -1066,6 +1118,12 @@ mod tests {
             items: Vec<decision_audit_dao::DecisionAuditRecord>,
         ) -> Result<usize> {
             decision_audit_dao::merge_in(&self.decision_audit, items)
+        }
+        fn replace_task_history(&self, items: Vec<task_history_dao::TaskRunRecord>) -> Result<()> {
+            task_history_dao::replace_all_in(&self.task_history, items)
+        }
+        fn merge_task_history(&self, items: Vec<task_history_dao::TaskRunRecord>) -> Result<usize> {
+            task_history_dao::merge_records_in(&self.task_history, items)
         }
     }
 
@@ -1232,6 +1290,28 @@ mod tests {
                 created_at: 5_000,
             })
             .unwrap();
+        src.task_history
+            .insert(task_history_dao::TaskRunRecord {
+                id: "task-1".into(),
+                platform: "boss".into(),
+                mode: "job_hunting".into(),
+                status: "succeeded".into(),
+                profile_id: Some("default".into()),
+                profile_name: Some("Rust 后端".into()),
+                created_at: "2026-12-03T10:00:00.000Z".into(),
+                started_at: Some("2026-12-03T10:00:01.000Z".into()),
+                finished_at: "2026-12-03T10:01:01.000Z".into(),
+                duration_ms: 60_000,
+                error: None,
+                progress: Some(crate::task::TaskProgress {
+                    phase: "已完成".into(),
+                    scanned: 10,
+                    greeted: 3,
+                    skip_outsourcing: 2,
+                    ..crate::task::TaskProgress::default()
+                }),
+            })
+            .unwrap();
 
         let archive_dir = tempfile::tempdir().unwrap();
         let zip_path = archive_dir.path().join("backup.zip");
@@ -1245,6 +1325,7 @@ mod tests {
         assert_eq!(manifest.stats.company_history_count, 1);
         assert_eq!(manifest.stats.llm_usage_records_count, 1);
         assert_eq!(manifest.stats.decision_audit_records_count, 1);
+        assert_eq!(manifest.stats.task_history_records_count, 1);
 
         let inspected = inspect_data_bundle_inner(&zip_str).unwrap();
         assert_eq!(inspected.stats.manual_reviews_count, 1);
@@ -1253,6 +1334,7 @@ mod tests {
         assert_eq!(inspected.stats.company_history_count, 1);
         assert_eq!(inspected.stats.llm_usage_records_count, 1);
         assert_eq!(inspected.stats.decision_audit_records_count, 1);
+        assert_eq!(inspected.stats.task_history_records_count, 1);
 
         // Overwrite into destination with stale local items
         let dst_dir = tempfile::tempdir().unwrap();
@@ -1317,6 +1399,22 @@ mod tests {
                 created_at: 100,
             })
             .unwrap();
+        dst.task_history
+            .insert(task_history_dao::TaskRunRecord {
+                id: "task-stale".into(),
+                platform: "liepin".into(),
+                mode: "reply_unread".into(),
+                status: "failed".into(),
+                profile_id: None,
+                profile_name: None,
+                created_at: "2026-11-01T08:00:00.000Z".into(),
+                started_at: None,
+                finished_at: "2026-11-01T08:00:05.000Z".into(),
+                duration_ms: 5_000,
+                error: Some("旧失败".into()),
+                progress: None,
+            })
+            .unwrap();
 
         let overwrite_stats = import_bundle_with_ops(
             &dst,
@@ -1333,6 +1431,7 @@ mod tests {
         assert_eq!(overwrite_stats.company_history_added, 1);
         assert_eq!(overwrite_stats.llm_usage_records_added, 1);
         assert_eq!(overwrite_stats.decision_audit_records_added, 1);
+        assert_eq!(overwrite_stats.task_history_records_added, 1);
         assert_eq!(dst.list_manual_reviews().len(), 1);
         assert_eq!(dst.list_manual_reviews()[0].detail, "备份版本");
         assert_eq!(dst.list_auto_reply_logs().len(), 1);
@@ -1343,6 +1442,15 @@ mod tests {
         assert_eq!(dst.list_llm_usage()[0].calls, 4);
         assert_eq!(dst.list_decision_audit().len(), 1);
         assert_eq!(dst.list_decision_audit()[0].id, "audit-1");
+        assert_eq!(dst.list_task_history().len(), 1);
+        assert_eq!(dst.list_task_history()[0].id, "task-1");
+        assert_eq!(
+            dst.list_task_history()[0]
+                .progress
+                .as_ref()
+                .map(|p| p.skip_outsourcing),
+            Some(2)
+        );
 
         // Merge into destination with an older review for c-1 + a local-only item
         let merge_dir = tempfile::tempdir().unwrap();
@@ -1421,6 +1529,23 @@ mod tests {
                 created_at: 3_000,
             })
             .unwrap();
+        merge_dst
+            .task_history
+            .insert(task_history_dao::TaskRunRecord {
+                id: "task-local".into(),
+                platform: "51job".into(),
+                mode: "sync_chat_history".into(),
+                status: "cancelled".into(),
+                profile_id: None,
+                profile_name: None,
+                created_at: "2026-12-02T09:00:00.000Z".into(),
+                started_at: None,
+                finished_at: "2026-12-02T09:00:03.000Z".into(),
+                duration_ms: 3_000,
+                error: None,
+                progress: None,
+            })
+            .unwrap();
 
         let merge_stats = import_bundle_with_ops(
             &merge_dst,
@@ -1440,9 +1565,13 @@ mod tests {
         assert_eq!(merge_stats.llm_usage_records_added, 0);
         assert_eq!(merge_stats.llm_usage_records_updated, 1);
         assert_eq!(merge_stats.decision_audit_records_added, 1);
+        assert_eq!(merge_stats.task_history_records_added, 1);
         assert_eq!(merge_dst.list_llm_usage()[0].calls, 4);
         assert_eq!(merge_dst.list_decision_audit().len(), 2);
         assert_eq!(merge_dst.list_decision_audit()[0].id, "audit-1");
+        assert_eq!(merge_dst.list_task_history().len(), 2);
+        assert_eq!(merge_dst.list_task_history()[0].id, "task-1");
+        assert_eq!(merge_dst.list_task_history()[1].id, "task-local");
         assert_eq!(merge_dst.list_company_history()[0].rejected_at, Some(2_000));
         assert_eq!(merge_dst.list_manual_reviews().len(), 2);
         assert_eq!(
@@ -1506,8 +1635,9 @@ mod tests {
         assert_eq!(manifest.stats.company_history_count, 0);
         assert_eq!(manifest.stats.llm_usage_records_count, 0);
         assert_eq!(manifest.stats.decision_audit_records_count, 0);
+        assert_eq!(manifest.stats.task_history_records_count, 0);
 
-        // Merge preserves existing local manual_review / auto_reply_log / processed_job_ids / llm_usage / decision_audit
+        // Merge preserves existing local manual_review / auto_reply_log / processed_job_ids / llm_usage / decision_audit / task_history
         let merge_dir = tempfile::tempdir().unwrap();
         let merge_dst = TempDirDaoOps::new(merge_dir.path());
         merge_dst
@@ -1557,6 +1687,23 @@ mod tests {
                 created_at: 100,
             })
             .unwrap();
+        merge_dst
+            .task_history
+            .insert(task_history_dao::TaskRunRecord {
+                id: "task-keep".into(),
+                platform: "boss".into(),
+                mode: "job_hunting".into(),
+                status: "succeeded".into(),
+                profile_id: None,
+                profile_name: None,
+                created_at: "2026-12-01T10:00:00.000Z".into(),
+                started_at: None,
+                finished_at: "2026-12-01T10:00:10.000Z".into(),
+                duration_ms: 10_000,
+                error: None,
+                progress: None,
+            })
+            .unwrap();
 
         import_bundle_with_ops(
             &merge_dst,
@@ -1573,6 +1720,7 @@ mod tests {
         assert_eq!(merge_dst.list_processed_jobs().len(), 1);
         assert_eq!(merge_dst.list_llm_usage().len(), 1);
         assert_eq!(merge_dst.list_decision_audit().len(), 1);
+        assert_eq!(merge_dst.list_task_history().len(), 1);
 
         // Overwrite clears stale local records cleanly when legacy backup omits the new stores
         import_bundle_with_ops(
@@ -1590,6 +1738,7 @@ mod tests {
         assert!(merge_dst.list_processed_jobs().is_empty());
         assert!(merge_dst.list_llm_usage().is_empty());
         assert!(merge_dst.list_decision_audit().is_empty());
+        assert!(merge_dst.list_task_history().is_empty());
     }
 
     #[test]

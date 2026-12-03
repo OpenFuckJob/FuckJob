@@ -278,6 +278,9 @@ pub async fn position_say_hello_on_page(
                             SkipReason::PreFilteredKeyword => {
                                 progress.skip_keyword += 1;
                             }
+                            SkipReason::PreFilteredOutsourcing => {
+                                progress.record_filter_skip("命中外包/派遣特征");
+                            }
                             SkipReason::PreFilteredInactive => {
                                 progress.skip_inactive += 1;
                             }
@@ -666,6 +669,8 @@ enum SkipReason {
     PreFilteredCompany,
     /// 点击详情前已在列表卡片完成零点击前置过滤（关键词/正则规则）
     PreFilteredKeyword,
+    /// 点击详情前已在列表卡片完成零点击前置过滤（外包/劳务派遣/OD）
+    PreFilteredOutsourcing,
     /// 点击详情前已在列表卡片检测到招聘者活跃度不足
     PreFilteredInactive,
     /// 拟人化随机跳过：扫一眼标题就划过去了，没点开
@@ -673,7 +678,11 @@ enum SkipReason {
 }
 
 fn classify_pre_filter_skip(reason: &str) -> SkipReason {
-    if reason.contains("薪资")
+    if reason.contains("全局屏蔽名单") || reason.contains("公司名称命中排除关键词") {
+        SkipReason::PreFilteredCompany
+    } else if reason.contains("命中外包/派遣特征") {
+        SkipReason::PreFilteredOutsourcing
+    } else if reason.contains("薪资")
         || reason.contains("面议")
         || reason.contains("月薪")
         || reason.contains("日薪")
@@ -682,6 +691,10 @@ fn classify_pre_filter_skip(reason: &str) -> SkipReason {
         SkipReason::PreFilteredSalary
     } else if reason.contains("公司") {
         SkipReason::PreFilteredCompany
+    } else if reason.contains("关键词") || reason.contains("拒绝规则") || reason.contains("接受规则") {
+        SkipReason::PreFilteredKeyword
+    } else if reason.contains("外包") || reason.contains("派遣") {
+        SkipReason::PreFilteredOutsourcing
     } else {
         SkipReason::PreFilteredKeyword
     }
@@ -729,7 +742,8 @@ impl RoundStats {
             SkipReason::Headhunter => self.skipped_headhunter += 1,
             SkipReason::PreFilteredSalary
             | SkipReason::PreFilteredCompany
-            | SkipReason::PreFilteredKeyword => self.skipped_rule += 1,
+            | SkipReason::PreFilteredKeyword
+            | SkipReason::PreFilteredOutsourcing => self.skipped_rule += 1,
             SkipReason::PreFilteredInactive => self.skipped_inactive += 1,
             SkipReason::Humanized => self.skipped_humanize += 1,
         }
@@ -3642,5 +3656,32 @@ mod tests {
             BossRecruiterActiveThreshold::ThisMonth
         )
         .is_none());
+    }
+
+    #[test]
+    fn boss_pre_filter_classifies_outsourcing_separately_from_company_and_keyword() {
+        assert_eq!(
+            classify_pre_filter_skip("命中外包/派遣特征“软通动力”"),
+            SkipReason::PreFilteredOutsourcing
+        );
+        assert_eq!(
+            classify_pre_filter_skip("命中外包/派遣特征“某外包公司”"),
+            SkipReason::PreFilteredOutsourcing
+        );
+        assert_eq!(
+            classify_pre_filter_skip("公司名称命中排除关键词“外包”"),
+            SkipReason::PreFilteredCompany
+        );
+        assert_eq!(
+            classify_pre_filter_skip("岗位标题命中排除关键词“外包”"),
+            SkipReason::PreFilteredKeyword
+        );
+        assert_eq!(
+            classify_pre_filter_skip("岗位薪资（10-15K）最高未达期望月薪 20K"),
+            SkipReason::PreFilteredSalary
+        );
+        let mut stats = RoundStats::default();
+        stats.record_skip(SkipReason::PreFilteredOutsourcing);
+        assert_eq!(stats.skipped_rule, 1);
     }
 }

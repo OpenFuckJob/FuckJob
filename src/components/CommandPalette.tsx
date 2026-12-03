@@ -11,6 +11,7 @@ import {
 } from "@ant-design/icons";
 import {
   IconBellAlert,
+  IconCalendarSpark,
   IconClockRepeat,
   IconKanbanFlow,
   IconRefreshSync,
@@ -30,6 +31,7 @@ import {
   type WorkspaceSearchHit,
 } from "@/types/job-detail";
 import type { PlatformKind } from "@/types/rpa";
+import type { QuickFilter } from "@/view/job-data";
 
 export type CommandGroupId = "actions" | "profiles" | "jobs";
 
@@ -52,10 +54,10 @@ export interface CommandPaletteProps {
   profiles: JobProfile[];
   activeProfileId: string;
   jobs: JobListItem[];
-  onSyncPlatform: (platform: "boss" | "liepin") => void;
+  onSyncPlatform: (platform: "boss" | "liepin" | "51job") => void;
   onOpenInsights: () => void;
   onOpenManualReview: () => void;
-  onOpenQuickFilter: (filter: "silent" | "unread") => void;
+  onOpenQuickFilter: (filter: QuickFilter) => void;
   onOpenOfferComparison: () => void;
   onOpenDecisionAudit: () => void;
   onSendDailyDigest: () => void;
@@ -294,6 +296,14 @@ export default function CommandPalette({
         onSelect: () => onSyncPlatform("liepin"),
       },
       {
+        id: "action:sync-51job",
+        group: "actions",
+        title: "同步 51job 投递状态",
+        keywords: "sync 51job 前程无忧 投递 状态 同步",
+        icon: <IconRefreshSync size={15} />,
+        onSelect: () => onSyncPlatform("51job"),
+      },
+      {
         id: "action:open-insights",
         group: "actions",
         title: "打开转化复盘",
@@ -324,6 +334,22 @@ export default function CommandPalette({
         keywords: "未读 优先 消息 沟通 unread",
         icon: <IconReplyPulse size={15} />,
         onSelect: () => onOpenQuickFilter("unread"),
+      },
+      {
+        id: "action:filter-interview",
+        group: "actions",
+        title: "筛选 · 约面与面试",
+        keywords: "interview 面试 约面 offer",
+        icon: <IconCalendarSpark size={15} />,
+        onSelect: () => onOpenQuickFilter("interview"),
+      },
+      {
+        id: "action:filter-high-match",
+        group: "actions",
+        title: "筛选 · 高匹配岗位",
+        keywords: "high match 高匹配 AI 评分",
+        icon: <IconSparkles size={15} />,
+        onSelect: () => onOpenQuickFilter("high_match"),
       },
       {
         id: "action:open-offer-compare",

@@ -101,6 +101,22 @@ export interface TaskProgress {
   skip_headhunter: number;
   skip_ai: number;
   skip_existing: number;
+  skip_outsourcing?: number;
+}
+
+export interface TaskRunRecord {
+  id: string;
+  platform: PlatformKind;
+  mode: FlowMode;
+  status: "succeeded" | "failed" | "cancelled";
+  profile_id?: string | null;
+  profile_name?: string | null;
+  created_at: string;
+  started_at?: string | null;
+  finished_at: string;
+  duration_ms: number;
+  error?: string | null;
+  progress?: TaskProgress | null;
 }
 
 export interface JobTaskInfo {

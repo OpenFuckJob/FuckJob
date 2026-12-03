@@ -160,6 +160,54 @@
   display: block;
 }
 
+/* Morning quick-jump filter row */
+.ws-morning-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.ws-morning-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--of-border);
+  background: var(--of-surface-subtle);
+  color: var(--of-text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+
+.ws-morning-pill:hover {
+  border-color: var(--of-accent);
+  color: var(--of-accent);
+  background: var(--of-accent-soft);
+}
+
+.ws-morning-pill.is-unread {
+  border-color: rgba(79, 70, 229, 0.28);
+  color: var(--of-accent);
+  background: var(--of-accent-soft);
+}
+
+.ws-morning-pill.is-silent {
+  border-color: rgba(245, 158, 11, 0.34);
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.1);
+}
+
+[data-theme="dark"] .ws-morning-pill.is-silent {
+  color: #fcd34d;
+  background: rgba(245, 158, 11, 0.16);
+}
+
 /* Main two-column instrument area */
 .ws-main-grid {
   display: grid;
@@ -687,6 +735,52 @@
 
 [data-theme="dark"] .ws-auth-pause-reason {
   color: #fcd34d;
+}
+
+.ws-task-error-banner {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 7px 9px;
+  margin-top: 2px;
+  border-radius: 8px;
+  border: 1px solid rgba(239, 68, 68, 0.28);
+  background: rgba(239, 68, 68, 0.08);
+  color: #dc2626;
+  font-size: 12px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.ws-task-error-icon {
+  margin-top: 2px;
+  flex-shrink: 0;
+}
+
+.ws-task-error-text {
+  min-width: 0;
+  flex: 1;
+}
+
+[data-theme="dark"] .ws-task-error-banner {
+  border-color: rgba(248, 113, 113, 0.34);
+  background: rgba(239, 68, 68, 0.14);
+  color: #fca5a5;
+}
+
+.ws-history-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 4px;
+}
+
+.ws-history-progress-summary {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--of-text-secondary);
+  font-variant-numeric: tabular-nums;
 }
 
 /* Bottom collapsible log bar */

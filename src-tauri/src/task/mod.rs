@@ -70,6 +70,8 @@ pub struct TaskProgress {
     #[serde(default)]
     pub skip_headhunter: u32,
     #[serde(default)]
+    pub skip_outsourcing: u32,
+    #[serde(default)]
     pub skip_ai: u32,
     #[serde(default)]
     pub skip_existing: u32,
@@ -78,7 +80,14 @@ pub struct TaskProgress {
 impl TaskProgress {
     /// 按确定性过滤拒绝原因累加到对应跳过桶。
     pub fn record_filter_skip(&mut self, reason: &str) {
-        if reason.contains("薪资")
+        if reason.contains("外包")
+            || reason.contains("派遣")
+            || reason.contains("驻场")
+            || reason.contains("OD")
+            || reason.contains("招转培")
+        {
+            self.skip_outsourcing += 1;
+        } else if reason.contains("薪资")
             || reason.contains("面议")
             || reason.contains("月薪")
             || reason.contains("日薪")
@@ -324,7 +333,7 @@ impl SchedulerState {
         })
     }
 
-    fn request_stop(&mut self, task_id: &str) -> Result<(), String> {
+    fn request_stop(&mut self, task_id: &str) -> Result<Option<JobTaskInfo>, String> {
         let entry = self
             .tasks
             .get_mut(task_id)
@@ -336,21 +345,24 @@ impl SchedulerState {
                 entry.info.auth_pause_reason = None;
                 entry.info.finished_at = Some(timestamp());
                 entry.auth_gate.wake();
+                let cancelled_info = entry.info.clone();
                 self.queue.retain(|queued_id| queued_id != task_id);
+                Ok(Some(cancelled_info))
             }
             JobTaskState::Starting | JobTaskState::Running | JobTaskState::PausedForAuth => {
                 entry.cancelled.store(true, Ordering::SeqCst);
                 entry.info.status = JobTaskState::Stopping;
                 entry.info.auth_pause_reason = None;
                 entry.auth_gate.wake();
+                Ok(None)
             }
             JobTaskState::Stopping => {
                 entry.auth_gate.wake();
+                Ok(None)
             }
-            status if status.is_terminal() => return Err("求职任务已结束".to_string()),
+            status if status.is_terminal() => Err("求职任务已结束".to_string()),
             _ => unreachable!("all task states are covered"),
         }
-        Ok(())
     }
 
     fn pause_for_auth(&mut self, task_id: &str, reason: String) -> bool {
@@ -414,10 +426,8 @@ impl SchedulerState {
         }
     }
 
-    fn finish(&mut self, task_id: &str, result: Result<(), anyhow::Error>) {
-        let Some(entry) = self.tasks.get_mut(task_id) else {
-            return;
-        };
+    fn finish(&mut self, task_id: &str, result: Result<(), anyhow::Error>) -> Option<JobTaskInfo> {
+        let entry = self.tasks.get_mut(task_id)?;
         let platform = entry.info.platform;
         let cancelled = entry.cancelled.load(Ordering::SeqCst);
         entry.info.auth_pause_reason = None;
@@ -434,6 +444,7 @@ impl SchedulerState {
                 entry.info.error = Some(error.to_string());
             }
         }
+        let finished_info = entry.info.clone();
         self.running_count = self.running_count.saturating_sub(1);
         if self
             .running_by_platform
@@ -443,6 +454,7 @@ impl SchedulerState {
             self.running_by_platform.remove(&platform);
         }
         self.trim_finished_history();
+        Some(finished_info)
     }
 
     fn overview(&self) -> JobTaskOverview {
@@ -558,19 +570,20 @@ impl TaskManager {
     }
 
     pub fn stop(&self, task_id: &str) -> Result<(), String> {
-        let result = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .request_stop(task_id);
+        let result = {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.request_stop(task_id)
+        };
         self.inner.wake_scheduler.notify_one();
+        if let Ok(Some(info)) = &result {
+            crate::dao::task_history_dao::record_from_task_info(info);
+        }
         notify_tray_if_ready();
-        result
+        result.map(|_| ())
     }
 
     pub fn stop_all(&self) -> Result<usize, String> {
-        let stopped = {
+        let (stopped, cancelled_infos) = {
             let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             let active_ids: Vec<String> = state
                 .tasks
@@ -579,14 +592,21 @@ impl TaskManager {
                 .map(|entry| entry.info.task_id.clone())
                 .collect();
             let mut stopped = 0usize;
+            let mut cancelled_infos = Vec::new();
             for task_id in active_ids {
-                if state.request_stop(&task_id).is_ok() {
+                if let Ok(maybe_info) = state.request_stop(&task_id) {
                     stopped += 1;
+                    if let Some(info) = maybe_info {
+                        cancelled_infos.push(info);
+                    }
                 }
             }
             self.inner.wake_scheduler.notify_one();
-            stopped
+            (stopped, cancelled_infos)
         };
+        for info in &cancelled_infos {
+            crate::dao::task_history_dao::record_from_task_info(info);
+        }
         notify_tray_if_ready();
         Ok(stopped)
     }
@@ -730,10 +750,14 @@ impl WorkerFinishGuard {
             return;
         }
         self.finished = true;
-        {
+        let finished_info = {
             let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.finish(&self.task_id, result);
+            let finished_info = state.finish(&self.task_id, result);
             self.inner.wake_scheduler.notify_one();
+            finished_info
+        };
+        if let Some(info) = finished_info {
+            crate::dao::task_history_dao::record_from_task_info(&info);
         }
         notify_tray_if_ready();
     }
@@ -1243,10 +1267,12 @@ mod tests {
             p.skip_ai += 1;
             p.record_filter_skip("岗位薪资（10-15K）最高未达期望月薪 20K");
             p.record_filter_skip("薪资为「面议」，已按配置跳过");
-            p.record_filter_skip("公司名称命中全局屏蔽名单“外包”");
+            p.record_filter_skip("公司名称命中全局屏蔽名单“某司”");
             p.record_filter_skip("同一公司「某司」已建联 1 个岗位");
             p.record_filter_skip("岗位标题命中排除关键词“测试”");
-            p.record_filter_skip("命中拒绝规则“排除外包”");
+            p.record_filter_skip("命中拒绝规则“排除实习”");
+            p.record_filter_skip("命中外包/派遣特征“软通动力”");
+            p.record_filter_skip("公司名称命中全局屏蔽名单“外包”");
         });
 
         let progress = state.tasks[&task.task_id].info.progress.clone().unwrap();
@@ -1257,6 +1283,7 @@ mod tests {
         assert_eq!(progress.skip_salary, 2);
         assert_eq!(progress.skip_company, 2);
         assert_eq!(progress.skip_keyword, 2);
+        assert_eq!(progress.skip_outsourcing, 2);
         assert_eq!(progress.skip_inactive, 1);
         assert_eq!(progress.skip_headhunter, 1);
         assert_eq!(progress.skip_ai, 1);
@@ -1266,5 +1293,57 @@ mod tests {
         reset_current_task_round_progress(10, "扫描岗位中");
         update_current_task_progress(|p| p.scanned += 1);
         set_current_task_phase("等待下轮 · 14:30");
+    }
+
+    #[test]
+    fn record_filter_skip_classifies_outsourcing_before_company_and_keyword() {
+        let mut progress = TaskProgress::default();
+        progress.record_filter_skip("命中外包/派遣特征“软通动力”");
+        progress.record_filter_skip("公司名称命中驻场黑名单");
+        progress.record_filter_skip("岗位关键词包含 OD 岗");
+        progress.record_filter_skip("疑似招转培机构");
+        progress.record_filter_skip("命中拒绝规则“排除外包”");
+
+        assert_eq!(progress.skip_outsourcing, 5);
+        assert_eq!(progress.skip_company, 0);
+        assert_eq!(progress.skip_keyword, 0);
+        assert_eq!(progress.skip_salary, 0);
+    }
+
+    #[test]
+    fn finish_and_queued_request_stop_return_terminal_task_info() {
+        let mut state = SchedulerState::new(1);
+        let first = enqueue(&mut state, PlatformKind::Boss);
+        let queued = enqueue(&mut state, PlatformKind::Liepin);
+        let running = state.take_next_runnable().unwrap();
+        assert_eq!(running.task_id, first.task_id);
+
+        // Stopping a queued task immediately transitions to Cancelled and returns terminal JobTaskInfo
+        let cancelled = state
+            .request_stop(&queued.task_id)
+            .unwrap()
+            .expect("取消排队中任务应直接返回终态 JobTaskInfo");
+        assert_eq!(cancelled.task_id, queued.task_id);
+        assert_eq!(cancelled.status, JobTaskState::Cancelled);
+        assert!(cancelled.finished_at.is_some());
+
+        // Stopping an active task returns Ok(None) because worker will emit terminal info in finish()
+        assert!(state.request_stop(&first.task_id).unwrap().is_none());
+
+        // Another task that fails returns Some(JobTaskInfo) with Failed status and error message
+        let failing = enqueue(&mut state, PlatformKind::Job51);
+        let cancelled_worker = state.finish(&first.task_id, Ok(())).unwrap();
+        assert_eq!(cancelled_worker.status, JobTaskState::Cancelled);
+        assert_eq!(cancelled_worker.error, None);
+
+        let failing_worker = state.take_next_runnable().unwrap();
+        assert_eq!(failing_worker.task_id, failing.task_id);
+        let failed = state
+            .finish(&failing.task_id, Err(anyhow::anyhow!("登录已过期")))
+            .expect("失败任务 finish 应返回终态 JobTaskInfo");
+        assert_eq!(failed.task_id, failing.task_id);
+        assert_eq!(failed.status, JobTaskState::Failed);
+        assert_eq!(failed.error.as_deref(), Some("登录已过期"));
+        assert!(failed.finished_at.is_some());
     }
 }

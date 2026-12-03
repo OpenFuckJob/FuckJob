@@ -2,23 +2,71 @@ import { useState } from "react";
 import {
   Alert,
   Button,
+  Card,
+  Empty,
   Form,
   Input,
   Modal,
+  Select,
   Space,
   Switch,
   Tag,
   Typography,
   message,
 } from "antd";
-import { FilePdfOutlined, ThunderboltOutlined } from "@ant-design/icons";
+import {
+  DeleteOutlined,
+  FilePdfOutlined,
+  PlusOutlined,
+  ThunderboltOutlined,
+} from "@ant-design/icons";
 import { invoke } from "@tauri-apps/api/core";
-import type { ResumeConfig } from "@/types/app-config";
+import type {
+  ResumeConfig,
+  ResumeRoutingRule,
+  ResumeRoutingTarget,
+} from "@/types/app-config";
 import type { ResumeBootstrapSuggestion } from "@/types/audit";
 import { commandErrorMessage, type CommandResult } from "@/types/command";
+import { mergeUniqueKeywords } from "@/lib/blacklist-presets";
 import { AiFeatureGate } from "@/components/AiFeatureGate";
 
 const { Title, Text } = Typography;
+
+const ROUTING_TARGET_OPTIONS: Array<{
+  value: ResumeRoutingTarget;
+  label: string;
+}> = [
+  { value: "all", label: "标题与描述" },
+  { value: "title", label: "仅岗位标题" },
+  { value: "jd", label: "仅岗位描述" },
+];
+
+const ROUTING_PLATFORM_OPTIONS: Array<{
+  value: "all" | "boss" | "liepin" | "51job";
+  label: string;
+}> = [
+  { value: "all", label: "全部平台" },
+  { value: "boss", label: "BOSS 直聘" },
+  { value: "liepin", label: "猎聘" },
+  { value: "51job", label: "前程无忧" },
+];
+
+function createRoutingRule(): ResumeRoutingRule {
+  const id =
+    typeof globalThis.crypto?.randomUUID === "function"
+      ? globalThis.crypto.randomUUID()
+      : `route-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  return {
+    id,
+    name: "",
+    enabled: true,
+    keywords: [],
+    match_target: "all",
+    platform: null,
+    target_resume_name: "",
+  };
+}
 
 export interface ResumeConfigSectionProps {
   config: ResumeConfig;
@@ -47,6 +95,30 @@ export function ResumeConfigSection({
 
   const resumeText = config.resume_content?.trim() ?? "";
   const contentLength = config.resume_content?.length ?? 0;
+  const routingRules = config.attachment_routing_rules ?? [];
+
+  const handleAddRoutingRule = () => {
+    onChange({
+      attachment_routing_rules: [...routingRules, createRoutingRule()],
+    });
+  };
+
+  const handleUpdateRoutingRule = (
+    ruleId: string,
+    patch: Partial<ResumeRoutingRule>,
+  ) => {
+    onChange({
+      attachment_routing_rules: routingRules.map((rule) =>
+        rule.id === ruleId ? { ...rule, ...patch } : rule,
+      ),
+    });
+  };
+
+  const handleDeleteRoutingRule = (ruleId: string) => {
+    onChange({
+      attachment_routing_rules: routingRules.filter((rule) => rule.id !== ruleId),
+    });
+  };
 
   const handleBootstrapFromResume = async () => {
     if (!resumeText) return;
@@ -322,6 +394,145 @@ export function ResumeConfigSection({
           }
         />
       </Form.Item>
+
+      <div className="space-y-3">
+        <div className="flex items-center justify-between gap-3">
+          <Text strong className="text-slate-900">
+            {routingRules.length > 0
+              ? `按岗位自动选简历 · ${routingRules.length}`
+              : "按岗位自动选简历"}
+          </Text>
+          <Button
+            size="small"
+            icon={<PlusOutlined />}
+            onClick={handleAddRoutingRule}
+          >
+            新增规则
+          </Button>
+        </div>
+
+        {routingRules.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-[var(--of-border)] bg-[var(--of-surface-subtle)] py-6">
+            <Empty
+              image={Empty.PRESENTED_IMAGE_SIMPLE}
+              description="暂未配置规则"
+            />
+          </div>
+        ) : (
+          <Space orientation="vertical" size={10} className="w-full">
+            {routingRules.map((rule) => (
+              <Card
+                key={rule.id}
+                size="small"
+                className="border-[var(--of-border)]! bg-[var(--of-surface)]!"
+              >
+                <Space orientation="vertical" size={10} className="w-full">
+                  <div className="flex items-center gap-2">
+                    <Input
+                      size="small"
+                      aria-label="规则名称"
+                      placeholder="规则名称，如：前端方向"
+                      value={rule.name}
+                      onChange={(event) =>
+                        handleUpdateRoutingRule(rule.id, {
+                          name: event.target.value,
+                        })
+                      }
+                    />
+                    <Switch
+                      size="small"
+                      aria-label="启用路由规则"
+                      checked={rule.enabled}
+                      onChange={(checked) =>
+                        handleUpdateRoutingRule(rule.id, { enabled: checked })
+                      }
+                    />
+                    <Button
+                      size="small"
+                      type="text"
+                      danger
+                      aria-label="删除路由规则"
+                      icon={<DeleteOutlined />}
+                      onClick={() => handleDeleteRoutingRule(rule.id)}
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <div className="sm:col-span-2">
+                      <Text className="mb-1 block text-xs text-[var(--of-text-secondary)]">
+                        匹配关键词
+                      </Text>
+                      <Select
+                        size="small"
+                        mode="tags"
+                        aria-label="匹配关键词"
+                        placeholder="输入关键词，回车添加"
+                        style={{ width: "100%" }}
+                        value={rule.keywords}
+                        onChange={(values: string[]) =>
+                          handleUpdateRoutingRule(rule.id, {
+                            keywords: mergeUniqueKeywords([], values),
+                          })
+                        }
+                      />
+                    </div>
+                    <div>
+                      <Text className="mb-1 block text-xs text-[var(--of-text-secondary)]">
+                        匹配范围
+                      </Text>
+                      <Select
+                        size="small"
+                        aria-label="匹配范围"
+                        style={{ width: "100%" }}
+                        value={rule.match_target}
+                        options={ROUTING_TARGET_OPTIONS}
+                        onChange={(value: ResumeRoutingTarget) =>
+                          handleUpdateRoutingRule(rule.id, {
+                            match_target: value,
+                          })
+                        }
+                      />
+                    </div>
+                    <div>
+                      <Text className="mb-1 block text-xs text-[var(--of-text-secondary)]">
+                        适用平台
+                      </Text>
+                      <Select
+                        size="small"
+                        aria-label="适用平台"
+                        style={{ width: "100%" }}
+                        value={rule.platform ?? "all"}
+                        options={ROUTING_PLATFORM_OPTIONS}
+                        onChange={(value: "all" | "boss" | "liepin" | "51job") =>
+                          handleUpdateRoutingRule(rule.id, {
+                            platform: value === "all" ? null : value,
+                          })
+                        }
+                      />
+                    </div>
+                    <div className="sm:col-span-2">
+                      <Text className="mb-1 block text-xs text-[var(--of-text-secondary)]">
+                        目标简历名称
+                      </Text>
+                      <Input
+                        size="small"
+                        aria-label="目标简历名称"
+                        placeholder="填写平台上的附件或在线简历名"
+                        value={rule.target_resume_name}
+                        onChange={(event) =>
+                          handleUpdateRoutingRule(rule.id, {
+                            target_resume_name: event.target.value,
+                          })
+                        }
+                      />
+                    </div>
+                  </div>
+                </Space>
+              </Card>
+            ))}
+          </Space>
+        )}
+      </div>
     </Space>
   );
 }

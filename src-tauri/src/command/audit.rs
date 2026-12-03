@@ -13,6 +13,7 @@ use crate::dao::job_detail_dao;
 use crate::dao::llm_usage_dao::{self, LlmUsageSummary};
 use crate::dao::model::{ChatMessageRecord, JobDetail};
 use crate::dao::processed_job_dao;
+use crate::dao::task_history_dao;
 #[cfg(test)]
 use crate::dao::processed_job_dao::ProcessedJobId;
 #[cfg(test)]
@@ -42,6 +43,35 @@ pub fn list_decision_audit(
 pub fn clear_decision_audit() -> CommandResult<()> {
     match decision_audit_dao::clear() {
         Ok(()) => CommandResult::ok(()),
+        Err(error) => CommandResult::err(error.to_string()),
+    }
+}
+
+const DEFAULT_TASK_HISTORY_LIMIT: usize = 50;
+const MAX_TASK_HISTORY_LIMIT: usize = task_history_dao::MAX_TASK_HISTORY_RECORDS;
+
+fn clamp_task_history_limit(limit: Option<usize>) -> usize {
+    limit
+        .unwrap_or(DEFAULT_TASK_HISTORY_LIMIT)
+        .clamp(1, MAX_TASK_HISTORY_LIMIT)
+}
+
+#[tauri::command]
+pub fn list_task_history(
+    platform: Option<String>,
+    limit: Option<usize>,
+) -> CommandResult<Vec<task_history_dao::TaskRunRecord>> {
+    let effective_limit = clamp_task_history_limit(limit);
+    CommandResult::ok(task_history_dao::list(
+        platform.as_deref(),
+        Some(effective_limit),
+    ))
+}
+
+#[tauri::command]
+pub fn clear_task_history() -> CommandResult<usize> {
+    match task_history_dao::clear() {
+        Ok(removed) => CommandResult::ok(removed),
         Err(error) => CommandResult::err(error.to_string()),
     }
 }
@@ -1396,5 +1426,21 @@ mod tests {
             .is_some_and(|r| r.contains("命中正则模板")));
         assert!(!templated.output.is_empty());
         assert!(templated.output.chars().count() <= 20);
+    }
+
+    #[test]
+    fn task_history_limit_clamps_between_1_and_max_with_default_50() {
+        assert_eq!(clamp_task_history_limit(None), DEFAULT_TASK_HISTORY_LIMIT);
+        assert_eq!(clamp_task_history_limit(Some(0)), 1);
+        assert_eq!(clamp_task_history_limit(Some(25)), 25);
+        assert_eq!(
+            clamp_task_history_limit(Some(MAX_TASK_HISTORY_LIMIT + 100)),
+            MAX_TASK_HISTORY_LIMIT
+        );
+
+        let listed = list_task_history(Some("boss".to_string()), Some(10));
+        assert!(listed.success);
+        let cleared = clear_task_history();
+        assert!(cleared.success);
     }
 }

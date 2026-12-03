@@ -128,6 +128,8 @@ pub fn run() {
             command::data_management::import_data_bundle,
             command::audit::list_decision_audit,
             command::audit::clear_decision_audit,
+            command::audit::list_task_history,
+            command::audit::clear_task_history,
             command::audit::unskip_processed_job,
             command::audit::get_llm_usage_summary,
             command::audit::clear_llm_usage_ledger,

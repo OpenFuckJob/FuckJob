@@ -52,6 +52,7 @@ import {
 } from "../../types/analysis";
 import { normalizeEpochMs } from "../../types/audit";
 import { formatRelativeTime } from "../../types/manual-review";
+import { detectJobRiskSignals } from "../../lib/blacklist-presets";
 
 /* ── Native Date adapter for AntD DatePicker (avoids direct dayjs dependency) ── */
 
@@ -1006,6 +1007,10 @@ const JobBrief = ({
         : "BOSS 直聘";
   const platformTagColor =
     job.platform === "51job" ? "orange" : job.platform === "liepin" ? "purple" : "green";
+  const riskSignals = useMemo(
+    () => detectJobRiskSignals(job),
+    [job.title, job.company_name, job.detail],
+  );
 
   const handleExportIcs = async () => {
     if (!resolvedInterview) return;
@@ -1133,6 +1138,15 @@ const JobBrief = ({
                 job.company_reply_stats.replied_jobs === 0 && (
                   <Tag>该公司 {job.company_reply_stats.total_jobs} 岗 0 回复</Tag>
                 )}
+              {riskSignals.map((signal) => (
+                <Tag
+                  key={signal.kind}
+                  color="volcano"
+                  title={`命中：${signal.matched}`}
+                >
+                  {signal.label}
+                </Tag>
+              ))}
               {onBlacklistCompany && job.company_name.trim() && (
                 <Popconfirm
                   title={`将「${job.company_name}」加入全局屏蔽公司？`}
@@ -1186,6 +1200,15 @@ const JobBrief = ({
             job.company_reply_stats.replied_jobs === 0 && (
               <Tag>该公司 {job.company_reply_stats.total_jobs} 岗 0 回复</Tag>
             )}
+          {riskSignals.map((signal) => (
+            <Tag
+              key={signal.kind}
+              color="volcano"
+              title={`命中：${signal.matched}`}
+            >
+              {signal.label}
+            </Tag>
+          ))}
         </div>
       )}
 

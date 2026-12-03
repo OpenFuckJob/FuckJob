@@ -52,6 +52,10 @@ export interface JobFilterConfig {
   rejected_company_cooldown_days?: number;
   /** 是否开启跨平台同岗去重，默认 true */
   enable_cross_platform_dedup?: boolean;
+  /** 是否开启外包与派遣岗位识别过滤 */
+  exclude_outsourcing_jobs?: boolean;
+  /** 补充外包识别关键词 */
+  outsourcing_keywords?: string[];
   /** AI 语义初筛通过分，范围 1..100，默认 75 */
   semantic_match_threshold?: number;
 }
@@ -499,6 +503,18 @@ export interface BrowserConfig {
 /** 三个平台可各跑一个任务；同一平台的后续任务排队。 */
 export const DEFAULT_MAX_PARALLEL_TASKS = 3;
 
+export type ResumeRoutingTarget = "title" | "jd" | "all";
+
+export interface ResumeRoutingRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  keywords: string[];
+  match_target: ResumeRoutingTarget;
+  platform?: "boss" | "liepin" | "51job" | null;
+  target_resume_name: string;
+}
+
 export interface ResumeConfig {
   inject_llm_context: boolean;
   resume_path: string | null;
@@ -509,6 +525,8 @@ export interface ResumeConfig {
   boss_attachment_resume_name: string | null;
   /** 前程无忧投递时优先选择的在线/附件简历名称；留空时使用默认简历。 */
   job51_resume_name?: string | null;
+  /** 按岗位关键词自动选择附件或在线简历的确定性规则列表 */
+  attachment_routing_rules?: ResumeRoutingRule[];
 }
 
 /** 一套可独立执行的求职方向、简历与沟通策略。 */

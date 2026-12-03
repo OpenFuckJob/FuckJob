@@ -53,6 +53,7 @@ import {
   type PeriodicPlan,
   type PlatformKind,
   type ReadinessReport,
+  type TaskRunRecord,
   type TodayGreetCounts,
 } from "@/types/rpa";
 import {
@@ -107,6 +108,7 @@ export interface FakeBackendState {
   jobDescriptions: Record<string, ParsedJobDescription>;
   syncMeta: PlatformSyncMeta[];
   tasks: JobTaskInfo[];
+  taskHistory: TaskRunRecord[];
   manualReviews: ManualReviewRecord[];
   llmUsage: LlmUsageSummary;
   decisionAudits: DecisionAuditRecord[];
@@ -149,6 +151,7 @@ export interface FakeBackendInit {
   jobDescriptions?: Record<string, ParsedJobDescription>;
   syncMeta?: PlatformSyncMeta[];
   tasks?: JobTaskInfo[];
+  taskHistory?: TaskRunRecord[];
   manualReviews?: ManualReviewRecord[];
   llmUsage?: LlmUsageSummary;
   decisionAudits?: DecisionAuditRecord[];
@@ -398,6 +401,7 @@ export class FakeTauriBackend {
       jobDescriptions: clone(init.jobDescriptions ?? {}),
       syncMeta: clone(init.syncMeta ?? []),
       tasks: clone(init.tasks ?? []),
+      taskHistory: clone(init.taskHistory ?? []),
       manualReviews: clone(init.manualReviews ?? []),
       llmUsage: clone(init.llmUsage ?? createEmptyLlmUsage()),
       decisionAudits: clone(init.decisionAudits ?? []),
@@ -734,6 +738,25 @@ export class FakeTauriBackend {
         return ok(clone(target));
       }
 
+      case "list_task_history": {
+        const rawPlatform = args.platform as string | null | undefined;
+        const normalizedPlatform = rawPlatform === "job51" ? "51job" : rawPlatform;
+        const limit =
+          typeof args.limit === "number" && args.limit > 0 ? args.limit : 100;
+        const filtered = this.state.taskHistory
+          .filter((item) =>
+            !normalizedPlatform ? true : item.platform === normalizedPlatform,
+          )
+          .slice(0, limit);
+        return ok(clone(filtered));
+      }
+
+      case "clear_task_history": {
+        const removed = this.state.taskHistory.length;
+        this.state.taskHistory = [];
+        return ok(removed);
+      }
+
       case "sync_platform_status": {
         const rawPlatform = args.platform as "boss" | "liepin" | "51job" | "job51" | null | undefined;
         const normalizedPlatform = rawPlatform === "job51" ? "51job" : rawPlatform;
@@ -748,9 +771,11 @@ export class FakeTauriBackend {
         let interview_detected = 0;
 
         for (const p of platforms) {
-          const platformJobs = this.state.jobs.filter(
-            (j) => (j.platform || j.id.split(":")[0]) === p,
-          );
+          const platformJobs = this.state.jobs.filter((j) => {
+            const rawJobPlatform = j.platform || j.id.split(":")[0];
+            const jp = rawJobPlatform === "job51" ? "51job" : rawJobPlatform;
+            return jp === p;
+          });
           scanned += platformJobs.length;
           const platformUnread = platformJobs.reduce(
             (sum, j) => sum + Math.max(0, j.unread_count ?? 0),

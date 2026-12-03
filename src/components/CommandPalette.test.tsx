@@ -182,10 +182,13 @@ describe("CommandPalette", () => {
     expect(screen.getByText("快捷操作")).toBeInTheDocument();
     expect(screen.getByText("同步 BOSS 状态")).toBeInTheDocument();
     expect(screen.getByText("同步猎聘状态")).toBeInTheDocument();
+    expect(screen.getByText("同步 51job 投递状态")).toBeInTheDocument();
     expect(screen.getByText("打开转化复盘")).toBeInTheDocument();
     expect(screen.getByText("打开待接手队列")).toBeInTheDocument();
     expect(screen.getByText("筛选沉默待跟进")).toBeInTheDocument();
     expect(screen.getByText("筛选未读优先")).toBeInTheDocument();
+    expect(screen.getByText("筛选 · 约面与面试")).toBeInTheDocument();
+    expect(screen.getByText("筛选 · 高匹配岗位")).toBeInTheDocument();
     expect(screen.getByText("打开 Offer 对比")).toBeInTheDocument();
     expect(screen.getByText("打开决策记录")).toBeInTheDocument();
     expect(screen.getByText("立即发送今日日报")).toBeInTheDocument();
@@ -775,5 +778,28 @@ describe("CommandPalette", () => {
     fireEvent.keyDown(dialog, { key: "Enter" });
     expect(props.onInspectJob).not.toHaveBeenCalled();
     expect(props.onClose).not.toHaveBeenCalled();
+  });
+
+  it("triggers 51job sync, interview quick filter, and high-match quick filter actions", () => {
+    const props = createProps();
+    render(<CommandPalette {...props} />);
+
+    fireEvent.click(screen.getByText("同步 51job 投递状态"));
+    expect(props.onSyncPlatform).toHaveBeenCalledWith("51job");
+
+    fireEvent.click(screen.getByText("筛选 · 约面与面试"));
+    expect(props.onOpenQuickFilter).toHaveBeenCalledWith("interview");
+
+    fireEvent.click(screen.getByText("筛选 · 高匹配岗位"));
+    expect(props.onOpenQuickFilter).toHaveBeenCalledWith("high_match");
+    expect(props.onClose).toHaveBeenCalledTimes(3);
+
+    // Keyword search matches Chinese & English aliases
+    const input = screen.getByRole("textbox", { name: "搜索命令或岗位" });
+    fireEvent.change(input, { target: { value: "前程无忧" } });
+    expect(screen.getByText("同步 51job 投递状态")).toBeInTheDocument();
+
+    fireEvent.change(input, { target: { value: "高匹配" } });
+    expect(screen.getByText("筛选 · 高匹配岗位")).toBeInTheDocument();
   });
 });

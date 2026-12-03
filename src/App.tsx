@@ -435,7 +435,7 @@ function MainShell({
     setOpenInsightsToken((token) => token + 1);
   }, []);
 
-  const openQuickFilter = useCallback((filter: "silent" | "unread") => {
+  const openQuickFilter = useCallback((filter: QuickFilter) => {
     setRequestedQuickFilter(filter);
     setActiveTab("job-data");
   }, []);
@@ -477,7 +477,7 @@ function MainShell({
           ? "BOSS"
           : targetPlatform === "liepin"
             ? "猎聘"
-            : "51job";
+            : "前程无忧";
       setActiveTab("job-data");
       const hide = messageApi.loading(`正在同步 ${label} 状态…`, 0);
       updateSyncRunningCount(1);
@@ -1218,6 +1218,7 @@ function MainShell({
         onEnvironmentStateChange={updateEnvironmentState}
         onNavigate={navigate}
         onOpenInsights={openInsights}
+        onOpenQuickFilter={openQuickFilter}
         onOpenConfig={handleOpenConfig}
         onOpenConversation={openConversation}
         pendingReviewCount={manualReview.records.length}

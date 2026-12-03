@@ -62,6 +62,8 @@ fn default_job_filter_config() -> JobFilterConfig {
         company_cooldown_days: 0,
         rejected_company_cooldown_days: 0,
         enable_cross_platform_dedup: default_enable_cross_platform_dedup(),
+        exclude_outsourcing_jobs: false,
+        outsourcing_keywords: Vec::new(),
         semantic_match_threshold: default_semantic_match_threshold(),
         enable_semantic_filter: false,
         semantic_filter_intent: None,
@@ -92,6 +94,7 @@ fn default_resume_config() -> ResumeConfig {
         liepin_attachment_resume_name: None,
         boss_attachment_resume_name: None,
         job51_resume_name: None,
+        attachment_routing_rules: Vec::new(),
     }
 }
 
@@ -1353,6 +1356,14 @@ pub struct JobFilterConfig {
     #[serde(default = "default_enable_cross_platform_dedup")]
     pub enable_cross_platform_dedup: bool,
 
+    /// 是否开启零 LLM 外包 / 劳务派遣 / OD / 驻场岗位识别过滤（默认关闭）
+    #[serde(default)]
+    pub exclude_outsourcing_jobs: bool,
+
+    /// 自定义外包 / 派遣识别词（与内置名单合并，跨公司名、标题与 JD 生效）
+    #[serde(default)]
+    pub outsourcing_keywords: Vec<String>,
+
     /// AI 语义初筛通过阈值（1..=100，默认 75）
     #[serde(default = "default_semantic_match_threshold")]
     pub semantic_match_threshold: u8,
@@ -2253,6 +2264,68 @@ fn normalize_analysis_config(analysis: &mut AnalysisConfig) {
     analysis.max_per_task = analysis.max_per_task.min(MAX_ANALYSIS_PER_TASK);
 }
 
+fn normalize_keyword_list(values: &mut Vec<String>) {
+    let mut seen = HashSet::new();
+    let mut normalized = Vec::with_capacity(values.len());
+    for value in values.drain(..) {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_lowercase()) {
+            normalized.push(trimmed.to_string());
+        }
+    }
+    *values = normalized;
+}
+
+fn normalize_job_filter_config(filter: &mut JobFilterConfig) {
+    filter.semantic_match_threshold = filter
+        .semantic_match_threshold
+        .clamp(MIN_SEMANTIC_MATCH_THRESHOLD, MAX_SEMANTIC_MATCH_THRESHOLD);
+    normalize_keyword_list(&mut filter.outsourcing_keywords);
+}
+
+fn normalize_resume_routing_platform(platform: Option<&str>) -> Option<String> {
+    let raw = platform?.trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("all") {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    match lower.as_str() {
+        "boss" | "liepin" | "51job" => Some(lower),
+        "job51" => Some("51job".to_string()),
+        _ => None,
+    }
+}
+
+fn normalize_resume_config(resume: &mut ResumeConfig) {
+    let mut used_ids: HashSet<String> = resume
+        .attachment_routing_rules
+        .iter()
+        .map(|rule| rule.id.trim())
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .collect();
+
+    for (idx, rule) in resume.attachment_routing_rules.iter_mut().enumerate() {
+        rule.id = rule.id.trim().to_string();
+        rule.name = rule.name.trim().to_string();
+        rule.target_resume_name = rule.target_resume_name.trim().to_string();
+        normalize_keyword_list(&mut rule.keywords);
+        rule.platform = normalize_resume_routing_platform(rule.platform.as_deref());
+        if rule.id.is_empty() {
+            let mut seq = idx + 1;
+            let mut candidate = format!("route-{seq}");
+            while !used_ids.insert(candidate.clone()) {
+                seq += 1;
+                candidate = format!("route-{seq}");
+            }
+            rule.id = candidate;
+        }
+    }
+}
+
 fn normalize_job_profiles(config: &mut AppRuntimeConfig) -> Result<(), String> {
     // 备份导入等旧路径可能直接把 v0-v2 YAML 反序列化为 AppRuntimeConfig，绕过
     // parse_config_content。这里补上同等迁移；v3 显式保存空列表仍按无效配置拒绝。
@@ -2278,10 +2351,8 @@ fn normalize_job_profiles(config: &mut AppRuntimeConfig) -> Result<(), String> {
             .filter(|description| !description.is_empty());
 
         normalize_analysis_config(&mut profile.analysis_config);
-        profile.job_filter_config.semantic_match_threshold = profile
-            .job_filter_config
-            .semantic_match_threshold
-            .clamp(MIN_SEMANTIC_MATCH_THRESHOLD, MAX_SEMANTIC_MATCH_THRESHOLD);
+        normalize_job_filter_config(&mut profile.job_filter_config);
+        normalize_resume_config(&mut profile.resume_config);
         crate::rpa::job51::filters::validate(&profile.platform_filter_config.job51)
             .map_err(|error| format!("求职方案「{}」的51job筛选无效：{error}", profile.name))?;
 
@@ -2336,6 +2407,37 @@ fn default_max_parallel_tasks() -> usize {
 // ================================
 // 简历配置
 // ================================
+fn default_resume_routing_enabled() -> bool {
+    true
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ResumeRoutingTarget {
+    Title,
+    Jd,
+    #[default]
+    All,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ResumeRoutingRule {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_resume_routing_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    #[serde(default)]
+    pub match_target: ResumeRoutingTarget,
+    #[serde(default)]
+    pub platform: Option<String>,
+    #[serde(default)]
+    pub target_resume_name: String,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct ResumeConfig {
     /// 是否注入到 LLM 上下文
@@ -2359,6 +2461,60 @@ pub struct ResumeConfig {
     /// 51job 投递时优先选择的简历名称（留空则沿用站点默认或唯一简历）。
     #[serde(default)]
     pub job51_resume_name: Option<String>,
+
+    /// 按岗位标题/JD 关键词确定性路由到指定附件或在线简历名称（零 LLM，按顺序首条命中生效）。
+    #[serde(default)]
+    pub attachment_routing_rules: Vec<ResumeRoutingRule>,
+}
+
+impl ResumeConfig {
+    /// 按规则顺序执行零 LLM 附件/在线简历路由，首条启用的命中规则即返回目标简历名。
+    pub fn resolve_routed_resume_name(
+        &self,
+        platform: &str,
+        title: &str,
+        detail: &str,
+    ) -> Option<&str> {
+        let platform = platform.trim();
+        let title_lower = title.to_lowercase();
+        let detail_lower = detail.to_lowercase();
+        let mut combined_lower: Option<String> = None;
+
+        for rule in &self.attachment_routing_rules {
+            if !rule.enabled {
+                continue;
+            }
+            let target_name = rule.target_resume_name.trim();
+            if target_name.is_empty() {
+                continue;
+            }
+            let platform_matches = rule
+                .platform
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("all"))
+                .is_none_or(|p| p.eq_ignore_ascii_case(platform));
+            if !platform_matches {
+                continue;
+            }
+            let haystack: &str = match rule.match_target {
+                ResumeRoutingTarget::Title => &title_lower,
+                ResumeRoutingTarget::Jd => &detail_lower,
+                ResumeRoutingTarget::All => {
+                    combined_lower.get_or_insert_with(|| format!("{title_lower}\n{detail_lower}"))
+                }
+            };
+            let matched = rule.keywords.iter().any(|keyword| {
+                let needle = keyword.trim().to_lowercase();
+                !needle.is_empty() && haystack.contains(&needle)
+            });
+            if matched {
+                return Some(target_name);
+            }
+        }
+
+        None
+    }
 }
 
 #[cfg(test)]
@@ -2410,6 +2566,9 @@ mod tests {
         config.job_profiles[0].job_filter_config.company_cooldown_days = 14;
         config.job_profiles[0].job_filter_config.rejected_company_cooldown_days = 30;
         config.job_profiles[0].job_filter_config.enable_cross_platform_dedup = false;
+        config.job_profiles[0].job_filter_config.exclude_outsourcing_jobs = true;
+        config.job_profiles[0].job_filter_config.outsourcing_keywords =
+            vec!["某人力".to_string(), "BP".to_string()];
         config.job_profiles[0].job_filter_config.semantic_match_threshold = 82;
         config.job_profiles[0].platform_filter_config.liepin.active_filter_enabled = true;
         config.job_profiles[0].platform_filter_config.liepin.active_threshold =
@@ -2417,6 +2576,15 @@ mod tests {
         config.job_profiles[0].platform_filter_config.liepin.exclude_headhunter_jobs = true;
         config.job_profiles[0].platform_filter_config.job51.issuedate = Some("2".to_string());
         config.job_profiles[0].resume_config.job51_resume_name = Some("Rust主简历".to_string());
+        config.job_profiles[0].resume_config.attachment_routing_rules = vec![ResumeRoutingRule {
+            id: "route-ai".to_string(),
+            name: "AI 方向简历".to_string(),
+            enabled: true,
+            keywords: vec!["Agent".to_string(), "LLM".to_string()],
+            match_target: ResumeRoutingTarget::Title,
+            platform: Some("boss".to_string()),
+            target_resume_name: "AI算法简历.pdf".to_string(),
+        }];
         config.job_profiles[0].greet_config.variants = vec![GreetVariant {
             id: "v-metrics".to_string(),
             name: "成果导向".to_string(),
@@ -2440,6 +2608,16 @@ mod tests {
         assert_eq!(
             parsed, config,
             "存进去又读出来的配置和原来不一样，说明解析路径漏掉了某个配置段"
+        );
+        assert!(parsed.job_filter_config.exclude_outsourcing_jobs);
+        assert_eq!(
+            parsed.job_filter_config.outsourcing_keywords,
+            vec!["某人力".to_string(), "BP".to_string()]
+        );
+        assert_eq!(parsed.resume_config.attachment_routing_rules.len(), 1);
+        assert_eq!(
+            parsed.resume_config.attachment_routing_rules[0].target_resume_name,
+            "AI算法简历.pdf"
         );
     }
 
@@ -4147,5 +4325,181 @@ job_profiles:
         let legacy_resume: ResumeConfig =
             serde_json::from_str(r#"{"resume_path":null,"resume_content":null}"#).unwrap();
         assert_eq!(legacy_resume.job51_resume_name, None);
+        assert!(legacy_resume.attachment_routing_rules.is_empty());
+        assert!(!parsed.job_filter_config.exclude_outsourcing_jobs);
+        assert!(parsed.job_filter_config.outsourcing_keywords.is_empty());
+        assert!(parsed.resume_config.attachment_routing_rules.is_empty());
+    }
+
+    #[test]
+    fn normalizes_outsourcing_keywords_and_attachment_routing_rules_across_profiles() {
+        let mut config = default_app_config();
+        config.job_profiles[0].job_filter_config.exclude_outsourcing_jobs = true;
+        config.job_profiles[0].job_filter_config.outsourcing_keywords = vec![
+            "  ".to_string(),
+            " 软通 ".to_string(),
+            "OD".to_string(),
+            "od".to_string(),
+            "某外协".to_string(),
+            "软通".to_string(),
+        ];
+        config.job_profiles[0].resume_config.attachment_routing_rules = vec![
+            ResumeRoutingRule {
+                id: "   ".to_string(),
+                name: "  后端路由 ".to_string(),
+                enabled: true,
+                keywords: vec![
+                    " ".to_string(),
+                    "Rust".to_string(),
+                    "rust".to_string(),
+                    " Go ".to_string(),
+                ],
+                match_target: ResumeRoutingTarget::Title,
+                platform: Some("  BOSS ".to_string()),
+                target_resume_name: "  Rust后端.pdf ".to_string(),
+            },
+            ResumeRoutingRule {
+                id: "route-1".to_string(),
+                name: "全平台兜底".to_string(),
+                enabled: true,
+                keywords: vec!["AI".to_string()],
+                match_target: ResumeRoutingTarget::All,
+                platform: Some("ALL".to_string()),
+                target_resume_name: "AI简历.pdf".to_string(),
+            },
+            ResumeRoutingRule {
+                id: "".to_string(),
+                name: "51job 专项".to_string(),
+                enabled: true,
+                keywords: vec!["Java".to_string()],
+                match_target: ResumeRoutingTarget::Jd,
+                platform: Some("  51JOB ".to_string()),
+                target_resume_name: "Java.pdf".to_string(),
+            },
+            ResumeRoutingRule {
+                id: "empty-plat".to_string(),
+                name: "空平台".to_string(),
+                enabled: false,
+                keywords: vec!["Python".to_string()],
+                match_target: ResumeRoutingTarget::Jd,
+                platform: Some("   ".to_string()),
+                target_resume_name: "Python.pdf".to_string(),
+            },
+        ];
+
+        validate_and_normalize(&mut config).unwrap();
+
+        assert_eq!(
+            config.job_filter_config.outsourcing_keywords,
+            vec!["软通", "OD", "某外协"]
+        );
+        assert_eq!(
+            config.job_profiles[0].job_filter_config.outsourcing_keywords,
+            vec!["软通", "OD", "某外协"]
+        );
+
+        let rules = &config.resume_config.attachment_routing_rules;
+        assert_eq!(rules.len(), 4);
+        // Existing "route-1" is preserved, so blank IDs auto-fill deterministically without collision
+        assert_eq!(rules[0].id, "route-2");
+        assert_eq!(rules[0].name, "后端路由");
+        assert_eq!(rules[0].keywords, vec!["Rust", "Go"]);
+        assert_eq!(rules[0].platform.as_deref(), Some("boss"));
+        assert_eq!(rules[0].target_resume_name, "Rust后端.pdf");
+
+        assert_eq!(rules[1].id, "route-1");
+        assert_eq!(rules[1].platform, None);
+
+        assert_eq!(rules[2].id, "route-3");
+        assert_eq!(rules[2].platform.as_deref(), Some("51job"));
+
+        assert_eq!(rules[3].id, "empty-plat");
+        assert_eq!(rules[3].platform, None);
+
+        // Partial JSON/YAML draft with omitted id & optional fields still deserializes cleanly
+        let draft: ResumeRoutingRule =
+            serde_json::from_str(r#"{"target_resume_name":"Rust.pdf"}"#).unwrap();
+        assert_eq!(draft.id, "");
+        assert!(draft.enabled);
+        assert_eq!(draft.match_target, ResumeRoutingTarget::All);
+        assert_eq!(draft.target_resume_name, "Rust.pdf");
+    }
+
+    #[test]
+    fn resolve_routed_resume_name_respects_platform_target_enabled_and_order() {
+        let mut resume = default_resume_config();
+        resume.attachment_routing_rules = vec![
+            ResumeRoutingRule {
+                id: "disabled-first".to_string(),
+                name: "禁用规则".to_string(),
+                enabled: false,
+                keywords: vec!["Rust".to_string()],
+                match_target: ResumeRoutingTarget::All,
+                platform: None,
+                target_resume_name: "不应命中.pdf".to_string(),
+            },
+            ResumeRoutingRule {
+                id: "empty-target".to_string(),
+                name: "空目标".to_string(),
+                enabled: true,
+                keywords: vec!["Rust".to_string()],
+                match_target: ResumeRoutingTarget::All,
+                platform: None,
+                target_resume_name: "   ".to_string(),
+            },
+            ResumeRoutingRule {
+                id: "boss-title-ai".to_string(),
+                name: "BOSS 标题 AI".to_string(),
+                enabled: true,
+                keywords: vec!["agent".to_string(), "llm".to_string()],
+                match_target: ResumeRoutingTarget::Title,
+                platform: Some("boss".to_string()),
+                target_resume_name: "  BOSS_AI简历.pdf ".to_string(),
+            },
+            ResumeRoutingRule {
+                id: "jd-rust".to_string(),
+                name: "JD 含 Rust".to_string(),
+                enabled: true,
+                keywords: vec!["tokio".to_string()],
+                match_target: ResumeRoutingTarget::Jd,
+                platform: Some("all".to_string()),
+                target_resume_name: "Rust系统简历.pdf".to_string(),
+            },
+            ResumeRoutingRule {
+                id: "all-fallback".to_string(),
+                name: "通用后端".to_string(),
+                enabled: true,
+                keywords: vec!["后端".to_string()],
+                match_target: ResumeRoutingTarget::All,
+                platform: None,
+                target_resume_name: "通用后端简历.pdf".to_string(),
+            },
+        ];
+
+        // First enabled matching rule wins on boss (Title match, case-insensitive)
+        assert_eq!(
+            resume.resolve_routed_resume_name("boss", "高级 AI Agent 后端工程师", "熟悉 Tokio"),
+            Some("BOSS_AI简历.pdf")
+        );
+        // Platform scoping: boss-only rule does not match liepin, falls through to JD rule
+        assert_eq!(
+            resume.resolve_routed_resume_name("liepin", "高级 AI Agent 后端工程师", "熟悉 Tokio"),
+            Some("Rust系统简历.pdf")
+        );
+        // Title target ignores JD-only keyword
+        assert_eq!(
+            resume.resolve_routed_resume_name("boss", "后端开发", "负责 Agent 平台"),
+            Some("通用后端简历.pdf")
+        );
+        // Jd target ignores Title-only keyword
+        assert_eq!(
+            resume.resolve_routed_resume_name("51job", "Tokio 工程师", "负责支付系统"),
+            None
+        );
+        // Jd target matches JD keyword
+        assert_eq!(
+            resume.resolve_routed_resume_name("51job", "系统工程师", "基于 TOKIO 异步框架"),
+            Some("Rust系统简历.pdf")
+        );
     }
 }
