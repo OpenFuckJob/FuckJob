@@ -165,7 +165,10 @@ export default function CommandPalette({
 }: CommandPaletteProps) {
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
-  const [remoteHits, setRemoteHits] = useState<WorkspaceSearchHit[]>([]);
+  const [remoteHitsState, setRemoteHitsState] = useState<{
+    query: string;
+    hits: WorkspaceSearchHit[];
+  }>({ query: "", hits: [] });
   const listboxId = useId();
   const dialogRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -213,7 +216,7 @@ export default function CommandPalette({
     const trimmed = query.trim();
     const requestId = ++searchRequestIdRef.current;
     if (!open || trimmed.length < 2) {
-      setRemoteHits([]);
+      setRemoteHitsState({ query: "", hits: [] });
       return;
     }
     const timer = window.setTimeout(() => {
@@ -225,13 +228,13 @@ export default function CommandPalette({
           );
           if (searchRequestIdRef.current !== requestId) return;
           if (result?.success && Array.isArray(result.data)) {
-            setRemoteHits(result.data);
+            setRemoteHitsState({ query: trimmed, hits: result.data });
           } else {
-            setRemoteHits([]);
+            setRemoteHitsState({ query: trimmed, hits: [] });
           }
         } catch {
           if (searchRequestIdRef.current === requestId) {
-            setRemoteHits([]);
+            setRemoteHitsState({ query: trimmed, hits: [] });
           }
         }
       })();
@@ -248,11 +251,12 @@ export default function CommandPalette({
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setQuery("");
     setActiveIndex(0);
+    setRemoteHitsState({ query: "", hits: [] });
     const focusTimer = window.setTimeout(() => {
       inputRef.current?.focus();
     }, 0);
     const handleWindowKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && !event.isComposing && event.keyCode !== 229) {
         event.preventDefault();
         event.stopPropagation();
         event.stopImmediatePropagation();
@@ -434,7 +438,12 @@ export default function CommandPalette({
         onSelect: () => onSelectProfile(profile.id),
       }));
 
-    const hasQuery = query.trim().length > 0;
+    const trimmedQuery = query.trim();
+    const hasQuery = trimmedQuery.length > 0;
+    const activeRemoteHits =
+      trimmedQuery.length >= 2 && remoteHitsState.query === trimmedQuery
+        ? remoteHitsState.hits
+        : [];
     const jobsById = new Map<string, JobListItem>(jobs.map((job) => [job.id, job]));
 
     interface MergedJobCandidate {
@@ -494,8 +503,8 @@ export default function CommandPalette({
       });
     }
 
-    if (hasQuery && remoteHits.length > 0) {
-      for (const hit of remoteHits) {
+    if (hasQuery && activeRemoteHits.length > 0) {
+      for (const hit of activeRemoteHits) {
         const existing = mergedJobs.get(hit.job_id);
         const remoteSnippet = hit.snippet?.trim() || undefined;
         const isDeepField = hit.match_field !== "title" && hit.match_field !== "company";
@@ -527,7 +536,7 @@ export default function CommandPalette({
       }
     }
 
-    const jobResultLimit = hasQuery && remoteHits.length > 0 ? 12 : 8;
+    const jobResultLimit = hasQuery && activeRemoteHits.length > 0 ? 12 : 8;
     const matchedJobs: PaletteItem[] = Array.from(mergedJobs.values())
       .sort((a, b) => {
         if (hasQuery && b.score !== a.score) return b.score - a.score;
@@ -584,7 +593,7 @@ export default function CommandPalette({
     onSyncPlatform,
     profiles,
     query,
-    remoteHits,
+    remoteHitsState,
   ]);
 
   const flatItems = useMemo(
@@ -643,6 +652,7 @@ export default function CommandPalette({
       focusables[nextIndex]?.focus();
       return;
     }
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (flatItems.length === 0) return;
     if (event.key === "ArrowDown") {
       event.preventDefault();
@@ -757,8 +767,8 @@ export default function CommandPalette({
                                   flexShrink: 0,
                                   padding: "0 6px",
                                   borderRadius: 4,
-                                  background: "var(--of-accent-soft)",
-                                  color: "var(--of-accent)",
+                                  background: "var(--of-accent)",
+                                  color: "#fff",
                                   fontSize: 10.5,
                                   fontWeight: 600,
                                   lineHeight: "17px",

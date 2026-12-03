@@ -274,6 +274,13 @@ const STAGE_MENU_ITEMS: MenuProps["items"] = STAGE_OPTIONS.map((opt) => ({
 
 const EMPTY_TABLE_COLUMNS: ColumnsType<JobListItem> = [];
 const EMPTY_WORKSPACE_HITS: Record<string, WorkspaceSearchHit> = {};
+const EMPTY_WORKSPACE_HITS_STATE: {
+  query: string;
+  hits: Record<string, WorkspaceSearchHit>;
+} = {
+  query: "",
+  hits: EMPTY_WORKSPACE_HITS,
+};
 const WORKSPACE_SEARCH_DEBOUNCE_MS = 180;
 
 export function resolveEffectiveStage(job: JobListItem): JobPipelineStage {
@@ -547,16 +554,63 @@ function isEditableElement(target: EventTarget | null): boolean {
   return Boolean(target.closest(".ant-select, .ant-picker"));
 }
 
+function isElementVisibleInDom(el: Element): boolean {
+  if (!el.isConnected) return false;
+  let cur: Element | null = el;
+  while (cur) {
+    if (cur.getAttribute("aria-hidden") === "true") return false;
+    if (cur instanceof HTMLElement) {
+      if (cur.hidden) return false;
+      if (
+        cur.classList.contains("ant-drawer-content-wrapper-hidden") ||
+        cur.classList.contains("ant-modal-hidden") ||
+        cur.classList.contains("ant-dropdown-hidden") ||
+        cur.classList.contains("ant-popover-hidden") ||
+        cur.classList.contains("ant-select-dropdown-hidden")
+      ) {
+        return false;
+      }
+      if (cur.style.display === "none" || cur.style.visibility === "hidden") {
+        return false;
+      }
+      const computed = window.getComputedStyle(cur);
+      if (computed.display === "none" || computed.visibility === "hidden") {
+        return false;
+      }
+    }
+    cur = cur.parentElement;
+  }
+  return true;
+}
+
+function isJobDataManagedDrawerDialog(dialog: Element): boolean {
+  return Boolean(
+    dialog.closest(".job-inspector-drawer") ||
+      dialog.querySelector(".job-inspector-drawer") ||
+      dialog.closest(".job-insights-drawer") ||
+      dialog.querySelector(".insights-drawer-body") ||
+      dialog.querySelector(".offer-compare-body"),
+  );
+}
+
+const FLOATING_OVERLAY_SELECTOR =
+  ".ant-dropdown:not(.ant-dropdown-hidden), .ant-popover:not(.ant-popover-hidden), .ant-select-dropdown:not(.ant-select-dropdown-hidden)";
+
 function hasBlockingModalDialog(): boolean {
   const dialogs = document.querySelectorAll('[role="dialog"][aria-modal="true"]');
   for (const dialog of Array.from(dialogs)) {
-    if (
-      dialog.closest(".job-inspector-drawer") ||
-      dialog.querySelector(".job-inspector-drawer")
-    ) {
+    if (isJobDataManagedDrawerDialog(dialog)) {
       continue;
     }
-    return true;
+    if (isElementVisibleInDom(dialog)) {
+      return true;
+    }
+  }
+  const overlays = document.querySelectorAll(FLOATING_OVERLAY_SELECTOR);
+  for (const overlay of Array.from(overlays)) {
+    if (isElementVisibleInDom(overlay)) {
+      return true;
+    }
   }
   return false;
 }
@@ -1103,7 +1157,7 @@ export interface JobDataPageProps {
   /** 一键执行转化复盘优化建议 */
   onApplyRecommendation?: (
     rec: import("../../types/job-detail").OverviewRecommendation,
-  ) => void | Promise<void>;
+  ) => boolean | void | Promise<boolean | void>;
   /** 外部请求切换快捷筛选（供命令面板跳转触发） */
   requestedQuickFilter?: QuickFilter | null;
   onRequestedQuickFilterHandled?: () => void;
@@ -1156,8 +1210,9 @@ const JobDataPage = ({
     [onExternalJobsChange, usesExternalJobs],
   );
   const [keyword, setKeyword] = useState("");
-  const [workspaceHitsByJobId, setWorkspaceHitsByJobId] =
-    useState<Record<string, WorkspaceSearchHit>>(EMPTY_WORKSPACE_HITS);
+  const [workspaceHitsState, setWorkspaceHitsState] = useState(
+    EMPTY_WORKSPACE_HITS_STATE,
+  );
   const [analyses, setAnalyses] = useState<Record<string, InterviewJobAnalysis>>({});
   const [quickFilter, setQuickFilter] = useState<QuickFilter>("all");
   const [silentHours, setSilentHours] = useState<SilentThreshold>(48);
@@ -1184,6 +1239,13 @@ const JobDataPage = ({
     [onExternalOfferDrawerOpenChange],
   );
   const [viewMode, setViewMode] = useState<"table" | "kanban">("kanban");
+  const [tablePage, setTablePage] = useState(1);
+  const [tablePageSize, setTablePageSize] = useState(15);
+  const [tableSorter, setTableSorter] = useState<{
+    columnKey: string | null;
+    order: "ascend" | "descend" | null;
+  }>({ columnKey: "created_at", order: "descend" });
+  const [tableBodyMaxHeight, setTableBodyMaxHeight] = useState<number | null>(null);
   const [kanbanSort, setKanbanSort] = useState<KanbanSortMode>("default");
   const [closedLaneCollapsed, setClosedLaneCollapsed] = useState(true);
   const [kanbanSelectMode, setKanbanSelectMode] = useState(false);
@@ -1205,6 +1267,7 @@ const JobDataPage = ({
   const analysesRequest = useRef(0);
   const workspaceSearchReqRef = useRef(0);
   const searchInputRef = useRef<InputRef | null>(null);
+  const tableContainerRef = useRef<HTMLDivElement | null>(null);
   const onJobsSummaryChangeRef = useRef(onJobsSummaryChange);
   onJobsSummaryChangeRef.current = onJobsSummaryChange;
   const hasLoadedOnceRef = useRef(false);
@@ -1709,15 +1772,17 @@ const JobDataPage = ({
   const defaultSyncPlatform: "boss" | "liepin" | "51job" =
     platformFilter === "liepin" ? "liepin" : platformFilter === "51job" ? "51job" : "boss";
 
-  const normalizedKeyword = keyword.trim().toLowerCase();
+  const trimmedSearch = keyword.trim();
+  const normalizedKeyword = trimmedSearch.toLowerCase();
 
   // Debounced full-text workspace search (chats, JD, round notes, notes, offer, analysis)
   useEffect(() => {
-    const trimmed = keyword.trim();
     const requestId = ++workspaceSearchReqRef.current;
-    if (trimmed.length < 2) {
-      setWorkspaceHitsByJobId((prev) =>
-        Object.keys(prev).length === 0 ? prev : EMPTY_WORKSPACE_HITS,
+    if (trimmedSearch.length < 2) {
+      setWorkspaceHitsState((prev) =>
+        prev.query === "" && Object.keys(prev.hits).length === 0
+          ? prev
+          : EMPTY_WORKSPACE_HITS_STATE,
       );
       return;
     }
@@ -1726,7 +1791,7 @@ const JobDataPage = ({
         try {
           const result = await invoke<CommandResult<WorkspaceSearchHit[]>>(
             "search_job_workspace",
-            { query: trimmed, limit: 100 },
+            { query: trimmedSearch, limit: 100 },
           );
           if (workspaceSearchReqRef.current !== requestId) return;
           if (result?.success && Array.isArray(result.data)) {
@@ -1737,13 +1802,13 @@ const JobDataPage = ({
                 nextMap[hit.job_id] = hit;
               }
             }
-            setWorkspaceHitsByJobId(nextMap);
+            setWorkspaceHitsState({ query: trimmedSearch, hits: nextMap });
           } else {
-            setWorkspaceHitsByJobId(EMPTY_WORKSPACE_HITS);
+            setWorkspaceHitsState({ query: trimmedSearch, hits: EMPTY_WORKSPACE_HITS });
           }
         } catch {
           if (workspaceSearchReqRef.current === requestId) {
-            setWorkspaceHitsByJobId(EMPTY_WORKSPACE_HITS);
+            setWorkspaceHitsState({ query: trimmedSearch, hits: EMPTY_WORKSPACE_HITS });
           }
         }
       })();
@@ -1752,7 +1817,15 @@ const JobDataPage = ({
       window.clearTimeout(timer);
       workspaceSearchReqRef.current += 1;
     };
-  }, [keyword]);
+  }, [trimmedSearch]);
+
+  const activeWorkspaceHitsByJobId = useMemo(
+    () =>
+      trimmedSearch.length >= 2 && workspaceHitsState.query === trimmedSearch
+        ? workspaceHitsState.hits
+        : EMPTY_WORKSPACE_HITS,
+    [trimmedSearch, workspaceHitsState],
+  );
 
   // Quick-filter counts
   const quickCounts = useMemo(() => {
@@ -1839,7 +1912,7 @@ const JobDataPage = ({
             job.company_name.toLowerCase().includes(normalizedKeyword) ||
             (job.notes ?? "").toLowerCase().includes(normalizedKeyword) ||
             (job.latest_message ?? "").toLowerCase().includes(normalizedKeyword) ||
-            Boolean(workspaceHitsByJobId[job.id])) &&
+            Boolean(activeWorkspaceHitsByJobId[job.id])) &&
           (platformFilter === "all" || getJobPlatform(job) === platformFilter) &&
           (stageFilter === "all" || effectiveStage === stageFilter) &&
           (communicationStatusFilter === "all" ||
@@ -1848,6 +1921,7 @@ const JobDataPage = ({
         );
       }),
     [
+      activeWorkspaceHitsByJobId,
       analyses,
       analysisFilter,
       communicationStatusFilter,
@@ -1858,9 +1932,20 @@ const JobDataPage = ({
       quickFilter,
       silentHours,
       stageFilter,
-      workspaceHitsByJobId,
     ],
   );
+
+  useEffect(() => {
+    setTablePage(1);
+  }, [
+    analysisFilter,
+    communicationStatusFilter,
+    normalizedKeyword,
+    platformFilter,
+    quickFilter,
+    silentHours,
+    stageFilter,
+  ]);
 
   const hideEmptyLanes = FOCUSED_FILTERS.has(quickFilter);
   const allKanbanLanes = useMemo(
@@ -1872,14 +1957,44 @@ const JobDataPage = ({
     [allKanbanLanes, hideEmptyLanes],
   );
 
+  const tableOrderedJobs = useMemo(() => {
+    if (viewMode !== "table") return filteredJobs;
+    if (!tableSorter.order || !tableSorter.columnKey) {
+      return filteredJobs;
+    }
+    const dir = tableSorter.order === "ascend" ? 1 : -1;
+    const list = [...filteredJobs];
+    if (tableSorter.columnKey === "match_score") {
+      list.sort(
+        (a, b) =>
+          (getEffectiveMatchScore(a, analyses) - getEffectiveMatchScore(b, analyses)) * dir,
+      );
+    } else if (tableSorter.columnKey === "latest_message") {
+      list.sort(
+        (a, b) => ((a.latest_message_at ?? 0) - (b.latest_message_at ?? 0)) * dir,
+      );
+    } else if (tableSorter.columnKey === "created_at") {
+      list.sort((a, b) => a.created_at.localeCompare(b.created_at) * dir);
+    }
+    return list;
+  }, [analyses, filteredJobs, tableSorter, viewMode]);
+
+  const tableTotalPages = Math.max(1, Math.ceil(tableOrderedJobs.length / tablePageSize));
+  const effectiveTablePage = Math.min(tablePage, tableTotalPages);
+
+  const visibleTablePageJobIds = useMemo(() => {
+    const start = (effectiveTablePage - 1) * tablePageSize;
+    return tableOrderedJobs.slice(start, start + tablePageSize).map((job) => job.id);
+  }, [effectiveTablePage, tableOrderedJobs, tablePageSize]);
+
   const navigableJobIds = useMemo(() => {
     if (viewMode === "table") {
-      return filteredJobs.map((job) => job.id);
+      return visibleTablePageJobIds;
     }
     return visibleKanbanLanes
       .filter((lane) => !(lane.collapsible && closedLaneCollapsed && !hideEmptyLanes))
       .flatMap((lane) => lane.jobs.map((job) => job.id));
-  }, [closedLaneCollapsed, filteredJobs, hideEmptyLanes, viewMode, visibleKanbanLanes]);
+  }, [closedLaneCollapsed, hideEmptyLanes, viewMode, visibleKanbanLanes, visibleTablePageJobIds]);
 
   useEffect(() => {
     if (focusedJobId && !navigableJobIds.includes(focusedJobId)) {
@@ -1916,9 +2031,11 @@ const JobDataPage = ({
   // Keyboard shortcuts: "/" search, "R" sync, "Esc" close drawers, "j/k/Arrow/Enter" triage
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.metaKey || event.ctrlKey || event.altKey) return;
 
       if (event.key === "Escape") {
+        if (hasBlockingModalDialog()) return;
         if (offerDrawerOpen) {
           setOfferDrawerOpen(false);
         } else if (insightsOpen) {
@@ -1977,19 +2094,27 @@ const JobDataPage = ({
       }
 
       if (event.key === "Enter" && focusedJobId) {
-        if (
-          event.target instanceof HTMLElement &&
-          event.target.closest(
-            'button, a, [role="button"], [role="tab"], [role="menuitem"], [role="option"]',
-          ) &&
-          !event.target.closest('[data-keyboard-focused="true"]')
-        ) {
-          return;
+        if (event.target instanceof HTMLElement) {
+          const interactive = event.target.closest(
+            'button, a, input, select, textarea, [role="button"], [role="tab"], [role="menuitem"], [role="option"], [role="checkbox"]',
+          );
+          if (interactive) {
+            const isFocusedCardOpenBtn =
+              interactive.classList.contains("job-card-open-btn") &&
+              Boolean(interactive.closest('[data-keyboard-focused="true"]'));
+            if (!isFocusedCardOpenBtn) {
+              return;
+            }
+          }
         }
         const targetJob = filteredJobs.find((item) => item.id === focusedJobId);
         if (targetJob) {
           event.preventDefault();
-          openInspector(targetJob);
+          if (viewMode === "kanban" && kanbanSelectMode) {
+            handleToggleSelectJob(targetJob.id);
+          } else {
+            openInspector(targetJob);
+          }
         }
       }
     };
@@ -2000,16 +2125,66 @@ const JobDataPage = ({
     filteredJobs,
     focusedJobId,
     handleSyncStatus,
+    handleToggleSelectJob,
     insightsOpen,
     inspectorJobId,
+    kanbanSelectMode,
     navigableJobIds,
     offerDrawerOpen,
     openInspector,
     setOfferDrawerOpen,
     stepInspectorJob,
+    viewMode,
   ]);
 
   const nextUpcomingInterview = useMemo(() => findNextUpcomingInterview(jobs), [jobs]);
+  const hasBatchBar = selectedJobIds.length > 0;
+  const hasInterviewBanner = Boolean(nextUpcomingInterview);
+
+  useEffect(() => {
+    if (viewMode !== "table") {
+      setTableBodyMaxHeight(null);
+      return;
+    }
+    const container = tableContainerRef.current;
+    if (!container) return;
+
+    const measure = () => {
+      const containerHeight = container.clientHeight;
+      if (containerHeight <= 0) {
+        setTableBodyMaxHeight(null);
+        return;
+      }
+      const theadEl = container.querySelector<HTMLElement>(".ant-table-thead");
+      const paginationEl = container.querySelector<HTMLElement>(".ant-table-pagination");
+      const theadHeight = theadEl?.offsetHeight || 47;
+      let paginationOuter = 56;
+      if (paginationEl) {
+        const style = window.getComputedStyle(paginationEl);
+        const marginTop = Number.parseFloat(style.marginTop) || 0;
+        const marginBottom = Number.parseFloat(style.marginBottom) || 0;
+        paginationOuter = paginationEl.offsetHeight + marginTop + marginBottom;
+      }
+      const nextHeight = Math.max(
+        160,
+        Math.floor(containerHeight - theadHeight - paginationOuter - 4),
+      );
+      setTableBodyMaxHeight((prev) => (prev === nextHeight ? prev : nextHeight));
+    };
+
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(container);
+    return () => observer.disconnect();
+  }, [hasBatchBar, hasInterviewBanner, viewMode]);
+
+  const fallbackTableOffset =
+    290 + (hasBatchBar ? 56 : 0) + (hasInterviewBanner ? 52 : 0);
+  const tableScrollY: number | string =
+    tableBodyMaxHeight !== null
+      ? tableBodyMaxHeight
+      : `calc(100vh - ${fallbackTableOffset}px)`;
 
   const offerJobsCount = useMemo(
     () =>
@@ -2161,7 +2336,7 @@ const JobDataPage = ({
         ellipsis: true,
         width: 240,
         render: (title: string, record: JobListItem) => {
-          const hit = workspaceHitsByJobId[record.id];
+          const hit = activeWorkspaceHitsByJobId[record.id];
           const showDeepHit = Boolean(
             hit &&
               hit.snippet?.trim() &&
@@ -2368,6 +2543,7 @@ const JobDataPage = ({
       },
     ];
   }, [
+    activeWorkspaceHitsByJobId,
     analyses,
     confirmDeleteJob,
     handleBlacklist,
@@ -2377,7 +2553,6 @@ const JobDataPage = ({
     openInspector,
     silentHours,
     viewMode,
-    workspaceHitsByJobId,
   ]);
 
   const filterPopoverContent = useMemo(
@@ -2645,11 +2820,11 @@ const JobDataPage = ({
           <Input
             ref={searchInputRef}
             size="small"
+            className="job-search-input"
             placeholder="搜索岗位、公司或笔记"
             title="按 / 快速全文搜索岗位、聊天、JD 与笔记"
             prefix={<SearchOutlined />}
             allowClear
-            style={{ width: 164 }}
             value={keyword}
             onChange={(e) => setKeyword(e.target.value)}
           />
@@ -2674,7 +2849,7 @@ const JobDataPage = ({
               <Select<KanbanSortMode>
                 size="small"
                 aria-label="看板排序"
-                style={{ width: 104 }}
+                className="job-sort-select"
                 value={kanbanSort}
                 options={KANBAN_SORT_OPTIONS}
                 onChange={setKanbanSort}
@@ -2922,7 +3097,7 @@ const JobDataPage = ({
           selectMode={kanbanSelectMode}
           selectedIdSet={selectedIdSet}
           focusedJobId={focusedJobId}
-          searchHitsByJobId={normalizedKeyword ? workspaceHitsByJobId : EMPTY_WORKSPACE_HITS}
+          searchHitsByJobId={activeWorkspaceHitsByJobId}
           hideEmptyLanes={hideEmptyLanes}
           closedCollapsed={closedLaneCollapsed}
           onClosedCollapsedChange={setClosedLaneCollapsed}
@@ -2939,15 +3114,7 @@ const JobDataPage = ({
           onChangeStage={handleChangeStageVoid}
         />
       ) : (
-        <div
-          style={{
-            flex: "1 1 0",
-            minHeight: 0,
-            display: "flex",
-            flexDirection: "column",
-            overflow: "hidden",
-          }}
-        >
+        <div ref={tableContainerRef} className="job-table-shell">
           <Table<JobListItem>
             className="job-data-table"
             rowKey="id"
@@ -2959,6 +3126,21 @@ const JobDataPage = ({
               onChange: setSelectedJobIds,
               preserveSelectedRowKeys: true,
             }}
+            onChange={(pagination, _filters, sorter) => {
+              const nextPageSize = pagination.pageSize ?? tablePageSize;
+              const nextPage = pagination.current ?? 1;
+              if (nextPageSize !== tablePageSize) {
+                setTablePageSize(nextPageSize);
+              }
+              setTablePage(nextPage);
+              if (!Array.isArray(sorter)) {
+                setTableSorter(
+                  sorter.order
+                    ? { columnKey: String(sorter.columnKey ?? ""), order: sorter.order }
+                    : { columnKey: null, order: null },
+                );
+              }
+            }}
             onRow={(record) => {
               const isFocused = focusedJobId === record.id;
               return {
@@ -2967,9 +3149,10 @@ const JobDataPage = ({
               } as React.HTMLAttributes<HTMLTableRowElement>;
             }}
             size="middle"
-            scroll={{ x: 1536, y: "calc(100vh - 290px)" }}
+            scroll={{ x: 1536, y: tableScrollY }}
             pagination={{
-              defaultPageSize: 15,
+              current: effectiveTablePage,
+              pageSize: tablePageSize,
               showSizeChanger: true,
               showTotal: (t) => `共 ${t} 条`,
             }}
@@ -2982,6 +3165,7 @@ const JobDataPage = ({
         <Drawer
           open
           onClose={() => setInspectorJobId(null)}
+          keyboard={false}
           size={640}
           destroyOnHidden
           className="job-inspector-drawer"
@@ -3138,6 +3322,7 @@ const JobDataPage = ({
         <ConversionInsightsDrawer
           open={insightsOpen}
           onClose={handleCloseInsights}
+          keyboard={false}
           onApplyRecommendation={onApplyRecommendation}
         />
       )}

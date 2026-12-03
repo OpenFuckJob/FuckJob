@@ -683,4 +683,97 @@ describe("CommandPalette", () => {
     );
     expect(backend.state.writtenFiles["/tmp/weekly-review.md"]).toContain("求职转化复盘周报");
   });
+
+  it("ignores Enter during IME composition (isComposing / keyCode 229)", () => {
+    const props = createProps();
+    render(<CommandPalette {...props} />);
+    const dialog = screen.getByRole("dialog", { name: "命令面板" });
+
+    // keyCode 229 (IME composition confirm)
+    fireEvent.keyDown(dialog, { key: "Enter", keyCode: 229 });
+    expect(props.onClose).not.toHaveBeenCalled();
+    expect(props.onSyncPlatform).not.toHaveBeenCalled();
+
+    // nativeEvent.isComposing === true
+    const composingEvent = new KeyboardEvent("keydown", {
+      key: "Enter",
+      bubbles: true,
+      cancelable: true,
+    });
+    Object.defineProperty(composingEvent, "isComposing", { value: true });
+    dialog.dispatchEvent(composingEvent);
+    expect(props.onClose).not.toHaveBeenCalled();
+    expect(props.onSyncPlatform).not.toHaveBeenCalled();
+  });
+
+  it("ignores stale remoteHits during 180ms debounce window on fast typing + Enter, renders high-contrast match tag, and matches cross-field multi-token queries in fakeTauriBackend", async () => {
+    const deepJob = makeJob(9, {
+      id: "boss:deep-9",
+      company_name: "月之暗面",
+      title: "推理引擎工程师",
+      notes: "",
+      latest_message: "",
+    });
+    const manyJobs = [
+      deepJob,
+      ...Array.from({ length: 115 }, (_, idx) =>
+        makeJob(100 + idx, {
+          id: `boss:bulk-${idx}`,
+          company_name: "星海算力",
+          title: `系统研发-${idx}`,
+        }),
+      ),
+    ];
+    setupBackend({
+      jobs: manyJobs,
+      chatsByJob: {
+        "boss:deep-9": [
+          {
+            id: "m1",
+            job_id: "boss:deep-9",
+            mid: 1,
+            received: true,
+            text: "一面会重点考察 Speculative Decoding 推理加速方案",
+            time: Date.now() - 3600_000,
+            from_name: "林HR",
+          },
+        ],
+      },
+    });
+
+    // Verify fakeTauriBackend search_job_workspace cross-field multi-token match & limit <= 100 clamp
+    const crossFieldRes = await invoke<{ success: boolean; data: Array<{ job_id: string }> }>(
+      "search_job_workspace",
+      { query: "月之暗面 Speculative", limit: 20 },
+    );
+    expect(crossFieldRes.success).toBe(true);
+    expect(crossFieldRes.data.map((hit) => hit.job_id)).toEqual(["boss:deep-9"]);
+
+    const clampedRes = await invoke<{ success: boolean; data: Array<{ job_id: string }> }>(
+      "search_job_workspace",
+      { query: "星海算力", limit: 200 },
+    );
+    expect(clampedRes.success).toBe(true);
+    expect(clampedRes.data).toHaveLength(100);
+
+    const props = createProps({ jobs: [deepJob] });
+    render(<CommandPalette {...props} />);
+    const dialog = screen.getByRole("dialog", { name: "命令面板" });
+    const input = screen.getByRole("textbox", { name: "搜索命令或岗位" });
+
+    // Query 1 resolves remote chat hit and renders high-contrast match tag
+    fireEvent.change(input, { target: { value: "Speculative" } });
+    const matchTag = await screen.findByText("聊天记录");
+    expect(matchTag).toHaveStyle({
+      background: "var(--of-accent)",
+      color: "rgb(255, 255, 255)",
+    });
+
+    // Fast type a different query and immediately press Enter within the 180ms debounce window
+    fireEvent.change(input, { target: { value: "完全不匹配的新关键词" } });
+    expect(screen.queryByText("推理引擎工程师")).not.toBeInTheDocument();
+    fireEvent.keyDown(dialog, { key: "Enter" });
+    expect(props.onInspectJob).not.toHaveBeenCalled();
+    expect(props.onClose).not.toHaveBeenCalled();
+  });
 });

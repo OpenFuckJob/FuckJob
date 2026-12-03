@@ -20,7 +20,8 @@ use crate::{
         common::{record_decision_audit, AuditJobRef},
         conversation::SendVerdict,
         greet::{
-            apply_greet_variant, build_greet_resources, pick_greet_variant, variant_display_name,
+            apply_greet_variant, build_greet_resources, pick_greet_variant_for_runtime,
+            resolve_sent_variant_name,
         },
         human_input,
         human_pace::GreetPacer,
@@ -2593,16 +2594,15 @@ async fn handle_send_message_on_chat_page(
     page.wait(".chat-op .btn-send", Duration::from_secs(15))
         .map_err(|error| chat_wait_error(page, error))?;
 
-    // 若启用了打招呼 A/B 变体，本轮按轮询临时套用变体提示词/模板并记录变体归因
-    let picked_variant = pick_greet_variant(&config.greet_config);
+    // 若启用了打招呼 A/B 变体，本轮按轮询临时套用变体提示词/模板，仅在变体真正产出发送内容时归因
+    let picked_variant = pick_greet_variant_for_runtime(&config);
     let effective_config = match picked_variant.as_ref() {
         Some(variant) => apply_greet_variant(&config, variant),
         None => config.clone(),
     };
-    let greet_variant_name = picked_variant.as_ref().and_then(variant_display_name);
 
     // 构建招呼资源：优先 LLM 生成，否则使用默认模板
-    match build_greet_resources(&effective_config, &greet_job).await? {
+    let greet_variant_name = match build_greet_resources(&effective_config, &greet_job).await? {
         // 整轮取消：既不发文本也不发图片，也不记为已沟通——我们并没有联系过对方
         SendVerdict::Hold(reason) => {
             logger::info(format!(
@@ -2624,11 +2624,17 @@ async fn handle_send_message_on_chat_page(
             return Ok(false);
         }
         SendVerdict::Send(resources) => {
+            let attributed = resolve_sent_variant_name(
+                &config.greet_config,
+                picked_variant.as_ref(),
+                &resources,
+            );
             if !send_if_any(resources, |resources| send_messages(page, resources))? {
                 return Ok(false);
             }
+            attributed
         }
-    }
+    };
 
     // 保存该岗位至本地数据库
     let saved = save_job_detail(

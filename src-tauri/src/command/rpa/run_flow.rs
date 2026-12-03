@@ -1,5 +1,3 @@
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use crate::{
     command::base::CommandResult,
     config::{load_app_config, resolve_job_profile},
@@ -11,33 +9,6 @@ use crate::{
     },
     task::{JobTaskInfo, JobTaskOverview, JobTaskProfile, JOB_TASK_MANAGER},
 };
-
-static SYNC_BOSS_RUNNING: AtomicBool = AtomicBool::new(false);
-static SYNC_LIEPIN_RUNNING: AtomicBool = AtomicBool::new(false);
-static SYNC_JOB51_RUNNING: AtomicBool = AtomicBool::new(false);
-
-struct SyncPlatformGuard(&'static AtomicBool);
-
-impl Drop for SyncPlatformGuard {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
-    }
-}
-
-fn try_acquire_sync_guard(platform: PlatformKind) -> Result<SyncPlatformGuard, String> {
-    let (flag, label) = match platform {
-        PlatformKind::Boss => (&SYNC_BOSS_RUNNING, "BOSS 直聘"),
-        PlatformKind::Liepin => (&SYNC_LIEPIN_RUNNING, "猎聘"),
-        PlatformKind::Job51 => (&SYNC_JOB51_RUNNING, "前程无忧"),
-    };
-    if flag
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return Err(format!("{label} 正在同步中，请稍后再试"));
-    }
-    Ok(SyncPlatformGuard(flag))
-}
 
 #[tauri::command]
 pub async fn check_env(
@@ -335,8 +306,7 @@ pub async fn sync_platform_status(
         Some(target) => vec![target],
         None => {
             let mut all = vec![PlatformKind::Boss, PlatformKind::Liepin];
-            if crate::dao::job_detail_dao::list()
-                .unwrap_or_default()
+            if crate::dao::job_detail_dao::try_list_shared()
                 .iter()
                 .any(|job| job.platform.eq_ignore_ascii_case("51job"))
             {
@@ -348,7 +318,7 @@ pub async fn sync_platform_status(
 
     let mut guards = Vec::with_capacity(targets.len());
     for &target in &targets {
-        match try_acquire_sync_guard(target) {
+        match run_flow::try_acquire_platform_sync_guard(target) {
             Ok(guard) => guards.push(guard),
             Err(error) => return CommandResult::err(error),
         }
@@ -580,34 +550,37 @@ pub fn read_log_file(lines: Option<usize>) -> CommandResult<String> {
 mod tests {
     use super::*;
 
-    static SYNC_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn sync_guard_enforces_single_flight_and_releases_on_drop() {
-        let _lock = SYNC_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        let boss_guard = try_acquire_sync_guard(PlatformKind::Boss).expect("first boss sync ok");
-        assert!(try_acquire_sync_guard(PlatformKind::Boss).is_err());
+        let _lock = run_flow::PLATFORM_SYNC_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let boss_guard = run_flow::try_acquire_platform_sync_guard(PlatformKind::Boss)
+            .expect("first boss sync ok");
+        assert!(run_flow::try_acquire_platform_sync_guard(PlatformKind::Boss).is_err());
 
         // Different platform can still run concurrently
-        let liepin_guard =
-            try_acquire_sync_guard(PlatformKind::Liepin).expect("liepin sync independent");
-        assert!(try_acquire_sync_guard(PlatformKind::Liepin).is_err());
+        let liepin_guard = run_flow::try_acquire_platform_sync_guard(PlatformKind::Liepin)
+            .expect("liepin sync independent");
+        assert!(run_flow::try_acquire_platform_sync_guard(PlatformKind::Liepin).is_err());
 
         drop(boss_guard);
-        assert!(try_acquire_sync_guard(PlatformKind::Boss).is_ok());
+        assert!(run_flow::try_acquire_platform_sync_guard(PlatformKind::Boss).is_ok());
 
         drop(liepin_guard);
-        assert!(try_acquire_sync_guard(PlatformKind::Liepin).is_ok());
+        assert!(run_flow::try_acquire_platform_sync_guard(PlatformKind::Liepin).is_ok());
     }
 
     #[test]
     fn sync_guard_supports_job51_single_flight_and_unknown_platform_string_fails_parse() {
-        let _lock = SYNC_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        let job51_guard =
-            try_acquire_sync_guard(PlatformKind::Job51).expect("51job sync guard must acquire");
-        assert!(try_acquire_sync_guard(PlatformKind::Job51).is_err());
+        let _lock = run_flow::PLATFORM_SYNC_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let job51_guard = run_flow::try_acquire_platform_sync_guard(PlatformKind::Job51)
+            .expect("51job sync guard must acquire");
+        assert!(run_flow::try_acquire_platform_sync_guard(PlatformKind::Job51).is_err());
         drop(job51_guard);
-        assert!(try_acquire_sync_guard(PlatformKind::Job51).is_ok());
+        assert!(run_flow::try_acquire_platform_sync_guard(PlatformKind::Job51).is_ok());
 
         // T2-CF12-01
         assert!(serde_json::from_str::<PlatformKind>("\"unknown\"").is_err());
@@ -615,16 +588,19 @@ mod tests {
 
     #[test]
     fn sync_guard_releases_on_panic_unwind() {
-        let _lock = SYNC_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = run_flow::PLATFORM_SYNC_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // T2-CF12-02
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = try_acquire_sync_guard(PlatformKind::Boss).expect("acquire before panic");
-            assert!(try_acquire_sync_guard(PlatformKind::Boss).is_err());
+            let _guard = run_flow::try_acquire_platform_sync_guard(PlatformKind::Boss)
+                .expect("acquire before panic");
+            assert!(run_flow::try_acquire_platform_sync_guard(PlatformKind::Boss).is_err());
             panic!("simulated sync panic");
         }));
         assert!(panicked.is_err());
-        assert!(!SYNC_BOSS_RUNNING.load(Ordering::SeqCst));
-        let reacquired = try_acquire_sync_guard(PlatformKind::Boss);
+        assert!(!run_flow::is_platform_sync_running(PlatformKind::Boss));
+        let reacquired = run_flow::try_acquire_platform_sync_guard(PlatformKind::Boss);
         assert!(reacquired.is_ok());
     }
 

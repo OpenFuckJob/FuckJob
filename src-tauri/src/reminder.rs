@@ -817,12 +817,7 @@ fn parse_digest_date(raw: Option<&str>) -> Option<NaiveDate> {
         .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
 }
 
-fn run_scheduler_tick(
-    app_handle: &tauri::AppHandle,
-    now: DateTime<Local>,
-    notified_interviews: &mut HashSet<String>,
-    last_digest_date: &mut Option<NaiveDate>,
-) {
+fn run_scheduler_tick(app_handle: &tauri::AppHandle, now: DateTime<Local>) {
     let Ok(cfg) = crate::config::load_app_config_inner(app_handle.clone()) else {
         return;
     };
@@ -833,13 +828,16 @@ fn run_scheduler_tick(
     }
 
     let jobs = job_detail_dao::try_list_shared();
+    // 每次 tick 直接从内存 Mutex 读取最新去重水位（零磁盘 I/O），备份恢复或清空数据立即生效
+    let (notified_interviews, persisted_digest_date) = sync_state_dao::load_reminder_watermarks();
+    let last_digest_date = parse_digest_date(persisted_digest_date.as_deref());
 
     if notif.enable_interview_reminder {
         let due = collect_due_interview_reminders(
             &jobs,
             now,
             notif.interview_reminder_minutes,
-            notified_interviews,
+            &notified_interviews,
         );
         for reminder in due {
             notification::send_desktop_notification(
@@ -854,18 +852,17 @@ fn run_scheduler_tick(
                 &reminder.body,
             );
             sync_state_dao::record_notified_interview(&reminder.dedup_key);
-            notified_interviews.insert(reminder.dedup_key);
         }
     }
 
     if notif.enable_daily_digest {
         let today = now.date_naive();
         let target_time = parse_hhmm_time(&notif.daily_digest_time);
-        if *last_digest_date != Some(today) && now.time() >= target_time {
+        if last_digest_date != Some(today) && now.time() >= target_time {
             let unread_total = sync_state_dao::total_unread_count().min(u32::MAX as usize) as u32;
             let usage = load_today_llm_usage(&cfg);
             let report = build_daily_digest_with_unread(&jobs, unread_total, &usage, now);
-            if should_trigger_daily_digest(now, &notif.daily_digest_time, *last_digest_date, &report)
+            if should_trigger_daily_digest(now, &notif.daily_digest_time, last_digest_date, &report)
             {
                 notification::send_desktop_notification(
                     NotificationEvent::DailyDigest,
@@ -879,7 +876,6 @@ fn run_scheduler_tick(
                     &report.body,
                 );
                 sync_state_dao::record_daily_digest_sent(&report.date);
-                *last_digest_date = Some(today);
             }
         }
     }
@@ -899,27 +895,13 @@ pub fn start_scheduler(app_handle: tauri::AppHandle) {
         .spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(STARTUP_GRACE_SECS));
 
-            let (mut notified_interviews, persisted_digest_date) =
-                sync_state_dao::load_reminder_watermarks();
-            let mut last_digest_date: Option<NaiveDate> =
-                parse_digest_date(persisted_digest_date.as_deref());
-
             loop {
                 if crate::tray::is_quitting() {
                     break;
                 }
 
                 let now = Local::now();
-                if notified_interviews.len() > 256 {
-                    notified_interviews = sync_state_dao::load_reminder_watermarks().0;
-                }
-
-                run_scheduler_tick(
-                    &app_handle,
-                    now,
-                    &mut notified_interviews,
-                    &mut last_digest_date,
-                );
+                run_scheduler_tick(&app_handle, now);
 
                 let next_tick = now + Duration::seconds(SCHEDULER_TICK_SECONDS);
                 let max_slices =
@@ -1523,5 +1505,68 @@ mod tests {
         assert_eq!(unread_after, 2);
         assert_eq!(digest_after.unread_total, 2);
         assert!(digest_after.body.contains("未读会话 2"));
+    }
+
+    #[test]
+    fn fresh_watermark_reads_reflect_backup_restore_or_wipe_immediately_without_restart() {
+        let now_interview = local_dt(2026, 12, 2, 14, 10);
+        let now_digest = local_dt(2026, 12, 2, 21, 10);
+
+        let mut job = sample_job("boss:restore", "boss", "星辰科技", "Rust 工程师");
+        job.created_at = "2026-12-02 09:00:00".to_string();
+        job.interview_at = Some("2026-12-02 14:30".to_string());
+
+        let mut state = sync_state_dao::SyncStateFile::default();
+        sync_state_dao::record_notified_interview_in(&mut state, "boss:restore|2026-12-02 14:30");
+        sync_state_dao::record_daily_digest_sent_in(&mut state, "2026-12-02");
+
+        // Before wipe: both reminders and digest are suppressed by persisted watermarks
+        let (notified_before, raw_digest_before) =
+            sync_state_dao::load_reminder_watermarks_from(&state);
+        assert!(collect_due_interview_reminders(
+            std::slice::from_ref(&job),
+            now_interview,
+            30,
+            &notified_before
+        )
+        .is_empty());
+        let digest =
+            build_daily_digest_with_unread(std::slice::from_ref(&job), 0, &empty_usage(), now_digest);
+        assert!(!should_trigger_daily_digest(
+            now_digest,
+            "21:00",
+            parse_digest_date(raw_digest_before.as_deref()),
+            &digest
+        ));
+
+        // Simulate backup restore / data wipe replacing SyncStateFile in-place
+        state = sync_state_dao::SyncStateFile::default();
+
+        // Next tick reads fresh watermarks directly from SyncStateFile -> both fire immediately
+        let (notified_after, raw_digest_after) =
+            sync_state_dao::load_reminder_watermarks_from(&state);
+        assert_eq!(
+            collect_due_interview_reminders(
+                std::slice::from_ref(&job),
+                now_interview,
+                30,
+                &notified_after
+            )
+            .len(),
+            1
+        );
+        assert!(should_trigger_daily_digest(
+            now_digest,
+            "21:00",
+            parse_digest_date(raw_digest_after.as_deref()),
+            &digest
+        ));
+
+        // Verify scheduler tick reads watermarks directly instead of caching thread-local state
+        let source = include_str!("reminder.rs");
+        let tick_start = source.find("fn run_scheduler_tick").unwrap();
+        let tick_end = source[tick_start..].find("pub fn start_scheduler").unwrap() + tick_start;
+        let tick_body = &source[tick_start..tick_end];
+        assert!(tick_body.contains("sync_state_dao::load_reminder_watermarks()"));
     }
 }

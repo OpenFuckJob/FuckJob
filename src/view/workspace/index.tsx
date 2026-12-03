@@ -5,7 +5,6 @@ import {
   Card,
   Drawer,
   Image,
-  Input,
   Modal,
   Radio,
   Select,
@@ -17,13 +16,8 @@ import {
   message,
 } from "antd";
 import {
-  CopyOutlined,
-  EyeInvisibleOutlined,
-  EyeOutlined,
   FileSearchOutlined,
-  FilterOutlined,
   LoadingOutlined,
-  SearchOutlined,
   SettingOutlined,
   UndoOutlined,
   WarningOutlined,
@@ -40,7 +34,6 @@ import {
   IconShieldCheck,
   IconSliders,
   IconTarget,
-  IconTerminal,
   OfferFlowLogo,
   PlatformBadgeIcon,
 } from "../../components/icons";
@@ -102,7 +95,21 @@ import type { ConfigViewMode, JobFilterTab } from "../config";
 import { useCityLabels } from "../../lib/city-catalog";
 import { findNextUpcomingInterview } from "../../lib/ics";
 import { describeSafetySummary } from "../../lib/safety-presets";
+import WorkspaceLogPanel, {
+  filterLogLines,
+  filterTaskLogContent,
+  parseLogLineLevel,
+  type LogLineLevel,
+} from "./WorkspaceLogPanel";
 import "./style.css";
+
+export {
+  WorkspaceLogPanel,
+  filterLogLines,
+  filterTaskLogContent,
+  parseLogLineLevel,
+  type LogLineLevel,
+};
 
 const LazyManualReviewDrawer = lazy(() => import("./manual-review-drawer"));
 const LazyDecisionAuditDrawer = lazy(() => import("./DecisionAuditDrawer"));
@@ -249,17 +256,6 @@ function getFlowModeLabel(mode: FlowMode): string {
   return FLOW_MODE_OPTIONS.find((option) => option.key === mode)?.label ?? "自动投递";
 }
 
-export function filterTaskLogContent(content: string, taskId: string | null): string {
-  if (!content.trim() || !taskId) {
-    return content;
-  }
-
-  return content
-    .split("\n")
-    .filter((line) => line.includes(`[task=${taskId}]`))
-    .join("\n");
-}
-
 interface StatTile {
   label: string;
   value: string;
@@ -401,37 +397,6 @@ export function describePeriodicBlocker(
     return "投递时段一格都没选，任务不会投递";
   }
   return null;
-}
-
-export type LogLineLevel = "error" | "warn" | "success" | "info";
-
-export function parseLogLineLevel(line: string): LogLineLevel {
-  if (/\[ERROR\]|失败|风控|熔断|异常|断开/.test(line)) return "error";
-  if (/\[WARN\]|\[WARNING\]|警告|超时|跳过|转人工|限额|上限/.test(line)) return "warn";
-  if (/初次沟通成功|通过|已加入任务队列|完成/.test(line)) return "success";
-  return "info";
-}
-
-export function filterLogLines(
-  content: string,
-  taskId: string | null,
-  levelFilter: "all" | "warn_error",
-  keyword: string,
-): string[] {
-  const scoped = filterTaskLogContent(content, taskId);
-  if (!scoped.trim()) return [];
-  const normalizedKeyword = keyword.trim().toLowerCase();
-  return scoped.split("\n").filter((line) => {
-    if (!line.trim()) return false;
-    if (levelFilter === "warn_error") {
-      const level = parseLogLineLevel(line);
-      if (level !== "error" && level !== "warn") return false;
-    }
-    if (normalizedKeyword && !line.toLowerCase().includes(normalizedKeyword)) {
-      return false;
-    }
-    return true;
-  });
 }
 
 export function describeReplyActiveHours(
@@ -721,7 +686,6 @@ const WorkspacePage = ({
   const usesExternalTasks = externalTasks !== undefined;
   const [localTasks, setLocalTasks] = useState<JobTaskInfo[]>([]);
   const tasks = usesExternalTasks ? externalTasks : localTasks;
-  const [logContent, setLogContent] = useState("");
   const [startModalOpen, setStartModalOpen] = useState(false);
   const [selectedMode, setSelectedMode] = useState<FlowMode>("job_hunting");
   const [rememberedModes, setRememberedModes] = useState<Record<PlatformKind, FlowMode>>(() => ({
@@ -779,11 +743,6 @@ const WorkspacePage = ({
   const [readinessReport, setReadinessReport] = useState<ReadinessReport | null>(null);
   const [readinessLoading, setReadinessLoading] = useState(false);
   const [logCollapsed, setLogCollapsed] = useState(true);
-  const [logLevelFilter, setLogLevelFilter] = useState<"all" | "warn_error">("all");
-  const [logSearch, setLogSearch] = useState("");
-  const logRef = useRef<HTMLPreElement>(null);
-  const logStickToBottomRef = useRef(true);
-  const prevLogScrollHeightRef = useRef(0);
   const previousActiveTaskIdsRef = useRef<Set<string>>(new Set());
   const taskRefreshPromiseRef = useRef<Promise<void> | null>(null);
 
@@ -946,17 +905,6 @@ const WorkspacePage = ({
     return request;
   }, [onRefreshExternalTasks, refreshSyncStatus, usesExternalSyncMeta, usesExternalTasks]);
 
-  const refreshLog = useCallback(async () => {
-    try {
-      const result = await invoke<CommandResult<string>>("read_log_file", { lines: 500 });
-      if (result.success && result.data !== null) {
-        setLogContent(result.data);
-      }
-    } catch {
-      // ignore
-    }
-  }, []);
-
   useEffect(() => {
     void loadJobs();
   }, [loadJobs]);
@@ -987,22 +935,44 @@ const WorkspacePage = ({
     };
   }, [refreshSyncStatus, refreshTaskStatus, usesExternalSyncMeta, usesExternalTasks]);
 
-  useEffect(() => {
-    if (logCollapsed) return;
-    let disposed = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const pollLog = async () => {
-      await refreshLog();
-      if (!disposed) timer = setTimeout(() => void pollLog(), 2000);
-    };
-    void pollLog();
-    return () => {
-      disposed = true;
-      if (timer) clearTimeout(timer);
-    };
-  }, [logCollapsed, refreshLog]);
-
   const currentRememberedMode = rememberedModes[platform];
+  const readinessConfigKey = useMemo(() => {
+    const allProfiles = getJobProfiles(config);
+    const activeGreet = activeProfile.greet_config;
+    return JSON.stringify({
+      browser_exe: config.browser_config.chrome_exe_path ?? "",
+      browser_dir: config.browser_config.user_data_dir ?? "",
+      llm_configured: config.llm_config !== null,
+      llm_active: isLlmActive(config),
+      query: activeProfile.job_filter_config.query?.trim() ?? "",
+      semantic_enabled: activeProfile.job_filter_config.enable_semantic_filter,
+      semantic_intent_ready: Boolean(
+        activeProfile.job_filter_config.semantic_filter_intent?.trim(),
+      ),
+      resume_ready: Boolean(activeProfile.resume_config.resume_content?.trim()),
+      greet_enable_llm: activeGreet.enable_llm,
+      greet_has_prompt: Boolean(activeGreet.reply_prompt?.trim()),
+      greet_template: activeGreet.default_template.map((resource) => ({
+        t: resource.resource_type,
+        e: resource.enabled !== false,
+        ok: resource.content.trim().length > 0,
+      })),
+      greet_variants: (activeGreet.variants ?? []).map((variant) => ({
+        e: variant.enabled,
+        p: Boolean(variant.reply_prompt?.trim()),
+        t: Boolean(variant.template_text?.trim()),
+      })),
+      replays: allProfiles.map((profile) => ({
+        id: profile.id,
+        enable_llm: profile.replay_config.enable_llm,
+        enable_template_reply: profile.replay_config.enable_template_reply,
+        has_prompt: Boolean(profile.replay_config.reply_prompt?.trim()),
+        has_sendable_template: profile.replay_config.templates.some((tpl) =>
+          tpl.content.some((res) => res.content.trim().length > 0),
+        ),
+      })),
+    });
+  }, [activeProfile, config]);
 
   useEffect(() => {
     let stale = false;
@@ -1025,7 +995,7 @@ const WorkspacePage = ({
     return () => {
       stale = true;
     };
-  }, [activeProfile.id, config, currentRememberedMode, platform, readinessRefreshSeq]);
+  }, [activeProfile.id, currentRememberedMode, platform, readinessConfigKey, readinessRefreshSeq]);
 
   useEffect(() => {
     if (!startModalOpen) {
@@ -1066,12 +1036,6 @@ const WorkspacePage = ({
     selectedMode,
     startModalOpen,
   ]);
-
-  const handleLogScroll = useCallback(() => {
-    const el = logRef.current;
-    if (!el) return;
-    logStickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 24;
-  }, []);
 
   const handleCheckEnv = useCallback(
     async (targetPlatform: PlatformKind) => {
@@ -1317,11 +1281,7 @@ const WorkspacePage = ({
     [messageApi, refreshSyncStatus, usesExternalSyncMeta],
   );
 
-  const handleCopyLog = useCallback(() => {
-    if (!logContent) return;
-    void navigator.clipboard.writeText(filterTaskLogContent(logContent, selectedTaskId));
-    messageApi.success("日志已复制到剪贴板");
-  }, [logContent, messageApi, selectedTaskId]);
+  const clearSelectedTask = useCallback(() => setSelectedTaskId(null), []);
 
   const {
     activeTasks,
@@ -1376,29 +1336,9 @@ const WorkspacePage = ({
     () => (selectedTaskId ? tasks.find((task) => task.task_id === selectedTaskId) ?? null : null),
     [selectedTaskId, tasks],
   );
-  const filteredLogLines = useMemo(
-    () => filterLogLines(logContent, selectedTaskId, logLevelFilter, logSearch),
-    [logContent, logLevelFilter, logSearch, selectedTaskId],
-  );
-
-  useEffect(() => {
-    if (logCollapsed) {
-      logStickToBottomRef.current = true;
-      prevLogScrollHeightRef.current = 0;
-      return;
-    }
-    const el = logRef.current;
-    if (!el) return;
-    const prevHeight = prevLogScrollHeightRef.current;
-    const wasNearBottom =
-      prevHeight === 0
-        ? el.scrollHeight - el.scrollTop - el.clientHeight <= 24 || el.scrollTop === 0
-        : prevHeight - el.scrollTop - el.clientHeight <= 24;
-    if (logStickToBottomRef.current && wasNearBottom) {
-      el.scrollTop = el.scrollHeight;
-    }
-    prevLogScrollHeightRef.current = el.scrollHeight;
-  }, [filteredLogLines, logCollapsed]);
+  const selectedTaskTag = selectedTask
+    ? `${PLATFORM_META[selectedTask.platform].shortLabel} · ${selectedTask.task_id.slice(0, 8)}`
+    : null;
 
   /* ── Derived metrics for top status strip ── */
   const { totalJobs, repliedCount, replyRate, interviewCount, offerCount, nextInterviewHint } =
@@ -2367,87 +2307,14 @@ const WorkspacePage = ({
         </Card>
       </section>
 
-      {/* ── Collapsible bottom log terminal ── */}
-      <section className="ws-log-section">
-        <div
-          style={{
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-            gap: 12,
-            flexWrap: "wrap",
-          }}
-        >
-          <Space size={8}>
-            <IconTerminal size={15} style={{ color: "var(--of-text-muted)" }} />
-            <Typography.Text strong style={{ fontSize: 13 }}>
-              运行日志
-            </Typography.Text>
-            <Tag color={selectedTask ? "processing" : "default"} style={{ margin: 0 }}>
-              {selectedTask
-                ? `${PLATFORM_META[selectedTask.platform].shortLabel} · ${selectedTask.task_id.slice(0, 8)}`
-                : "全部任务"}
-            </Tag>
-          </Space>
-          <Space wrap size={6}>
-            {!logCollapsed && (
-              <>
-                <Button
-                  size="small"
-                  type={logLevelFilter === "warn_error" ? "primary" : "default"}
-                  icon={<FilterOutlined />}
-                  onClick={() =>
-                    setLogLevelFilter((prev) => (prev === "all" ? "warn_error" : "all"))
-                  }
-                >
-                  仅看警告/错误
-                </Button>
-                <Input
-                  size="small"
-                  allowClear
-                  prefix={<SearchOutlined />}
-                  placeholder="过滤日志关键字"
-                  style={{ width: 165 }}
-                  value={logSearch}
-                  onChange={(event) => setLogSearch(event.target.value)}
-                />
-                <Button size="small" icon={<CopyOutlined />} onClick={handleCopyLog}>
-                  复制
-                </Button>
-                {selectedTaskId && (
-                  <Button size="small" onClick={() => setSelectedTaskId(null)}>
-                    看全部
-                  </Button>
-                )}
-              </>
-            )}
-            <Button
-              size="small"
-              type="text"
-              icon={logCollapsed ? <EyeOutlined /> : <EyeInvisibleOutlined />}
-              onClick={() => setLogCollapsed(!logCollapsed)}
-            >
-              {logCollapsed ? "展开日志" : "收起"}
-            </Button>
-          </Space>
-        </div>
-        {!logCollapsed && (
-          <pre ref={logRef} className="ws-log-terminal" onScroll={handleLogScroll}>
-            {filteredLogLines.length === 0 ? (
-              <span className="ws-log-line is-info">
-                {logContent.trim() ? "// 当前过滤条件下无匹配日志" : "// 暂无运行日志..."}
-              </span>
-            ) : (
-              filteredLogLines.map((line, index) => (
-                <span key={index} className={`ws-log-line is-${parseLogLineLevel(line)}`}>
-                  {line}
-                  {"\n"}
-                </span>
-              ))
-            )}
-          </pre>
-        )}
-      </section>
+      {/* ── Collapsible bottom log terminal (isolated from WorkspacePage renders) ── */}
+      <WorkspaceLogPanel
+        collapsed={logCollapsed}
+        onCollapsedChange={setLogCollapsed}
+        selectedTaskId={selectedTaskId}
+        selectedTaskTag={selectedTaskTag}
+        onClearSelectedTask={clearSelectedTask}
+      />
 
       {/* ── Start task modal ── */}
       <Modal

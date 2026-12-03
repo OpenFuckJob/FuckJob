@@ -5,6 +5,7 @@ import { Modal, message as antdMessage } from "antd";
 vi.mock("@tauri-apps/api/core", async () => (await import("@/test/fakeTauriBackend")).tauriCoreMock);
 vi.mock("@tauri-apps/plugin-dialog", async () => (await import("@/test/fakeTauriBackend")).tauriDialogMock);
 
+import { invoke } from "@tauri-apps/api/core";
 import { Onboarding } from ".";
 import {
   bindFakeTauriBackend,
@@ -457,7 +458,12 @@ describe("Onboarding", () => {
         },
       },
     });
-    const onFinish = vi.fn().mockResolvedValue(true);
+    const onFinish = vi.fn(async (nextConfig: AppRuntimeConfig) => {
+      const res = await invoke<{ success: boolean }>("save_app_config", {
+        config: nextConfig,
+      });
+      return res.success;
+    });
     const configured = makeBaseConfig({
       llm_config: {
         provider: "deepseek",
@@ -520,14 +526,23 @@ describe("Onboarding", () => {
     await waitFor(() =>
       expect(backend.commandCalls("bootstrap_profile_from_resume")).toHaveLength(1),
     );
+    // Persisted draft llm_config before bootstrap without completing onboarding
+    expect(onFinish).toHaveBeenCalledTimes(1);
+    expect(onFinish.mock.calls[0][0]).toEqual(
+      expect.objectContaining({
+        onboarding_completed: false,
+        llm_config: expect.objectContaining({ model: "deepseek-chat" }),
+      }),
+    );
     expect(
       await screen.findByText(/已基于简历提炼出 2 个岗位词/),
     ).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "完成并开始使用" }));
-    await waitFor(() => expect(onFinish).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(onFinish).toHaveBeenCalledTimes(2));
 
-    const submitted = onFinish.mock.calls[0][0] as AppRuntimeConfig;
+    const submitted = onFinish.mock.calls[1][0] as AppRuntimeConfig;
+    expect(submitted.onboarding_completed).toBe(true);
     expect(submitted.job_filter_config.cities).toEqual([101010100, 101020100]);
     expect(submitted.job_filter_config.city).toBe(101010100);
     expect(submitted.job_filter_config.query).toBe("Rust 后端工程师、服务端架构师");
@@ -543,5 +558,87 @@ describe("Onboarding", () => {
           item.content.includes("多年 Rust 与高并发后端架构经验"),
       ),
     ).toBe(true);
+  });
+
+  it("persists fresh onboarding draft llm_config (keeping onboarding_completed=false) before bootstrap_profile_from_resume and shows error if persist fails", async () => {
+    const backend = setupBackend({
+      nextOpenPath: "/tmp/fresh-resume.pdf",
+      parsedResumeByPath: {
+        "/tmp/fresh-resume.pdf": "6年 TypeScript 与 Rust 桌面端全栈研发经验",
+      },
+    });
+    expect(backend.state.config.llm_config).toBeNull();
+
+    // Direct backend call before persisting llm_config must fail like Rust command/config.rs
+    const unconfiguredRes = await invoke<{ success: boolean; error?: { message: string } }>(
+      "bootstrap_profile_from_resume",
+      { resumeContent: "测试简历" },
+    );
+    expect(unconfiguredRes.success).toBe(false);
+    expect(unconfiguredRes.error?.message).toBe("请先配置大模型服务");
+    backend.clearCallLog();
+
+    let allowPersist = false;
+    const onFinish = vi.fn(async (nextConfig: AppRuntimeConfig) => {
+      if (!allowPersist) return false;
+      const res = await invoke<{ success: boolean }>("save_app_config", {
+        config: nextConfig,
+      });
+      return res.success;
+    });
+
+    render(<Onboarding config={makeBaseConfig()} onFinish={onFinish} />);
+
+    // Step 0: upload PDF
+    fireEvent.click(screen.getByRole("button", { name: /上传 PDF 简历/ }));
+    expect(await screen.findByText(/已解析/)).toBeInTheDocument();
+
+    // Step 0 -> Step 1 -> Step 2
+    fireEvent.click(screen.getByRole("button", { name: "下一步" }));
+    await waitFor(() => expect(screen.getByText(/已检测到/)).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: "下一步" }));
+
+    // Fill fresh LLM draft in Step 2
+    fireEvent.click(await screen.findByText("AI 模型"));
+    const presetSelect = await screen.findByRole("combobox", { name: "服务预设" });
+    fireEvent.mouseDown(presetSelect);
+    fireEvent.click(await screen.findByText("DeepSeek"));
+    fireEvent.change(await screen.findByLabelText("primary 模型"), {
+      target: { value: "deepseek-chat" },
+    });
+    fireEvent.change(screen.getByLabelText("primary API Key"), {
+      target: { value: "sk-fresh-onboarding" },
+    });
+
+    const bootstrapBtn = await screen.findByRole("button", {
+      name: /按简历生成投递策略/,
+    });
+
+    // When persisting draft fails -> surfaces error and does NOT invoke bootstrap_profile_from_resume
+    fireEvent.click(bootstrapBtn);
+    expect(
+      await screen.findByText("模型配置保存失败，请检查模型设置后重试"),
+    ).toBeInTheDocument();
+    expect(backend.commandCalls("set_llm_api_key")).toHaveLength(1);
+    expect(backend.commandCalls("bootstrap_profile_from_resume")).toHaveLength(0);
+
+    // Retry with persist allowed -> saves llm_config (onboarding_completed=false) then succeeds
+    allowPersist = true;
+    await waitFor(() => expect(bootstrapBtn).not.toHaveClass("ant-btn-loading"));
+    fireEvent.click(bootstrapBtn);
+
+    await waitFor(() =>
+      expect(backend.commandCalls("bootstrap_profile_from_resume")).toHaveLength(1),
+    );
+    expect(backend.state.config.onboarding_completed).toBe(false);
+    expect(backend.state.config.llm_config).toEqual(
+      expect.objectContaining({
+        provider: "deepseek",
+        model: "deepseek-chat",
+      }),
+    );
+    expect(
+      await screen.findByText(/已基于简历提炼出 2 个岗位词/),
+    ).toBeInTheDocument();
   });
 });

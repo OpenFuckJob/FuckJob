@@ -956,9 +956,9 @@ pub(super) fn build_job_search_overview(
     days: u32,
     high_match_score: u8,
 ) -> anyhow::Result<JobSearchOverview> {
-    let jobs = job_detail_dao::list()?;
-    let messages = chat_message_dao::list()?;
-    let analyses = analysis_dao::list()?;
+    let jobs = job_detail_dao::try_list_shared();
+    let messages = chat_message_dao::try_list_shared();
+    let analyses = analysis_dao::try_list_shared();
     let signals = sync_state_dao::list_signals();
     let audit_records = decision_audit_dao::list_all().unwrap_or_default();
     Ok(build_job_search_overview_from_with_audit(

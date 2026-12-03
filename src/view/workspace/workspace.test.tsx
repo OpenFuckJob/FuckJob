@@ -1,16 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { Modal, message as antdMessage } from "antd";
+import { Modal } from "antd";
 
 vi.mock("@tauri-apps/api/core", async () => (await import("@/test/fakeTauriBackend")).tauriCoreMock);
 vi.mock("@tauri-apps/api/event", async () => (await import("@/test/fakeTauriBackend")).tauriEventMock);
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import {
   bindFakeTauriBackend,
   createFakeTauriBackend,
   type FakeBackendInit,
   type FakeTauriBackend,
 } from "@/test/fakeTauriBackend";
+import * as safetyPresets from "../../lib/safety-presets";
 import WorkspacePage, {
   buildProgressSkipChips,
   describePendingReview,
@@ -46,10 +47,9 @@ function setupBackend(init: FakeBackendInit = {}): FakeTauriBackend {
 }
 
 afterEach(() => {
-  Modal.destroyAll();
-  antdMessage.destroy();
-  cleanup();
   vi.useRealTimers();
+  Modal.destroyAll();
+  cleanup();
   vi.restoreAllMocks();
 });
 
@@ -1611,5 +1611,132 @@ describe("Layer B: Workspace readiness, modes, controls & log panel", () => {
     fireEvent.change(searchInput, { target: { value: "" } });
 
     await waitFor(() => expect(pre.scrollTop).toBe(1000));
+  });
+
+  it("isolates 2s log polling and log filter/clear state inside WorkspaceLogPanel without re-rendering WorkspacePage", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const renderSpy = vi.spyOn(safetyPresets, "describeSafetySummary");
+    const backend = setupBackend({
+      logLines: ["[INFO] 初始日志 1"],
+    });
+    const stableConfig = createWorkspaceConfig(false);
+    const stableTasks: JobTaskInfo[] = [];
+    const stableJobs: JobListItem[] = [];
+    const stableSyncMeta: [] = [];
+
+    render(
+      <WorkspacePage
+        config={stableConfig}
+        externalTasks={stableTasks}
+        externalJobs={stableJobs}
+        externalSyncMetaList={stableSyncMeta}
+        pendingReviewCount={0}
+      />,
+    );
+
+    // Wait for initial mount effects to settle
+    await waitFor(() =>
+      expect(backend.commandCalls("get_readiness_report")).toHaveLength(1),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /展开日志/ }));
+    await waitFor(() => expect(screen.getByText(/初始日志 1/)).toBeInTheDocument());
+
+    const workspaceRenderCountBeforePolls = renderSpy.mock.calls.length;
+    const readCallsBefore = backend.commandCalls("read_log_file").length;
+
+    // Append new logs and advance across two 2s polling ticks
+    backend.state.logLines.push("[WARN] 新增告警日志 2", "[INFO] 新增普通日志 3");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4100);
+    });
+
+    expect(backend.commandCalls("read_log_file").length).toBeGreaterThanOrEqual(
+      readCallsBefore + 2,
+    );
+    expect(await screen.findByText(/新增普通日志 3/)).toBeInTheDocument();
+    expect(renderSpy).toHaveBeenCalledTimes(workspaceRenderCountBeforePolls);
+
+    // Filtering, searching, and clearing logs stay inside WorkspaceLogPanel with 0 WorkspacePage renders
+    fireEvent.click(screen.getByRole("button", { name: /仅看警告\/错误/ }));
+    expect(screen.getByText(/新增告警日志 2/)).toBeInTheDocument();
+    expect(screen.queryByText(/新增普通日志 3/)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /清\s*屏/ }));
+    expect(screen.getByText(/暂无运行日志/)).toBeInTheDocument();
+
+    // Next poll without new lines keeps screen cleared; appending a new line shows only the new line
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2100);
+    });
+    expect(screen.getByText(/暂无运行日志/)).toBeInTheDocument();
+
+    backend.state.logLines.push("[WARN] 清屏后的新告警 4");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2100);
+    });
+    expect(await screen.findByText(/清屏后的新告警 4/)).toBeInTheDocument();
+    expect(screen.queryByText(/新增告警日志 2/)).not.toBeInTheDocument();
+    expect(renderSpy).toHaveBeenCalledTimes(workspaceRenderCountBeforePolls);
+  });
+
+  it("narrows get_readiness_report dependencies so unrelated config mutations do not re-trigger readiness probes", async () => {
+    const backend = setupBackend({
+      readinessByPlatform: {
+        boss: { ready: true, platform: "boss", mode: "job_hunting", items: [], summary: [] },
+      },
+    });
+    const baseCfg = createWorkspaceConfig(false);
+
+    const { rerender } = render(
+      <WorkspacePage
+        config={baseCfg}
+        externalTasks={[]}
+        externalJobs={[]}
+        externalSyncMetaList={[]}
+        pendingReviewCount={0}
+      />,
+    );
+
+    await waitFor(() =>
+      expect(backend.commandCalls("get_readiness_report")).toHaveLength(1),
+    );
+
+    // Mutate unrelated fields (blacklist, desktop notifications, humanize) -> must NOT re-run readiness probe
+    rerender(
+      <WorkspacePage
+        config={{
+          ...baseCfg,
+          global_company_blacklist: ["某外包公司"],
+          desktop_notifications_enabled: false,
+          close_to_tray: true,
+        }}
+        externalTasks={[]}
+        externalJobs={[]}
+        externalSyncMetaList={[]}
+        pendingReviewCount={0}
+      />,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(backend.commandCalls("get_readiness_report")).toHaveLength(1);
+
+    // Mutate readiness-relevant field (job_filter_config.query) -> MUST re-run readiness probe
+    rerender(
+      <WorkspacePage
+        config={{
+          ...baseCfg,
+          job_filter_config: {
+            ...baseCfg.job_filter_config,
+            query: "Rust 后端工程师",
+          },
+        }}
+        externalTasks={[]}
+        externalJobs={[]}
+        externalSyncMetaList={[]}
+        pendingReviewCount={0}
+      />,
+    );
+    await waitFor(() =>
+      expect(backend.commandCalls("get_readiness_report")).toHaveLength(2),
+    );
   });
 });

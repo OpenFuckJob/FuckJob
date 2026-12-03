@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   Alert,
   Button,
@@ -50,6 +50,9 @@ function formatVerdictMeta(verdict: string): { label: string; color: string } {
   if (norm === "passed" || norm === "accepted" || norm === "ok") {
     return { label: "通过", color: "green" };
   }
+  if (norm === "template" || norm === "static") {
+    return { label: "固定模板", color: "blue" };
+  }
   if (norm === "fallback") {
     return { label: "兜底模板", color: "orange" };
   }
@@ -69,6 +72,7 @@ export interface GreetConfigSectionProps {
   llmActive: boolean;
   llmConfigured: boolean;
   onOpenLlmConfig: () => void;
+  onOpenAgentTraces?: () => void;
   updateGreet: (next: Partial<GreetConfig>) => void;
   updateGreetDefaultResource: (
     resourceIndex: number,
@@ -89,6 +93,7 @@ export function GreetConfigSection({
   llmActive,
   llmConfigured,
   onOpenLlmConfig,
+  onOpenAgentTraces,
   updateGreet,
   updateGreetDefaultResource,
   addGreetDefaultResource,
@@ -106,13 +111,65 @@ export function GreetConfigSection({
   const [messageApi, contextHolder] = message.useMessage();
 
   const variants = config.variants ?? [];
+  const variantIdsKey = variants.map((variant) => variant.id).join("\0");
   const greetTemplateHasLlm = config.default_template.some(
     (resource) => resource.resource_type === "LLM",
+  );
+  const greetTemplateHasEnabledLlm = config.default_template.some(
+    (resource) =>
+      resource.enabled !== false && resource.resource_type === "LLM",
   );
   const greetTemplateHasActiveImage = config.default_template.some(
     (resource) =>
       resource.resource_type === "Image" && resource.enabled !== false,
   );
+
+  useEffect(() => {
+    setSelectedVariantId("__default__");
+    setPreviewResult(null);
+    setPreviewError(null);
+  }, [activeProfileId]);
+
+  useEffect(() => {
+    const validIds = new Set(variantIdsKey ? variantIdsKey.split("\0") : []);
+    setSelectedVariantId((prev) =>
+      prev === "__default__" || validIds.has(prev) ? prev : "__default__",
+    );
+    setPreviewResult(null);
+    setPreviewError(null);
+  }, [variantIdsKey]);
+
+  const chosenVariant =
+    selectedVariantId !== "__default__"
+      ? variants.find((item) => item.id === selectedVariantId)
+      : undefined;
+  const defaultStaticText =
+    config.default_template
+      .find(
+        (resource) =>
+          resource.enabled !== false &&
+          resource.resource_type === "Text" &&
+          resource.content.trim().length > 0,
+      )
+      ?.content.trim() ?? null;
+  const variantPrompt = chosenVariant?.reply_prompt?.trim() || null;
+  const variantTemplateText = chosenVariant?.template_text?.trim() || null;
+  const isStaticTemplateMode = !config.enable_llm || !greetTemplateHasEnabledLlm;
+  const isTextOnlyVariant = Boolean(
+    chosenVariant && variantTemplateText && !variantPrompt,
+  );
+  const staticPreviewTemplateText =
+    isTextOnlyVariant || isStaticTemplateMode
+      ? chosenVariant
+        ? variantTemplateText ?? defaultStaticText
+        : defaultStaticText
+      : !llmActive && variantTemplateText
+        ? variantTemplateText
+        : null;
+  const canRunStaticPreview = Boolean(staticPreviewTemplateText);
+  const canRunPreview =
+    Boolean(selectedJobId) &&
+    (isStaticTemplateMode ? canRunStaticPreview : llmActive || canRunStaticPreview);
 
   const handleAddVariant = () => {
     const nextVariant: GreetVariant = {
@@ -177,22 +234,24 @@ export function GreetConfigSection({
   };
 
   const handleRunPreview = async () => {
-    if (!selectedJobId) return;
+    if (!selectedJobId || !canRunPreview) return;
     setPreviewLoading(true);
     setPreviewError(null);
     try {
-      const chosenVariant =
-        selectedVariantId !== "__default__"
-          ? variants.find((item) => item.id === selectedVariantId)
-          : undefined;
-      const promptOverride =
-        chosenVariant?.reply_prompt?.trim() || config.reply_prompt?.trim() || null;
+      const useStaticPreview = Boolean(staticPreviewTemplateText);
+      const promptOverride = useStaticPreview
+        ? null
+        : variantPrompt || config.reply_prompt?.trim() || null;
+      const templateTextOverride = useStaticPreview
+        ? staticPreviewTemplateText
+        : null;
 
       const result = await invoke<CommandResult<PromptPreviewResult>>(
         "preview_greet_prompt",
         {
           jobId: selectedJobId,
           promptOverride,
+          templateTextOverride,
           profileId: activeProfileId ?? null,
         },
       );
@@ -563,7 +622,10 @@ export function GreetConfigSection({
                           onChange={setSelectedVariantId}
                           style={{ width: 168 }}
                           options={[
-                            { value: "__default__", label: "默认提示词" },
+                            {
+                              value: "__default__",
+                              label: config.enable_llm ? "默认提示词" : "默认话术",
+                            },
                             ...variants.map((variant) => ({
                               value: variant.id,
                               label: variant.name.trim() || "未命名变体",
@@ -581,11 +643,15 @@ export function GreetConfigSection({
                         type="primary"
                         icon={<PlayCircleOutlined />}
                         loading={previewLoading}
-                        disabled={!selectedJobId || !llmActive}
+                        disabled={!canRunPreview}
                         title={
-                          !llmActive
-                            ? "请先启用 AI 模型"
-                            : "只读试跑，不实际发送给招聘方"
+                          !selectedJobId
+                            ? "请先选择已收录岗位"
+                            : !canRunPreview
+                              ? isStaticTemplateMode
+                                ? "请先填写固定话术"
+                                : "请先启用 AI 模型或配置固定话术"
+                              : "只读试跑，不实际发送给招聘方"
                         }
                         onClick={() => void handleRunPreview()}
                       >
@@ -610,9 +676,19 @@ export function GreetConfigSection({
                             {previewResult.latency_ms} ms
                           </Text>
                           {previewResult.trace_id && (
-                            <Text type="secondary" className="text-xs font-mono">
-                              轨迹 · {previewResult.trace_id}
-                            </Text>
+                            <>
+                              <Text type="secondary" className="text-xs font-mono">
+                                轨迹 · {previewResult.trace_id}
+                              </Text>
+                              <Button
+                                type="link"
+                                size="small"
+                                className="!h-auto !p-0 text-xs"
+                                onClick={() => onOpenAgentTraces?.()}
+                              >
+                                查看 AI 轨迹
+                              </Button>
+                            </>
                           )}
                         </div>
                         <div className="rounded-lg border border-[var(--of-border)] bg-[var(--of-surface)] p-3 text-sm leading-6 whitespace-pre-wrap">

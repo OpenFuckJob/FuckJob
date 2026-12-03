@@ -19,7 +19,8 @@ use crate::{
         common::{record_decision_audit, upload_image_to_file_input, AuditJobRef, RpaJob},
         conversation::SendVerdict,
         greet::{
-            apply_greet_variant, build_greet_resources, pick_greet_variant, variant_display_name,
+            apply_greet_variant, build_greet_resources, pick_greet_variant_for_runtime,
+            resolve_sent_variant_name,
         },
         human_input,
         human_pace::GreetPacer,
@@ -1300,14 +1301,13 @@ async fn greet_job(
                 return Ok(GreetOutcome::Held);
             }
 
-            let picked_variant = pick_greet_variant(&config.greet_config);
+            let picked_variant = pick_greet_variant_for_runtime(&config);
             let effective_config = match picked_variant.as_ref() {
                 Some(variant) => apply_greet_variant(&config, variant),
                 None => config.clone(),
             };
-            let greet_variant_name = picked_variant.as_ref().and_then(variant_display_name);
 
-            let resume_sent = match build_greet_resources(&effective_config, &job).await? {
+            let (resume_sent, greet_variant_name) = match build_greet_resources(&effective_config, &job).await? {
                 // 整轮取消：既不发文本也不发图片，也不记为已沟通
                 SendVerdict::Hold(reason) => {
                     logger::info(format!("猎聘跳过 {}，未发送任何内容：{reason}", job.title))?;
@@ -1322,6 +1322,11 @@ async fn greet_job(
                     return Ok(GreetOutcome::Held);
                 }
                 SendVerdict::Send(resources) => {
+                    let attributed = resolve_sent_variant_name(
+                        &config.greet_config,
+                        picked_variant.as_ref(),
+                        &resources,
+                    );
                     let entry = click_first(page, LIEPIN_CONTACT_ENTRY_SELECTORS)?;
                     if entry_sends_resume(entry) {
                         logger::info("猎聘已点击投简历入口，继续发送招呼消息")?;
@@ -1341,7 +1346,7 @@ async fn greet_job(
                     if !resume_sent {
                         logger::warning("猎聘消息已发送，但尚未确认简历投递，保留简历未投递状态")?;
                     }
-                    resume_sent
+                    (resume_sent, attributed)
                 }
             };
             let saved = save_job_detail(

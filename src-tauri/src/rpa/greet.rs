@@ -28,8 +28,8 @@ fn variant_has_template(variant: &GreetVariant) -> bool {
         .is_some_and(|text| !text.trim().is_empty())
 }
 
-fn eligible_greet_variants(config: &GreetConfig) -> Vec<&GreetVariant> {
-    if config.enable_llm {
+fn eligible_greet_variants_for(config: &GreetConfig, llm_active: bool) -> Vec<&GreetVariant> {
+    if llm_active && config.enable_llm && config.has_enabled_llm_resource() {
         let llm_variants: Vec<&GreetVariant> = config
             .variants
             .iter()
@@ -44,6 +44,10 @@ fn eligible_greet_variants(config: &GreetConfig) -> Vec<&GreetVariant> {
         .iter()
         .filter(|variant| variant.enabled && variant_has_template(variant))
         .collect()
+}
+
+fn eligible_greet_variants(config: &GreetConfig) -> Vec<&GreetVariant> {
+    eligible_greet_variants_for(config, true)
 }
 
 /// 确定性下标版本：从启用且含有效内容的变体中按轮询下标选取一条，便于单测验证。
@@ -65,6 +69,16 @@ pub fn pick_greet_variant(config: &GreetConfig) -> Option<GreetVariant> {
     Some(eligible[index % eligible.len()].clone())
 }
 
+/// 结合运行时模型可用性选取 A/B 变体；无可用变体时不推进轮询计数器，避免污染未使用变体。
+pub fn pick_greet_variant_for_runtime(config: &AppRuntimeConfig) -> Option<GreetVariant> {
+    let eligible = eligible_greet_variants_for(&config.greet_config, config.llm_active());
+    if eligible.is_empty() {
+        return None;
+    }
+    let index = GREET_VARIANT_RR_COUNTER.fetch_add(1, Ordering::Relaxed);
+    Some(eligible[index % eligible.len()].clone())
+}
+
 /// 归因落库使用的变体展示名（优先 `name`，为空时回退 `id`）。
 pub fn variant_display_name(variant: &GreetVariant) -> Option<String> {
     let name = variant.name.trim();
@@ -78,40 +92,84 @@ pub fn variant_display_name(variant: &GreetVariant) -> Option<String> {
     None
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppliedVariantMode {
+    LlmPrompt,
+    StaticTemplate,
+    None,
+}
+
+/// 判断给定变体在当前基础配置下将如何生效。
+pub fn applied_variant_mode(base: &GreetConfig, variant: &GreetVariant) -> AppliedVariantMode {
+    if base.enable_llm && base.has_enabled_llm_resource() && variant_has_prompt(variant) {
+        AppliedVariantMode::LlmPrompt
+    } else if variant_has_template(variant) {
+        AppliedVariantMode::StaticTemplate
+    } else {
+        AppliedVariantMode::None
+    }
+}
+
+/// 仅当选中的变体真正产出了本次实际发送列表中的消息时，才返回归因名称；
+/// 若 LLM 生成失败降级为固定兜底文本或变体未实际生效，则返回 `None` 避免污染 A/B 转化归因。
+pub fn resolve_sent_variant_name(
+    base: &GreetConfig,
+    picked: Option<&GreetVariant>,
+    sent_resources: &[ReplyResource],
+) -> Option<String> {
+    let variant = picked?;
+    let produced = match applied_variant_mode(base, variant) {
+        AppliedVariantMode::LlmPrompt => sent_resources.iter().any(|res| {
+            res.resource_type == ReplayResourceType::LLM && !res.content.trim().is_empty()
+        }),
+        AppliedVariantMode::StaticTemplate => sent_resources.iter().any(|res| {
+            res.resource_type == ReplayResourceType::Text && !res.content.trim().is_empty()
+        }),
+        AppliedVariantMode::None => false,
+    };
+    produced.then(|| variant_display_name(variant)).flatten()
+}
+
 /// 仅对单次打招呼临时套用选中的 A/B 变体，不修改原始配置。
 pub fn apply_greet_variant(
     config: &AppRuntimeConfig,
     variant: &GreetVariant,
 ) -> AppRuntimeConfig {
     let mut effective = config.clone();
-    if effective.greet_config.enable_llm && variant_has_prompt(variant) {
-        effective.greet_config.reply_prompt = variant
-            .reply_prompt
-            .as_deref()
-            .map(|prompt| prompt.trim().to_string());
-        return effective;
-    }
-    if let Some(template_text) = variant
-        .template_text
-        .as_deref()
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-    {
-        // 若当前原本处于 LLM 模式但回退到了静态模板变体，单次关闭 LLM 防止再走默认提示词
-        effective.greet_config.enable_llm = false;
-        if let Some(slot) = effective
-            .greet_config
-            .default_template
-            .iter_mut()
-            .find(|resource| resource.enabled && resource.resource_type == ReplayResourceType::Text)
-        {
-            slot.content = template_text.to_string();
-        } else {
-            effective.greet_config.default_template.insert(
-                0,
-                GreetResource::new(ReplayResourceType::Text, template_text.to_string()),
-            );
+    match applied_variant_mode(&effective.greet_config, variant) {
+        AppliedVariantMode::LlmPrompt => {
+            effective.greet_config.reply_prompt = variant
+                .reply_prompt
+                .as_deref()
+                .map(|prompt| prompt.trim().to_string());
         }
+        AppliedVariantMode::StaticTemplate => {
+            if let Some(template_text) = variant
+                .template_text
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+            {
+                // 若当前原本处于 LLM 模式但回退到了静态模板变体，单次关闭 LLM 防止再走默认提示词
+                effective.greet_config.enable_llm = false;
+                if let Some(slot) = effective
+                    .greet_config
+                    .default_template
+                    .iter_mut()
+                    .find(|resource| {
+                        resource.enabled && resource.resource_type == ReplayResourceType::Text
+                    })
+                {
+                    slot.content = template_text.to_string();
+                } else {
+                    effective.greet_config.default_template.insert(
+                        0,
+                        GreetResource::new(ReplayResourceType::Text, template_text.to_string()),
+                    );
+                }
+            }
+        }
+        AppliedVariantMode::None => {}
     }
     effective
 }
@@ -428,5 +486,93 @@ mod tests {
         let composed_empty = compose_greet_resources(&applied_empty.greet_config, None);
         assert_eq!(composed_empty.len(), 1);
         assert_eq!(composed_empty[0].content, "新变体开场白");
+    }
+
+    #[test]
+    fn llm_prompt_variants_require_enabled_llm_slot_and_only_attribute_when_actually_sent() {
+        // enable_llm=true BUT no enabled LLM slot in default_template -> prompt-only variant must NOT be picked!
+        let mut no_slot = greet(vec![resource(ReplayResourceType::Text, "固定文案", true)]);
+        no_slot.variants = vec![make_variant("v-llm", "成果导向", true, Some("突出成果"), None)];
+        assert!(pick_greet_variant_at(&no_slot, 0).is_none());
+        let counter_before = GREET_VARIANT_RR_COUNTER.load(Ordering::Relaxed);
+        assert!(pick_greet_variant(&no_slot).is_none());
+        assert_eq!(
+            GREET_VARIANT_RR_COUNTER.load(Ordering::Relaxed),
+            counter_before,
+            "无可用变体时不得推进轮询计数器"
+        );
+
+        // When a static template variant coexists without an enabled LLM slot, only the static variant is eligible
+        no_slot
+            .variants
+            .push(make_variant("v-static", "直给版", true, None, Some("固定开场")));
+        assert_eq!(
+            pick_greet_variant_at(&no_slot, 0).map(|v| v.id),
+            Some("v-static".to_string())
+        );
+
+        // Runtime picker skips LLM-only variants when LLM service itself is inactive
+        let mut inactive_llm_runtime = crate::config::default_app_config();
+        inactive_llm_runtime.llm_config = None;
+        inactive_llm_runtime.greet_config = greet(vec![resource(ReplayResourceType::LLM, "", true)]);
+        inactive_llm_runtime.greet_config.variants = vec![make_variant(
+            "v-llm",
+            "成果导向",
+            true,
+            Some("突出成果"),
+            None,
+        )];
+        let counter_before_rt = GREET_VARIANT_RR_COUNTER.load(Ordering::Relaxed);
+        assert!(pick_greet_variant_for_runtime(&inactive_llm_runtime).is_none());
+        assert_eq!(
+            GREET_VARIANT_RR_COUNTER.load(Ordering::Relaxed),
+            counter_before_rt
+        );
+
+        // Attribution check: LLM variant succeeded -> attributed; LLM failed and fell back to Text -> NOT attributed!
+        let llm_base = greet(vec![
+            resource(ReplayResourceType::LLM, "", true),
+            resource(ReplayResourceType::Text, "兜底文案", true),
+        ]);
+        let llm_variant = make_variant("v-llm", "成果导向", true, Some("突出成果"), None);
+        let sent_with_llm = vec![
+            ReplyResource {
+                resource_type: ReplayResourceType::LLM,
+                content: "您好，我主导过核心系统重构".to_string(),
+            },
+            ReplyResource {
+                resource_type: ReplayResourceType::Text,
+                content: "兜底文案".to_string(),
+            },
+        ];
+        assert_eq!(
+            resolve_sent_variant_name(&llm_base, Some(&llm_variant), &sent_with_llm).as_deref(),
+            Some("成果导向")
+        );
+        let sent_fallback_only = vec![ReplyResource {
+            resource_type: ReplayResourceType::Text,
+            content: "兜底文案".to_string(),
+        }];
+        assert_eq!(
+            resolve_sent_variant_name(&llm_base, Some(&llm_variant), &sent_fallback_only),
+            None,
+            "LLM 变体生成失败仅发送兜底文本时不得归因到该 LLM 变体"
+        );
+
+        // Static variant sent Text -> attributed; image-only -> NOT attributed
+        let static_variant = make_variant("v-static", "直给版", true, None, Some("固定开场"));
+        assert_eq!(
+            resolve_sent_variant_name(&no_slot, Some(&static_variant), &sent_fallback_only)
+                .as_deref(),
+            Some("直给版")
+        );
+        let image_only = vec![ReplyResource {
+            resource_type: ReplayResourceType::Image,
+            content: "resume.png".to_string(),
+        }];
+        assert_eq!(
+            resolve_sent_variant_name(&no_slot, Some(&static_variant), &image_only),
+            None
+        );
     }
 }

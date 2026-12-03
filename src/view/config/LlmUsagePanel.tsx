@@ -382,7 +382,7 @@ export function LlmUsagePanel({
         <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无用量记录" />
       ) : (
         <>
-          <div className="grid grid-cols-2 gap-2.5 md:grid-cols-4">
+          <div className="grid grid-cols-2 gap-2.5 xl:grid-cols-4">
             <div className="rounded-lg border border-[var(--of-border)] bg-[var(--of-surface-subtle)] p-3">
               <div className="text-[11.5px] text-[var(--of-text-muted)]">今日用量</div>
               <div className="mt-1 text-base font-bold tabular-nums text-[var(--of-text)]">
@@ -391,7 +391,9 @@ export function LlmUsagePanel({
               {effectiveBudget != null && effectiveBudget > 0 && (
                 <div
                   className={`mt-0.5 text-[11px] tabular-nums ${
-                    budgetExceeded ? "text-amber-600" : "text-[var(--of-text-subtle)]"
+                    budgetExceeded
+                      ? "font-medium text-amber-700 [[data-theme='dark']_&]:text-amber-400"
+                      : "text-[var(--of-text-subtle)]"
                   }`}
                 >
                   上限 {formatCny(effectiveBudget)}

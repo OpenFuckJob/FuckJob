@@ -77,6 +77,7 @@ export default function ManualReviewDrawer({
         size={480}
         open={open}
         onClose={onClose}
+        destroyOnHidden
         extra={
           records.length > 0 ? (
             <Button size="small" type="text" danger onClick={confirmClear}>

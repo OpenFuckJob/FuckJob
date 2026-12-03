@@ -21,7 +21,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px 10px;
+  gap: 6px 8px;
   flex-wrap: wrap;
   flex-shrink: 0;
 }
@@ -30,8 +30,22 @@
 .job-toolbar-right {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   flex-wrap: wrap;
+  min-width: 0;
+}
+
+.job-toolbar-right {
+  margin-left: auto;
+}
+
+.job-search-input {
+  width: 156px;
+  flex: 0 1 156px;
+}
+
+.job-sort-select {
+  width: 100px;
 }
 
 /* ── Action-first quick filter pills ── */
@@ -46,8 +60,8 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 28px;
-  padding: 0 10px;
+  height: 26px;
+  padding: 0 9px;
   border-radius: 999px;
   border: 1px solid var(--of-border, #e2e8f0);
   background: var(--of-surface-subtle, #f8fafc);
@@ -57,6 +71,39 @@
   cursor: pointer;
   white-space: nowrap;
   transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+
+@media (max-width: 1320px) {
+  .job-toolbar {
+    gap: 6px;
+  }
+
+  .job-toolbar-left,
+  .job-toolbar-right {
+    gap: 4px;
+  }
+
+  .job-quick-pill {
+    padding: 0 8px;
+    font-size: 11.5px;
+  }
+
+  .job-search-input {
+    width: 140px;
+    flex-basis: 140px;
+  }
+
+  .job-sort-select {
+    width: 94px;
+  }
+}
+
+.job-table-shell {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
 
 .job-quick-pill:hover {
@@ -259,7 +306,7 @@
   display: flex;
   align-items: center;
   gap: 7px;
-  padding: 11px 12px 9px;
+  padding: 11px 12px 6px;
 }
 
 .kanban-offer-compare-btn {
@@ -304,7 +351,7 @@
   flex: 1;
   flex-direction: column;
   gap: 8px;
-  padding: 0 8px 10px;
+  padding: 4px 8px 10px;
   overflow-y: auto;
 }
 

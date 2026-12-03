@@ -1,4 +1,7 @@
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 use anyhow::Context;
 use chrono::{Local, TimeZone};
@@ -569,6 +572,69 @@ fn build_liepin_sync_signal(
     }
 }
 
+fn effective_sync_watermark_ms(meta: &PlatformSyncMeta) -> i64 {
+    if meta.backfill_completed {
+        meta.watermark_ms
+    } else {
+        0
+    }
+}
+
+fn next_backfill_completed(
+    prev_completed: bool,
+    stopped: bool,
+    scan_completed_cleanly: bool,
+    scanned: usize,
+) -> bool {
+    prev_completed || (!stopped && (scan_completed_cleanly || scanned > 0))
+}
+
+fn apply_liepin_entry_to_job(
+    job: &mut JobDetail,
+    entry: &LiepinListEntry,
+    is_replied: bool,
+    resume_sent: bool,
+    now: &str,
+) -> bool {
+    let mut changed = false;
+    if is_replied && !job.is_reply {
+        job.is_reply = true;
+        changed = true;
+    }
+    if resume_sent && !job.is_send_resume {
+        job.is_send_resume = true;
+        if job.resume_sent_at.is_none() {
+            job.resume_sent_at = Some(now.to_string());
+        }
+        changed = true;
+    }
+    changed |= fill_if_empty_or_placeholder(&mut job.title, Some(&entry.job_title), &["猎聘沟通岗位"]);
+    changed |= fill_if_empty_or_placeholder(
+        &mut job.company_name,
+        Some(&entry.company),
+        &["猎聘会话"],
+    );
+    changed |= fill_if_empty_or_placeholder(&mut job.salary, entry.salary.as_deref(), &[]);
+    if job.location.as_deref().is_none_or(str::is_empty) && entry.location.is_some() {
+        job.location = entry.location.clone();
+        changed = true;
+    }
+    if changed {
+        job.updated_at = now.to_string();
+    }
+    changed
+}
+
+fn should_update_liepin_job(existing: &JobDetail, incoming: &JobDetail) -> bool {
+    existing.is_reply != incoming.is_reply
+        || existing.is_send_resume != incoming.is_send_resume
+        || existing.resume_sent_at != incoming.resume_sent_at
+        || existing.title != incoming.title
+        || existing.company_name != incoming.company_name
+        || existing.salary != incoming.salary
+        || existing.location != incoming.location
+}
+
 /// 猎聘零点击列表状态同步：打开沟通抽屉并被动抓取会话列表，不点开任何会话卡片，完全保留未读红点。
 pub async fn sync_chat_status() -> Result<LiepinStatusSyncResult, anyhow::Error> {
     browser::with_new_tab(|page| Box::pin(async move { sync_chat_status_on_page(page).await })).await
@@ -577,12 +643,12 @@ pub async fn sync_chat_status() -> Result<LiepinStatusSyncResult, anyhow::Error>
 pub async fn sync_chat_status_on_page(page: &Page) -> Result<LiepinStatusSyncResult, anyhow::Error> {
     logger::info("开始猎聘零点击状态同步（不打开会话，保留未读红点）")?;
     let prev_meta = sync_state_dao::get_platform_meta(PLATFORM);
-    let watermark_ms = prev_meta.watermark_ms;
+    let watermark_ms = effective_sync_watermark_ms(&prev_meta);
 
     browser::navigate_with_retry(page, LIEPIN_USER_HOME_URL, 2).context("打开猎聘个人中心失败")?;
     let mut since = open_chat_drawer(page)?;
 
-    let mut local_jobs = job_detail_dao::list()?;
+    let mut local_jobs = (*job_detail_dao::try_list_shared()).clone();
     let mut pending_local_unread: HashSet<String> = sync_state_dao::list_signals()
         .into_values()
         .filter(|sig| {
@@ -595,7 +661,8 @@ pub async fn sync_chat_status_on_page(page: &Page) -> Result<LiepinStatusSyncRes
     let mut result = LiepinStatusSyncResult::default();
     let mut seen_imids: HashSet<String> = HashSet::new();
     let mut signals_to_save: Vec<SyncedJobSignal> = Vec::new();
-    let mut max_seen_ts = watermark_ms;
+    let mut pending_job_upserts: HashMap<String, JobDetail> = HashMap::new();
+    let mut max_seen_ts = prev_meta.watermark_ms;
     let mut scan_completed_cleanly = false;
     let mut stagnant_dom_scrolls = 0usize;
 
@@ -637,70 +704,23 @@ pub async fn sync_chat_status_on_page(page: &Page) -> Result<LiepinStatusSyncRes
             let resume_sent = is_resume_preview(preview);
             let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
 
-            let resolved_job = if let Some(local_job) = match_local_liepin_job(&entry, &local_jobs) {
+            let resolved_job = if let Some(mut local_job) = match_local_liepin_job(&entry, &local_jobs) {
                 pending_local_unread.remove(&local_job.id);
                 result.matched_jobs += 1;
 
-                let mut job_changed = false;
-                let updated = job_detail_dao::patch_by_id(&local_job.id, |job| {
-                    let mut changed = false;
-                    if is_replied && !job.is_reply {
-                        job.is_reply = true;
-                        changed = true;
+                if apply_liepin_entry_to_job(&mut local_job, &entry, is_replied, resume_sent, &now) {
+                    if let Some(slot) = local_jobs.iter_mut().find(|item| item.id == local_job.id) {
+                        *slot = local_job.clone();
                     }
-                    if resume_sent && !job.is_send_resume {
-                        job.is_send_resume = true;
-                        if job.resume_sent_at.is_none() {
-                            job.resume_sent_at = Some(now.clone());
-                        }
-                        changed = true;
-                    }
-                    changed |= fill_if_empty_or_placeholder(
-                        &mut job.title,
-                        Some(&entry.job_title),
-                        &["猎聘沟通岗位"],
-                    );
-                    changed |= fill_if_empty_or_placeholder(
-                        &mut job.company_name,
-                        Some(&entry.company),
-                        &["猎聘会话"],
-                    );
-                    changed |= fill_if_empty_or_placeholder(
-                        &mut job.salary,
-                        entry.salary.as_deref(),
-                        &[],
-                    );
-                    if job.location.as_deref().is_none_or(str::is_empty) && entry.location.is_some()
-                    {
-                        job.location = entry.location.clone();
-                        changed = true;
-                    }
-                    if changed {
-                        job.updated_at = now.clone();
-                    }
-                    job_changed = changed;
-                    changed
-                })?;
-                if job_changed {
-                    result.jobs_updated += 1;
-                    if let Some(updated_job) = updated {
-                        if let Some(slot) = local_jobs.iter_mut().find(|item| item.id == local_job.id)
-                        {
-                            *slot = updated_job;
-                        }
-                    }
+                    pending_job_upserts.insert(local_job.id.clone(), local_job.clone());
                 }
                 Some(local_job)
             } else if let Some(backfilled) =
                 build_backfill_liepin_job(&entry, is_replied, resume_sent, &now)
             {
-                if job_detail_dao::create(backfilled.clone()).is_ok() {
-                    result.jobs_inserted += 1;
-                    local_jobs.push(backfilled.clone());
-                    Some(backfilled)
-                } else {
-                    None
-                }
+                local_jobs.push(backfilled.clone());
+                pending_job_upserts.insert(backfilled.id.clone(), backfilled.clone());
+                Some(backfilled)
             } else {
                 None
             };
@@ -755,13 +775,29 @@ pub async fn sync_chat_status_on_page(page: &Page) -> Result<LiepinStatusSyncRes
         }
     }
 
+    if !pending_job_upserts.is_empty() {
+        let batch_res = job_detail_dao::batch_upsert(
+            pending_job_upserts.into_values().collect(),
+            should_update_liepin_job,
+        )?;
+        result.jobs_inserted = batch_res.added;
+        result.jobs_updated = batch_res.updated;
+    }
+
     let signals_changed = sync_state_dao::upsert_signals(signals_to_save)?;
     result.jobs_updated = result.jobs_updated.max(signals_changed);
 
-    let next_watermark_ms = if scan_completed_cleanly {
+    let stopped = is_job_task_stop_requested();
+    let backfill_done = next_backfill_completed(
+        prev_meta.backfill_completed,
+        stopped,
+        scan_completed_cleanly,
+        result.scanned,
+    );
+    let next_watermark_ms = if scan_completed_cleanly || (!stopped && !prev_meta.backfill_completed) {
         max_seen_ts
     } else {
-        watermark_ms
+        prev_meta.watermark_ms
     };
     sync_state_dao::save_platform_meta(PlatformSyncMeta {
         platform: PLATFORM.to_string(),
@@ -771,6 +807,7 @@ pub async fn sync_chat_status_on_page(page: &Page) -> Result<LiepinStatusSyncRes
         last_updated: result.jobs_updated + result.jobs_inserted,
         last_unread_total: result.unread_total,
         last_error: None,
+        backfill_completed: backfill_done,
         ..Default::default()
     })?;
 
@@ -1016,5 +1053,74 @@ mod tests {
         assert_eq!(contact_api_wait_ms(2, 1), STAGNANT_SCROLL_API_WAIT_MS);
         assert!(STAGNANT_SCROLL_API_WAIT_MS < SCROLL_API_WAIT_MS);
         assert!(SCROLL_API_WAIT_MS < API_WAIT_MS);
+    }
+
+    #[test]
+    fn liepin_backfill_ignores_legacy_watermark_once_and_batches_job_upserts() {
+        // Legacy meta (backfill_completed = false) ignores legacy watermark_ms so full backfill runs once
+        let legacy_meta = PlatformSyncMeta {
+            platform: "liepin".into(),
+            watermark_ms: 1_732_690_000_000,
+            backfill_completed: false,
+            ..Default::default()
+        };
+        assert_eq!(effective_sync_watermark_ms(&legacy_meta), 0);
+
+        // Once backfill_completed = true, incremental watermark_ms takes effect
+        let completed_meta = PlatformSyncMeta {
+            backfill_completed: true,
+            ..legacy_meta
+        };
+        assert_eq!(
+            effective_sync_watermark_ms(&completed_meta),
+            1_732_690_000_000
+        );
+
+        // Backfill completion transitions cleanly unless task was stopped early
+        assert!(!next_backfill_completed(false, true, false, 10));
+        assert!(next_backfill_completed(false, false, true, 0));
+        assert!(next_backfill_completed(false, false, false, 5));
+        assert!(next_backfill_completed(true, true, false, 0));
+
+        // Contact loop mutates in-memory & batch_upserts once instead of per-contact disk writes
+        let mut existing = liepin_job("liepin:100", "猎聘会话", "猎聘沟通岗位");
+        let entry = LiepinListEntry {
+            imid: "im-100".into(),
+            job_id: Some("100".into()),
+            company: "星辰科技".into(),
+            job_title: "Rust 架构师".into(),
+            salary: Some("35-50K".into()),
+            location: Some("上海".into()),
+            unread_count: 1,
+            last_message: Some("简历.pdf 已发送".into()),
+            last_message_at: 1_732_690_100_000,
+            last_message_received: Some(true),
+            from_api: true,
+        };
+        let original = existing.clone();
+        assert!(apply_liepin_entry_to_job(
+            &mut existing,
+            &entry,
+            true,
+            true,
+            "2026-12-03 12:00:00"
+        ));
+        assert!(should_update_liepin_job(&original, &existing));
+        assert!(!should_update_liepin_job(&existing, &existing));
+        assert!(existing.is_reply);
+        assert!(existing.is_send_resume);
+        assert_eq!(existing.company_name, "星辰科技");
+        assert_eq!(existing.title, "Rust 架构师");
+        assert_eq!(existing.salary, "35-50K");
+        assert_eq!(existing.location.as_deref(), Some("上海"));
+
+        // Verify sync_chat_status_on_page uses batch_upsert and no per-contact job_detail_dao::create/patch_by_id
+        let source = include_str!("sync_chat_history.rs");
+        let fn_start = source.find("pub async fn sync_chat_status_on_page").unwrap();
+        let fn_end = source[fn_start..].find("#[cfg(test)]").unwrap() + fn_start;
+        let fn_body = &source[fn_start..fn_end];
+        assert!(fn_body.contains("job_detail_dao::batch_upsert"));
+        assert!(!fn_body.contains("job_detail_dao::create("));
+        assert!(!fn_body.contains("job_detail_dao::patch_by_id("));
     }
 }

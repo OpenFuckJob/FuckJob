@@ -475,10 +475,10 @@ fn validate_job_export_target(
 fn export_jobs_to_file(
     path: &str,
     format: &str,
-    jobs: Vec<JobDetail>,
-    messages: Vec<ChatMessageRecord>,
+    jobs: &[JobDetail],
+    messages: &[ChatMessageRecord],
     signals: &HashMap<String, SyncedJobSignal>,
-    analyses: Vec<InterviewJobAnalysis>,
+    analyses: &[InterviewJobAnalysis],
     job_ids: Option<Vec<String>>,
 ) -> Result<usize, AppError> {
     let (target, is_csv) = validate_job_export_target(path, format)?;
@@ -517,15 +517,11 @@ pub fn job_export(
     if let Err(error) = validate_job_export_target(&path, &format) {
         return CommandResult::err(error);
     }
-    let result = (|| -> Result<usize, AppError> {
-        let jobs = job_detail_dao::list().map_err(|e| AppError::storage(e.to_string()))?;
-        let messages = chat_message_dao::list().map_err(|e| AppError::storage(e.to_string()))?;
-        let signals = sync_state_dao::list_signals();
-        let analyses = analysis_dao::list().map_err(|e| AppError::storage(e.to_string()))?;
-        export_jobs_to_file(&path, &format, jobs, messages, &signals, analyses, job_ids)
-    })();
-
-    match result {
+    let jobs = job_detail_dao::try_list_shared();
+    let messages = chat_message_dao::try_list_shared();
+    let signals = sync_state_dao::list_signals();
+    let analyses = analysis_dao::try_list_shared();
+    match export_jobs_to_file(&path, &format, &jobs, &messages, &signals, &analyses, job_ids) {
         Ok(count) => CommandResult::ok(count),
         Err(error) => CommandResult::err(error),
     }
@@ -1014,6 +1010,7 @@ pub(super) fn render_job_interview_cheat_sheet(
     job: &JobDetail,
     analysis: Option<&InterviewJobAnalysis>,
     messages: &[ChatMessageRecord],
+    signals: &HashMap<String, SyncedJobSignal>,
 ) -> String {
     let company = if job.company_name.trim().is_empty() {
         "目标公司"
@@ -1026,7 +1023,7 @@ pub(super) fn render_job_interview_cheat_sheet(
         job.title.trim()
     };
 
-    let stage_map = compute_effective_stages(std::slice::from_ref(job), messages, &HashMap::new());
+    let stage_map = compute_effective_stages(std::slice::from_ref(job), messages, signals);
     let effective_stage = stage_map
         .get(&job.id)
         .copied()
@@ -1369,10 +1366,12 @@ pub fn export_job_interview_cheat_sheet(job_id: String) -> CommandResult<String>
     };
     let analysis = analysis_dao::get_by_job_id(trimmed_id).ok().flatten();
     let messages = chat_message_dao::find_by_job_id(trimmed_id).unwrap_or_default();
+    let signals = sync_state_dao::list_signals();
     CommandResult::ok(render_job_interview_cheat_sheet(
         &job,
         analysis.as_ref(),
         &messages,
+        &signals,
     ))
 }
 
@@ -1556,40 +1555,40 @@ mod tests {
         assert!(export_jobs_to_file(
             &dir.path().join("bad.md").to_string_lossy(),
             "csv",
-            jobs.clone(),
-            vec![],
+            &jobs,
+            &[],
             &HashMap::new(),
-            vec![],
+            &[],
             None,
         )
         .is_err());
         assert!(export_jobs_to_file(
             &dir.path().join("bad.csv").to_string_lossy(),
             "markdown",
-            jobs.clone(),
-            vec![],
+            &jobs,
+            &[],
             &HashMap::new(),
-            vec![],
+            &[],
             None,
         )
         .is_err());
         assert!(export_jobs_to_file(
             "../escape.csv",
             "csv",
-            jobs.clone(),
-            vec![],
+            &jobs,
+            &[],
             &HashMap::new(),
-            vec![],
+            &[],
             None,
         )
         .is_err());
         assert!(export_jobs_to_file(
             "/tmp/bad\0.csv",
             "csv",
-            jobs.clone(),
-            vec![],
+            &jobs,
+            &[],
             &HashMap::new(),
-            vec![],
+            &[],
             None,
         )
         .is_err());
@@ -1598,10 +1597,10 @@ mod tests {
         let count = export_jobs_to_file(
             &target.to_string_lossy(),
             "csv",
-            jobs,
-            vec![],
+            &jobs,
+            &[],
             &HashMap::new(),
-            vec![],
+            &[],
             Some(vec!["exp-2".into()]),
         )
         .unwrap();
@@ -1627,20 +1626,20 @@ mod tests {
         assert!(export_jobs_to_file(
             "",
             "csv",
-            vec![job("exp-empty")],
-            vec![],
+            &[job("exp-empty")],
+            &[],
             &HashMap::new(),
-            vec![],
+            &[],
             None,
         )
         .is_err());
         assert!(export_jobs_to_file(
             &dir.path().join("bad.xlsx").to_string_lossy(),
             "xlsx",
-            vec![job("exp-xlsx")],
-            vec![],
+            &[job("exp-xlsx")],
+            &[],
             &HashMap::new(),
-            vec![],
+            &[],
             None,
         )
         .is_err());
@@ -1977,7 +1976,7 @@ mod tests {
             })
             .collect();
 
-        let md = render_job_interview_cheat_sheet(&record, Some(&analysis), &messages);
+        let md = render_job_interview_cheat_sheet(&record, Some(&analysis), &messages, &HashMap::new());
         assert!(md.contains("# 星辰科技 · Rust 基础架构工程师 面试速查表"));
         assert!(md.contains("- **薪资**：35-50K·15薪"));
         assert!(md.contains("- **地点**：上海·张江"));
@@ -2021,7 +2020,7 @@ mod tests {
         minimal.company_name = "极简公司".into();
         minimal.title = "全栈工程师".into();
 
-        let md_empty = render_job_interview_cheat_sheet(&minimal, None, &[]);
+        let md_empty = render_job_interview_cheat_sheet(&minimal, None, &[], &HashMap::new());
         assert!(md_empty.contains("# 极简公司 · 全栈工程师 面试速查表"));
         assert!(md_empty.contains("面议/未标明"));
         assert!(!md_empty.contains("## 面试轮次与历史复盘"));
@@ -2055,10 +2054,31 @@ mod tests {
                 ..Default::default()
             }),
         };
-        let md_shell = render_job_interview_cheat_sheet(&minimal, Some(&shell_analysis), &[]);
+        let md_shell =
+            render_job_interview_cheat_sheet(&minimal, Some(&shell_analysis), &[], &HashMap::new());
         assert!(!md_shell.contains("## AI 匹配分析摘要"));
         assert!(md_shell.contains("## 面试冲刺包"));
         assert!(md_shell.contains("30K*14"));
         assert!(md_shell.contains("React 渲染原理"));
+
+        // 零点击同步信号（如收到约面）必须反映到速查表推进阶段，不再错显“已打招呼”
+        let mut signals = HashMap::new();
+        signals.insert(
+            "boss-min-1".to_string(),
+            SyncedJobSignal {
+                job_id: "boss-min-1".to_string(),
+                platform: "boss".to_string(),
+                unread_count: 1,
+                last_message_preview: Some("邀请您参加明天下午视频面试".to_string()),
+                last_message_at: Some(1_760_000_000_000),
+                last_message_received: Some(true),
+                platform_status_tag: Some("收到约面".to_string()),
+                interview_invited: true,
+                rejected_by_platform: false,
+                updated_at: "2026-12-03 12:00:00".to_string(),
+            },
+        );
+        let md_synced = render_job_interview_cheat_sheet(&minimal, None, &[], &signals);
+        assert!(md_synced.contains("- **推进阶段**：已约面"));
     }
 }

@@ -105,6 +105,7 @@ export interface ConfigPageProps {
   initialJobFilterTab?: JobFilterTab;
   navigationSeq?: number;
   onOpenLlmConfig: () => void;
+  onOpenAgentTraces?: () => void;
   updateLlm: (next: AppRuntimeConfig["llm_config"]) => void;
   persistLlm: (next: AppRuntimeConfig["llm_config"]) => Promise<boolean>;
   updateLlmEnabled: (next: AppRuntimeConfig["llm_enabled"]) => void;
@@ -496,6 +497,18 @@ export function ConfigPage(props: ConfigPageProps) {
   };
 
   const applyBootstrapSuggestion = (suggestion: ResumeBootstrapSuggestion) => {
+    const suggestedName = suggestion.suggested_profile_name?.trim();
+    if (suggestedName) {
+      const collides = profiles.some(
+        (profile) =>
+          profile.id !== activeProfile.id &&
+          profile.name.trim().toLowerCase() === suggestedName.toLowerCase(),
+      );
+      if (!collides && suggestedName !== activeProfile.name) {
+        props.onUpdateProfileMeta({ name: suggestedName });
+      }
+    }
+
     const queries = suggestion.target_queries
       .map((item) => item.trim())
       .filter(Boolean);
@@ -635,6 +648,7 @@ export function ConfigPage(props: ConfigPageProps) {
             llmActive={llmActive}
             llmConfigured={llmConfigured}
             onOpenLlmConfig={props.onOpenLlmConfig}
+            onOpenAgentTraces={props.onOpenAgentTraces}
             updateGreet={props.updateGreet}
             updateGreetDefaultResource={props.updateGreetDefaultResource}
             addGreetDefaultResource={props.addGreetDefaultResource}
@@ -661,6 +675,7 @@ export function ConfigPage(props: ConfigPageProps) {
             llmActive={llmActive}
             llmConfigured={llmConfigured}
             onOpenLlmConfig={props.onOpenLlmConfig}
+            onOpenAgentTraces={props.onOpenAgentTraces}
             onGoRuntime={() => setActiveGroup("runtime")}
             updateReplay={props.updateReplay}
             updateReplyTemplate={props.updateReplyTemplate}

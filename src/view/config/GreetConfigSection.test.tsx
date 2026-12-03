@@ -169,6 +169,7 @@ describe("GreetConfigSection A/B variants & prompt preview playground", () => {
     expect(backend.commandCalls("preview_greet_prompt")[0].args).toEqual({
       jobId: "boss:9001",
       promptOverride: "自定义开场白提示词 {{job_content}}",
+      templateTextOverride: null,
       profileId: "profile-rust",
     });
 
@@ -179,6 +180,263 @@ describe("GreetConfigSection A/B variants & prompt preview playground", () => {
     expect(screen.getByText("128 ms")).toBeInTheDocument();
     expect(screen.getByText(/轨迹 · trace-greet-1/)).toBeInTheDocument();
   });
+
+  it("supports static template mode and text-only A/B variants without LLM and invokes onOpenAgentTraces on trace link click", async () => {
+    const backend = setupBackend({
+      jobs: [makeSampleJob()],
+    });
+    const onOpenAgentTraces = vi.fn();
+    const staticGreet: GreetConfig = {
+      enable_llm: false,
+      reply_prompt: "不应传给静态模式",
+      default_template: [
+        { resource_type: "Text", content: "您好，我是专注 Rust 的后端工程师", enabled: true },
+      ],
+      variants: [
+        {
+          id: "var-text-only",
+          name: "纯话术变体",
+          enabled: true,
+          reply_prompt: null,
+          template_text: "您好，看到贵司岗位方向很匹配，期待沟通",
+        },
+      ],
+    };
+
+    const { rerender } = render(
+      <Form initialValues={{ greet_config: staticGreet }}>
+        <GreetConfigSection
+          config={staticGreet}
+          activeProfileId="profile-static"
+          resumeContextEnabled={false}
+          llmActive={false}
+          llmConfigured={false}
+          onOpenLlmConfig={vi.fn()}
+          onOpenAgentTraces={onOpenAgentTraces}
+          updateGreet={vi.fn()}
+          updateGreetDefaultResource={vi.fn()}
+          addGreetDefaultResource={vi.fn()}
+          moveGreetDefaultResource={vi.fn()}
+          removeGreetDefaultResource={vi.fn()}
+        />
+      </Form>,
+    );
+
+    fireEvent.click(screen.getByText("试跑预览"));
+    await waitFor(() =>
+      expect(backend.commandCalls("job_list_with_status")).toHaveLength(1),
+    );
+
+    // Static template mode runs even when llmActive === false
+    const previewBtn = await screen.findByRole("button", { name: /试跑开场白/ });
+    await waitFor(() => expect(previewBtn).not.toBeDisabled());
+    fireEvent.click(previewBtn);
+
+    await waitFor(() =>
+      expect(backend.commandCalls("preview_greet_prompt")).toHaveLength(1),
+    );
+    expect(backend.commandCalls("preview_greet_prompt")[0].args).toEqual({
+      jobId: "boss:9001",
+      promptOverride: null,
+      templateTextOverride: "您好，我是专注 Rust 的后端工程师",
+      profileId: "profile-static",
+    });
+
+    // Clickable trace link opens AI traces tab
+    const traceLink = await screen.findByRole("button", { name: "查看 AI 轨迹" });
+    fireEvent.click(traceLink);
+    expect(onOpenAgentTraces).toHaveBeenCalledTimes(1);
+
+    // AI mode enabled but !llmActive: selecting a text-only A/B variant still allows preview with templateTextOverride
+    const llmModeWithTextVariant: GreetConfig = {
+      enable_llm: true,
+      reply_prompt: "AI 提示词",
+      default_template: [{ resource_type: "LLM", content: "", enabled: true }],
+      variants: staticGreet.variants,
+    };
+    rerender(
+      <Form initialValues={{ greet_config: llmModeWithTextVariant }}>
+        <GreetConfigSection
+          config={llmModeWithTextVariant}
+          activeProfileId="profile-static"
+          resumeContextEnabled
+          llmActive={false}
+          llmConfigured={false}
+          onOpenLlmConfig={vi.fn()}
+          onOpenAgentTraces={onOpenAgentTraces}
+          updateGreet={vi.fn()}
+          updateGreetDefaultResource={vi.fn()}
+          addGreetDefaultResource={vi.fn()}
+          moveGreetDefaultResource={vi.fn()}
+          removeGreetDefaultResource={vi.fn()}
+        />
+      </Form>,
+    );
+
+    // Default AI mode without LLM should be disabled
+    expect(screen.getByRole("button", { name: /试跑开场白/ })).toBeDisabled();
+
+    // Pick text-only variant -> button enables and sends templateTextOverride
+    const variantSelect = screen.getByRole("combobox", { name: "选择试跑变体" });
+    fireEvent.mouseDown(variantSelect);
+    const variantOption = await screen.findByText("纯话术变体", {
+      selector: ".ant-select-item-option-content",
+    });
+    fireEvent.click(variantOption);
+
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /试跑开场白/ })).not.toBeDisabled(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /试跑开场白/ }));
+
+    await waitFor(() =>
+      expect(backend.commandCalls("preview_greet_prompt")).toHaveLength(2),
+    );
+    expect(backend.commandCalls("preview_greet_prompt")[1].args).toEqual({
+      jobId: "boss:9001",
+      promptOverride: null,
+      templateTextOverride: "您好，看到贵司岗位方向很匹配，期待沟通",
+      profileId: "profile-static",
+    });
+  });
+
+  it("resets stale selectedVariantId and previewResult when activeProfileId or variant IDs change", async () => {
+    const backend = setupBackend({
+      jobs: [makeSampleJob()],
+    });
+    const profileAGreet: GreetConfig = {
+      enable_llm: true,
+      reply_prompt: "方案 A 默认提示词",
+      default_template: [{ resource_type: "LLM", content: "", enabled: true }],
+      variants: [
+        {
+          id: "var-a",
+          name: "方案 A 变体",
+          enabled: true,
+          reply_prompt: "方案 A 变体提示词",
+          template_text: null,
+        },
+      ],
+    };
+    const profileBGreet: GreetConfig = {
+      enable_llm: true,
+      reply_prompt: "方案 B 默认提示词",
+      default_template: [{ resource_type: "LLM", content: "", enabled: true }],
+      variants: [
+        {
+          id: "var-b",
+          name: "方案 B 变体",
+          enabled: true,
+          reply_prompt: "方案 B 变体提示词",
+          template_text: null,
+        },
+      ],
+    };
+
+    const { rerender } = render(
+      <Form initialValues={{ greet_config: profileAGreet }}>
+        <GreetConfigSection
+          config={profileAGreet}
+          activeProfileId="profile-a"
+          resumeContextEnabled
+          llmActive
+          llmConfigured
+          onOpenLlmConfig={vi.fn()}
+          updateGreet={vi.fn()}
+          updateGreetDefaultResource={vi.fn()}
+          addGreetDefaultResource={vi.fn()}
+          moveGreetDefaultResource={vi.fn()}
+          removeGreetDefaultResource={vi.fn()}
+        />
+      </Form>,
+    );
+
+    fireEvent.click(screen.getByText("试跑预览"));
+    await waitFor(() =>
+      expect(backend.commandCalls("job_list_with_status")).toHaveLength(1),
+    );
+
+    // Select var-a and run preview
+    fireEvent.mouseDown(screen.getByRole("combobox", { name: "选择试跑变体" }));
+    fireEvent.click(
+      await screen.findByText("方案 A 变体", {
+        selector: ".ant-select-item-option-content",
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /试跑开场白/ }));
+    expect(await screen.findByText(/轨迹 · trace-greet-1/)).toBeInTheDocument();
+
+    // Switch activeProfileId -> stale previewResult cleared and selectedVariantId resets to default
+    rerender(
+      <Form initialValues={{ greet_config: profileBGreet }}>
+        <GreetConfigSection
+          config={profileBGreet}
+          activeProfileId="profile-b"
+          resumeContextEnabled
+          llmActive
+          llmConfigured
+          onOpenLlmConfig={vi.fn()}
+          updateGreet={vi.fn()}
+          updateGreetDefaultResource={vi.fn()}
+          addGreetDefaultResource={vi.fn()}
+          moveGreetDefaultResource={vi.fn()}
+          removeGreetDefaultResource={vi.fn()}
+        />
+      </Form>,
+    );
+
+    await waitFor(() =>
+      expect(screen.queryByText(/轨迹 · trace-greet-1/)).not.toBeInTheDocument(),
+    );
+
+    // Running preview now uses profile B default prompt, not stale var-a
+    fireEvent.click(screen.getByRole("button", { name: /试跑开场白/ }));
+    await waitFor(() =>
+      expect(backend.commandCalls("preview_greet_prompt")).toHaveLength(2),
+    );
+    expect(backend.commandCalls("preview_greet_prompt")[1].args).toEqual({
+      jobId: "boss:9001",
+      promptOverride: "方案 B 默认提示词",
+      templateTextOverride: null,
+      profileId: "profile-b",
+    });
+
+    // Removing the currently selected variant externally also resets selection & clears previewResult
+    fireEvent.mouseDown(screen.getByRole("combobox", { name: "选择试跑变体" }));
+    fireEvent.click(
+      await screen.findByText("方案 B 变体", {
+        selector: ".ant-select-item-option-content",
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /试跑开场白/ }));
+    expect(await screen.findByText(/轨迹 · trace-greet-3/)).toBeInTheDocument();
+
+    const profileBWithoutVarB: GreetConfig = {
+      ...profileBGreet,
+      variants: [],
+    };
+    rerender(
+      <Form initialValues={{ greet_config: profileBWithoutVarB }}>
+        <GreetConfigSection
+          config={profileBWithoutVarB}
+          activeProfileId="profile-b"
+          resumeContextEnabled
+          llmActive
+          llmConfigured
+          onOpenLlmConfig={vi.fn()}
+          updateGreet={vi.fn()}
+          updateGreetDefaultResource={vi.fn()}
+          addGreetDefaultResource={vi.fn()}
+          moveGreetDefaultResource={vi.fn()}
+          removeGreetDefaultResource={vi.fn()}
+        />
+      </Form>,
+    );
+
+    await waitFor(() =>
+      expect(screen.queryByText(/轨迹 · trace-greet-3/)).not.toBeInTheDocument(),
+    );
+  });
 });
 
 describe("ReplyConfigSection prompt preview playground", () => {
@@ -186,17 +444,20 @@ describe("ReplyConfigSection prompt preview playground", () => {
     setupBackend();
   });
 
-  it("runs read-only preview_reply_prompt and displays decision action tag, reply, reason, and latency", async () => {
+  it("runs read-only preview_reply_prompt and displays decision action tag, reply, reason, latency, and clickable trace link", async () => {
     const backend = setupBackend({
       jobs: [makeSampleJob()],
     });
+    const onOpenAgentTraces = vi.fn();
     const replay: ReplayConfig = {
       ...createDefaultAppConfig().replay_config,
       enable_llm: true,
       reply_prompt: "自定义回复提示词",
+      background_context: "偏好远程，重点关注分布式系统",
+      max_reply_chars: 180,
     };
 
-    render(
+    const { rerender } = render(
       <Form initialValues={{ replay_config: replay }}>
         <ReplyConfigSection
           config={replay}
@@ -205,6 +466,7 @@ describe("ReplyConfigSection prompt preview playground", () => {
           llmActive
           llmConfigured
           onOpenLlmConfig={vi.fn()}
+          onOpenAgentTraces={onOpenAgentTraces}
           onGoRuntime={vi.fn()}
           updateReplay={vi.fn()}
           updateReplyTemplate={vi.fn()}
@@ -239,11 +501,109 @@ describe("ReplyConfigSection prompt preview playground", () => {
       hrMessage: "您好，方便发一份最新简历吗？",
       promptOverride: "自定义回复提示词",
       profileId: "profile-rust",
+      backgroundContextOverride: "偏好远程，重点关注分布式系统",
+      maxReplyCharsOverride: 180,
     });
 
     expect(await screen.findByText("回复并附简历")).toBeInTheDocument();
     expect(screen.getByText(/已附上我的最新简历/)).toBeInTheDocument();
     expect(screen.getByText(/对方明确索要简历/)).toBeInTheDocument();
     expect(screen.getByText("164 ms")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "查看 AI 轨迹" }));
+    expect(onOpenAgentTraces).toHaveBeenCalledTimes(1);
+
+    // Switching activeProfileId resets stale reply previewResult
+    rerender(
+      <Form initialValues={{ replay_config: replay }}>
+        <ReplyConfigSection
+          config={replay}
+          activeProfileId="profile-go"
+          resumeContextEnabled
+          llmActive
+          llmConfigured
+          onOpenLlmConfig={vi.fn()}
+          onOpenAgentTraces={onOpenAgentTraces}
+          onGoRuntime={vi.fn()}
+          updateReplay={vi.fn()}
+          updateReplyTemplate={vi.fn()}
+          addReplyTemplate={vi.fn()}
+          removeReplyTemplate={vi.fn()}
+          updateReplyResource={vi.fn()}
+          addReplyResource={vi.fn()}
+          removeReplyResource={vi.fn()}
+        />
+      </Form>,
+    );
+
+    await waitFor(() =>
+      expect(screen.queryByText(/已附上我的最新简历/)).not.toBeInTheDocument(),
+    );
+  });
+
+  it("allows running preview_reply_prompt in template mode even when llmActive is false", async () => {
+    const backend = setupBackend({
+      jobs: [makeSampleJob()],
+    });
+    const templateReplay: ReplayConfig = {
+      ...createDefaultAppConfig().replay_config,
+      enable_llm: false,
+      enable_template_reply: true,
+      background_context: "可随时沟通",
+      max_reply_chars: 150,
+      templates: [
+        {
+          regex_rule: { name: "要简历", pattern: "简历", limit: 5 },
+          content: [{ resource_type: "Text", content: "好的，马上发您简历" }],
+        },
+      ],
+    };
+
+    render(
+      <Form initialValues={{ replay_config: templateReplay }}>
+        <ReplyConfigSection
+          config={templateReplay}
+          activeProfileId="profile-tpl"
+          resumeContextEnabled={false}
+          llmActive={false}
+          llmConfigured={false}
+          onOpenLlmConfig={vi.fn()}
+          onGoRuntime={vi.fn()}
+          updateReplay={vi.fn()}
+          updateReplyTemplate={vi.fn()}
+          addReplyTemplate={vi.fn()}
+          removeReplyTemplate={vi.fn()}
+          updateReplyResource={vi.fn()}
+          addReplyResource={vi.fn()}
+          removeReplyResource={vi.fn()}
+        />
+      </Form>,
+    );
+
+    fireEvent.click(screen.getByText("试跑预览"));
+    await waitFor(() =>
+      expect(backend.commandCalls("job_list_with_status")).toHaveLength(1),
+    );
+
+    const hrInput = await screen.findByLabelText("模拟 HR 消息");
+    fireEvent.change(hrInput, {
+      target: { value: "请发一份简历看看" },
+    });
+
+    const runBtn = screen.getByRole("button", { name: /试跑回复决策/ });
+    await waitFor(() => expect(runBtn).not.toBeDisabled());
+    fireEvent.click(runBtn);
+
+    await waitFor(() =>
+      expect(backend.commandCalls("preview_reply_prompt")).toHaveLength(1),
+    );
+    expect(backend.commandCalls("preview_reply_prompt")[0].args).toEqual({
+      jobId: "boss:9001",
+      hrMessage: "请发一份简历看看",
+      promptOverride: null,
+      profileId: "profile-tpl",
+      backgroundContextOverride: "可随时沟通",
+      maxReplyCharsOverride: 150,
+    });
   });
 });

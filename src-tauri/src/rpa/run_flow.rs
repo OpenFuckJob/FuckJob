@@ -19,6 +19,47 @@ use crate::{config::AppRuntimeConfig, logger};
 
 static JOB_TASK_RUNNING: AtomicBool = AtomicBool::new(false);
 static JOB_TASK_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+static SYNC_BOSS_RUNNING: AtomicBool = AtomicBool::new(false);
+static SYNC_LIEPIN_RUNNING: AtomicBool = AtomicBool::new(false);
+static SYNC_JOB51_RUNNING: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+pub(crate) static PLATFORM_SYNC_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub struct PlatformSyncGuard(&'static AtomicBool);
+
+impl Drop for PlatformSyncGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+pub fn try_acquire_platform_sync_guard(
+    platform: PlatformKind,
+) -> Result<PlatformSyncGuard, String> {
+    let (flag, label) = match platform {
+        PlatformKind::Boss => (&SYNC_BOSS_RUNNING, "BOSS 直聘"),
+        PlatformKind::Liepin => (&SYNC_LIEPIN_RUNNING, "猎聘"),
+        PlatformKind::Job51 => (&SYNC_JOB51_RUNNING, "前程无忧"),
+    };
+    if flag
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err(format!("{label} 正在同步中，请稍后再试"));
+    }
+    Ok(PlatformSyncGuard(flag))
+}
+
+#[cfg(test)]
+pub(crate) fn is_platform_sync_running(platform: PlatformKind) -> bool {
+    let flag = match platform {
+        PlatformKind::Boss => &SYNC_BOSS_RUNNING,
+        PlatformKind::Liepin => &SYNC_LIEPIN_RUNNING,
+        PlatformKind::Job51 => &SYNC_JOB51_RUNNING,
+    };
+    flag.load(Ordering::SeqCst)
+}
 
 thread_local! {
     /// Cancellation is scoped to the dedicated worker thread. Existing handler call sites can
@@ -568,6 +609,8 @@ pub async fn execute_rpa_flow_with_rotation(
             Ok(())
         }
         FlowMode::SyncChatHistory => {
+            let _sync_guard = try_acquire_platform_sync_guard(platform)
+                .map_err(|msg| anyhow::anyhow!(msg))?;
             match platform {
                 PlatformKind::Boss => {
                     boss::handler::sync_chat_history().await?;
@@ -614,6 +657,8 @@ pub async fn execute_rpa_flow_with_browser(
         }
         FlowMode::ReplyUnread => execute_reply_unread_on_page(main_tab, platform, config).await,
         FlowMode::SyncChatHistory => {
+            let _sync_guard = try_acquire_platform_sync_guard(platform)
+                .map_err(|msg| anyhow::anyhow!(msg))?;
             match platform {
                 PlatformKind::Boss => {
                     boss::handler::sync_chat_history_on_page(main_tab).await?;
@@ -1117,6 +1162,10 @@ impl PeriodicTarget {
     }
 
     async fn sync_chat_history(&self) -> Result<(), anyhow::Error> {
+        let Ok(_sync_guard) = try_acquire_platform_sync_guard(self.platform()) else {
+            let _ = logger::info("已有状态同步在运行，跳过本次周期间歇同步");
+            return Ok(());
+        };
         match self {
             Self::NewTab(PlatformKind::Boss) => {
                 crate::browser::with_task_browser(|_, main_tab| {
@@ -2225,5 +2274,39 @@ mod tests {
             ReadinessLevel::Blocked
         );
         assert!(!reply_report.ready);
+    }
+
+    #[test]
+    fn shared_platform_sync_guard_blocks_periodic_and_manual_overlap_and_releases_on_drop() {
+        let _lock = PLATFORM_SYNC_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let manual_guard =
+            try_acquire_platform_sync_guard(PlatformKind::Boss).expect("manual boss guard");
+        assert!(is_platform_sync_running(PlatformKind::Boss));
+        assert!(try_acquire_platform_sync_guard(PlatformKind::Boss).is_err());
+
+        // Periodic sync skips cleanly without touching CDP while manual sync holds the same platform guard
+        let periodic = PeriodicTarget::NewTab(PlatformKind::Boss);
+        rt.block_on(periodic.sync_chat_history())
+            .expect("periodic sync should skip cleanly when guard is held");
+        assert!(is_platform_sync_running(PlatformKind::Boss));
+
+        // Other platforms remain independent
+        let liepin_guard =
+            try_acquire_platform_sync_guard(PlatformKind::Liepin).expect("liepin guard ok");
+        assert!(is_platform_sync_running(PlatformKind::Liepin));
+
+        drop(manual_guard);
+        assert!(!is_platform_sync_running(PlatformKind::Boss));
+        assert!(try_acquire_platform_sync_guard(PlatformKind::Boss).is_ok());
+
+        drop(liepin_guard);
+        assert!(!is_platform_sync_running(PlatformKind::Liepin));
     }
 }

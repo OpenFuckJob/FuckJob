@@ -230,9 +230,22 @@ function MainShell({
   const [reviewDrawerMounted, setReviewDrawerMounted] = useState(false);
   const [auditDrawerOpen, setAuditDrawerOpen] = useState(false);
   const [auditDrawerMounted, setAuditDrawerMounted] = useState(false);
+  const [decisionAuditTab, setDecisionAuditTab] = useState<"decisions" | "traces">("decisions");
   const [tasks, setTasks] = useState<JobTaskInfo[]>([]);
   const activeTabRef = useRef(activeTab);
   activeTabRef.current = activeTab;
+  const configRef = useRef(config);
+  configRef.current = config;
+  const activeProfileIdRef = useRef(activeProfileId);
+  activeProfileIdRef.current = activeProfileId;
+  const statusRef = useRef(status);
+  statusRef.current = status;
+  const messageRef = useRef(message);
+  messageRef.current = message;
+  const saveRef = useRef(save);
+  saveRef.current = save;
+  const onCycleThemeRef = useRef(onCycleTheme);
+  onCycleThemeRef.current = onCycleTheme;
   const taskRefreshPromiseRef = useRef<Promise<void> | null>(null);
   const jobsRefreshPromiseRef = useRef<Promise<void> | null>(null);
   const jobsRefreshDirtyRef = useRef(false);
@@ -261,9 +274,24 @@ function MainShell({
     setReviewDrawerOpen(true);
   }, []);
 
+  const closeReviewDrawer = useCallback(() => {
+    setReviewDrawerOpen(false);
+  }, []);
+
   const openDecisionAudit = useCallback(() => {
+    setDecisionAuditTab("decisions");
     setAuditDrawerMounted(true);
     setAuditDrawerOpen(true);
+  }, []);
+
+  const openAgentTraces = useCallback(() => {
+    setDecisionAuditTab("traces");
+    setAuditDrawerMounted(true);
+    setAuditDrawerOpen(true);
+  }, []);
+
+  const closeAuditDrawer = useCallback(() => {
+    setAuditDrawerOpen(false);
   }, []);
 
   const headerTaskCounts = useMemo(
@@ -542,11 +570,16 @@ function MainShell({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  const profiles = getJobProfiles(config);
+  const profiles = useMemo(() => getJobProfiles(config), [config]);
+  const profilesRef = useRef(profiles);
+  profilesRef.current = profiles;
   const llmConfigured = isLlmConfigured(config);
   const llmActive = isLlmActive(config);
-  const activeProfile =
-    profiles.find((profile) => profile.id === activeProfileId) ?? getDefaultJobProfile(config);
+  const activeProfile = useMemo(
+    () => profiles.find((profile) => profile.id === activeProfileId) ?? getDefaultJobProfile(config),
+    [activeProfileId, config, profiles],
+  );
+  activeProfileIdRef.current = activeProfile.id;
   const profileConfig = useMemo(
     () => ({
       ...config,
@@ -572,11 +605,11 @@ function MainShell({
     return () => window.clearTimeout(timer);
   }, [dirty, save, status]);
 
-  const navigate = (next: AppTabKey) => setActiveTab(next);
-  const openConversation = (jobId: string) => {
+  const navigate = useCallback((next: AppTabKey) => setActiveTab(next), []);
+  const openConversation = useCallback((jobId: string) => {
     setFocusJobId(jobId);
     setActiveTab("job-data");
-  };
+  }, []);
   const clearFocusJob = useCallback(() => setFocusJobId(null), []);
   const updateDesktopPrefs = useCallback(
     (next: { desktop_notifications_enabled?: boolean; close_to_tray?: boolean }) => {
@@ -592,36 +625,81 @@ function MainShell({
     }),
     [config, updateDesktopPrefs],
   );
-  const openConfig = (
-    group: ConfigGroup,
-    mode?: ConfigViewMode,
-    options?: { jobFilterTab?: JobFilterTab },
-  ) => {
-    setConfigTarget((prev) => ({
-      group,
-      mode,
-      jobFilterTab: options?.jobFilterTab,
-      seq: prev.seq + 1,
-    }));
-    setActiveTab("config");
-  };
-  const openLlm = () => openConfig("llm", "basic");
+  const handleOpenConfig = useCallback(
+    (
+      group: ConfigGroup,
+      mode?: ConfigViewMode,
+      options?: { jobFilterTab?: JobFilterTab },
+    ) => {
+      setConfigTarget((prev) => ({
+        group,
+        mode,
+        jobFilterTab: options?.jobFilterTab,
+        seq: prev.seq + 1,
+      }));
+      setActiveTab("config");
+    },
+    [],
+  );
+  const openLlm = useCallback(() => handleOpenConfig("llm", "basic"), [handleOpenConfig]);
+  const handleCycleTheme = useCallback(() => onCycleThemeRef.current(), []);
+  const closeCommandPalette = useCallback(() => setCommandPaletteOpen(false), []);
+  const handleSyncPlatformFromPalette = useCallback(
+    (p: "boss" | "liepin" | "51job") => {
+      void triggerPlatformSync(p);
+    },
+    [triggerPlatformSync],
+  );
+  const handleSendDailyDigestFromPalette = useCallback(() => {
+    void sendDailyDigestNow();
+  }, [sendDailyDigestNow]);
+  const handleStopAllTasksFromPalette = useCallback(() => {
+    void stopAllTasks();
+  }, [stopAllTasks]);
+  const handleSelectProfileFromPalette = useCallback(
+    (profileId: string) => {
+      setActiveProfileId(profileId);
+      const matched = profilesRef.current.find((p) => p.id === profileId);
+      if (matched) {
+        messageApi.success(`已切换方案 · ${matched.name}`);
+      }
+    },
+    [messageApi],
+  );
+  const handleAdjustAuditRule = useCallback(
+    (category: string) => {
+      const target = resolveSkipChipTarget(category) ?? {
+        group: "job" as ConfigGroup,
+        mode: "advanced" as ConfigViewMode,
+        jobFilterTab: "guard" as JobFilterTab,
+      };
+      setAuditDrawerOpen(false);
+      handleOpenConfig(target.group, target.mode, {
+        jobFilterTab: target.jobFilterTab,
+      });
+    },
+    [handleOpenConfig],
+  );
   const merge = <K extends keyof AppRuntimeConfig>(key: K, next: Partial<AppRuntimeConfig[K]>) =>
     update((c) => ({ ...c, [key]: { ...(c[key] as object), ...next } }));
-  const updateActiveProfile = (mutate: (profile: JobProfile) => JobProfile) =>
-    update((c) => {
-      const currentProfiles = getJobProfiles(c);
-      const selected =
-        currentProfiles.find((profile) => profile.id === activeProfileId) ?? getDefaultJobProfile(c);
-      const nextProfiles = currentProfiles.map((profile) =>
-        profile.id === selected.id ? mutate(profile) : profile,
-      );
-      return {
-        ...c,
-        job_profiles: nextProfiles,
-        default_job_profile_id: c.default_job_profile_id || selected.id,
-      };
-    });
+  const updateActiveProfile = useCallback(
+    (mutate: (profile: JobProfile) => JobProfile) =>
+      update((c) => {
+        const currentProfiles = getJobProfiles(c);
+        const selected =
+          currentProfiles.find((profile) => profile.id === activeProfileIdRef.current) ??
+          getDefaultJobProfile(c);
+        const nextProfiles = currentProfiles.map((profile) =>
+          profile.id === selected.id ? mutate(profile) : profile,
+        );
+        return {
+          ...c,
+          job_profiles: nextProfiles,
+          default_job_profile_id: c.default_job_profile_id || selected.id,
+        };
+      }),
+    [update],
+  );
   const updateProfileSection = <
     K extends "job_filter_config" | "platform_filter_config" | "greet_config" | "replay_config" | "resume_config",
   >(
@@ -664,7 +742,7 @@ function MainShell({
       update((c) => {
         const currentProfiles = getJobProfiles(c);
         const selected =
-          currentProfiles.find((profile) => profile.id === activeProfileId) ??
+          currentProfiles.find((profile) => profile.id === activeProfileIdRef.current) ??
           getDefaultJobProfile(c);
         const nextProfiles = currentProfiles.map((profile) =>
           profile.id === selected.id
@@ -698,120 +776,214 @@ function MainShell({
       };
     }
   };
-  const blacklistCompany = (companyName: string): { ok: boolean; warning?: string } => {
-    const trimmed = companyName.trim();
-    if (!trimmed) return { ok: false };
-    const blocked = status === "error";
-    update((c) => ({
-      ...c,
-      global_company_blacklist: mergeUniqueKeywords(
-        c.global_company_blacklist,
-        [trimmed],
-      ),
-    }));
-    if (blocked) {
-      return {
-        ok: false,
-        warning: message
-          ? `已添加到待保存列表，但配置自动保存受阻：${message}，请前往「求职设置」修正后保存`
-          : "当前配置自动保存受阻，请先前往「求职设置」修正配置",
-      };
-    }
-    return { ok: true };
-  };
-  const addExcludeKeyword = (keyword: string): { ok: boolean; warning?: string } => {
-    const trimmed = keyword.trim();
-    if (!trimmed) return { ok: false };
-    const blocked = status === "error";
-    updateActiveProfile((profile) => ({
-      ...profile,
-      job_filter_config: {
-        ...profile.job_filter_config,
-        exclude_keywords: mergeUniqueKeywords(
-          profile.job_filter_config.exclude_keywords,
+  const blacklistCompany = useCallback(
+    (companyName: string): { ok: boolean; warning?: string } => {
+      const trimmed = companyName.trim();
+      if (!trimmed) return { ok: false };
+      const blocked = statusRef.current === "error";
+      update((c) => ({
+        ...c,
+        global_company_blacklist: mergeUniqueKeywords(
+          c.global_company_blacklist,
           [trimmed],
         ),
-      },
-    }));
-    if (blocked) {
-      return {
-        ok: false,
-        warning: message
-          ? `已添加到待保存列表，但配置自动保存受阻：${message}，请前往「求职设置」修正后保存`
-          : "当前配置自动保存受阻，请先前往「求职设置」修正配置",
+      }));
+      if (blocked) {
+        return {
+          ok: false,
+          warning: messageRef.current
+            ? `已添加到待保存列表，但配置自动保存受阻：${messageRef.current}，请前往「求职设置」修正后保存`
+            : "当前配置自动保存受阻，请先前往「求职设置」修正配置",
+        };
+      }
+      return { ok: true };
+    },
+    [update],
+  );
+  const addExcludeKeyword = useCallback(
+    (keyword: string): { ok: boolean; warning?: string } => {
+      const trimmed = keyword.trim();
+      if (!trimmed) return { ok: false };
+      const blocked = statusRef.current === "error";
+      updateActiveProfile((profile) => ({
+        ...profile,
+        job_filter_config: {
+          ...profile.job_filter_config,
+          exclude_keywords: mergeUniqueKeywords(
+            profile.job_filter_config.exclude_keywords,
+            [trimmed],
+          ),
+        },
+      }));
+      if (blocked) {
+        return {
+          ok: false,
+          warning: messageRef.current
+            ? `已添加到待保存列表，但配置自动保存受阻：${messageRef.current}，请前往「求职设置」修正后保存`
+            : "当前配置自动保存受阻，请先前往「求职设置」修正配置",
+        };
+      }
+      return { ok: true };
+    },
+    [updateActiveProfile],
+  );
+  const applyInsightRecommendation = useCallback(
+    async (rec: OverviewRecommendation): Promise<boolean> => {
+      const currentConfig = configRef.current;
+      const currentProfiles = getJobProfiles(currentConfig);
+      const currentActiveProfile =
+        currentProfiles.find((profile) => profile.id === activeProfileIdRef.current) ??
+        getDefaultJobProfile(currentConfig);
+      const defaultProfileId =
+        currentConfig.default_job_profile_id || currentActiveProfile.id;
+      const payload = rec.action_payload?.trim() ?? "";
+
+      const persistProfileMutations = async (
+        nextProfiles: JobProfile[],
+        successMessage: string,
+      ): Promise<boolean> => {
+        const nextDefault =
+          nextProfiles.find((profile) => profile.id === defaultProfileId) ??
+          nextProfiles[0];
+        const nextConfig: AppRuntimeConfig = {
+          ...currentConfig,
+          job_profiles: nextProfiles,
+          default_job_profile_id: defaultProfileId,
+          ...(nextDefault
+            ? {
+                job_filter_config: nextDefault.job_filter_config,
+                greet_config: nextDefault.greet_config,
+              }
+            : {}),
+        };
+        const persisted = await saveRef.current(nextConfig);
+        if (!persisted) {
+          messageApi.warning("配置保存受阻，请前往「求职设置」检查后重试");
+          return false;
+        }
+        messageApi.success(successMessage);
+        return true;
       };
-    }
-    return { ok: true };
-  };
-  const applyInsightRecommendation = (rec: OverviewRecommendation) => {
-    const payload = rec.action_payload?.trim() ?? "";
 
-    if (rec.kind === "promote_variant") {
-      const variants = activeProfile.greet_config.variants ?? [];
-      const matched = payload
-        ? variants.find(
-            (v) => v.id === payload || v.name.trim() === payload,
-          )
-        : undefined;
-      if (matched) {
-        updateProfileSection("greet_config", {
-          variants: variants.map((v) => ({
-            ...v,
-            enabled: v.id === matched.id,
-          })),
-        });
-        messageApi.success(`已仅启用开场白变体「${matched.name || matched.id}」`);
-      } else {
-        openConfig("greet", "advanced");
+      if (rec.kind === "promote_variant") {
+        if (payload) {
+          const findVariant = (profile: JobProfile) =>
+            (profile.greet_config.variants ?? []).find(
+              (v) => v.id === payload || v.name.trim() === payload,
+            );
+          const matchedProfiles = currentProfiles.filter((profile) =>
+            Boolean(findVariant(profile)),
+          );
+          if (matchedProfiles.length > 0) {
+            const firstMatched = findVariant(matchedProfiles[0])!;
+            const matchedLabel = firstMatched.name.trim() || firstMatched.id;
+            const matchedIdSet = new Set(matchedProfiles.map((profile) => profile.id));
+            const nextProfiles = currentProfiles.map((profile) => {
+              if (!matchedIdSet.has(profile.id)) return profile;
+              const variants = profile.greet_config.variants ?? [];
+              const matched = findVariant(profile)!;
+              return {
+                ...profile,
+                greet_config: {
+                  ...profile.greet_config,
+                  variants: variants.map((v) => ({
+                    ...v,
+                    enabled: v.id === matched.id,
+                  })),
+                },
+              };
+            });
+            const successMsg =
+              matchedProfiles.length > 1
+                ? `已仅启用开场白变体「${matchedLabel}」 · ${matchedProfiles.length} 个方案`
+                : `已仅启用开场白变体「${matchedLabel}」`;
+            return persistProfileMutations(nextProfiles, successMsg);
+          }
+        }
+        handleOpenConfig("greet", "advanced");
+        return false;
       }
-      return;
-    }
 
-    if (rec.kind === "pause_query") {
-      const currentQueries = (activeProfile.job_filter_config.query ?? "")
-        .split(/[,，、;\n]+/)
-        .map((q) => q.trim())
-        .filter(Boolean);
-      const remaining = payload
-        ? currentQueries.filter(
-            (q) => q.toLowerCase() !== payload.toLowerCase(),
-          )
-        : currentQueries;
-      if (payload && remaining.length < currentQueries.length) {
-        updateProfileSection("job_filter_config", {
-          query: remaining.join("、") || null,
-        });
-        messageApi.success(`已移出搜索词「${payload}」`);
-      } else {
-        openConfig("job", "advanced");
+      if (rec.kind === "pause_query") {
+        if (payload) {
+          const splitQueries = (raw: string | null | undefined) =>
+            (raw ?? "")
+              .split(/[,，、;\n]+/)
+              .map((q) => q.trim())
+              .filter(Boolean);
+          const normalizedTarget = payload.toLowerCase();
+          let updatedCount = 0;
+          const nextProfiles = currentProfiles.map((profile) => {
+            const currentQueries = splitQueries(profile.job_filter_config.query);
+            const remaining = currentQueries.filter(
+              (q) => q.toLowerCase() !== normalizedTarget,
+            );
+            if (remaining.length === currentQueries.length) return profile;
+            updatedCount += 1;
+            return {
+              ...profile,
+              job_filter_config: {
+                ...profile.job_filter_config,
+                query: remaining.join("、") || null,
+              },
+            };
+          });
+          if (updatedCount > 0) {
+            const successMsg =
+              updatedCount > 1
+                ? `已移出搜索词「${payload}」 · ${updatedCount} 个方案`
+                : `已移出搜索词「${payload}」`;
+            return persistProfileMutations(nextProfiles, successMsg);
+          }
+        }
+        handleOpenConfig("job", "advanced");
+        return false;
       }
-      return;
-    }
 
-    if (rec.kind === "lower_threshold" || rec.kind === "raise_threshold") {
-      const current =
-        activeProfile.job_filter_config.semantic_match_threshold ??
-        DEFAULT_SEMANTIC_MATCH_THRESHOLD;
-      const parsedPayload = Number(payload);
-      const rawNext =
-        payload && Number.isFinite(parsedPayload) && parsedPayload >= MIN_SEMANTIC_MATCH_THRESHOLD
-          ? Math.round(parsedPayload)
-          : rec.kind === "lower_threshold"
-            ? current - 5
-            : current + 5;
-      const next = Math.min(
-        MAX_SEMANTIC_MATCH_THRESHOLD,
-        Math.max(MIN_SEMANTIC_MATCH_THRESHOLD, rawNext),
-      );
-      updateProfileSection("job_filter_config", {
-        semantic_match_threshold: next,
-      });
-      messageApi.success(`AI 初筛阈值已调整为 ${next} 分`);
-      return;
-    }
+      if (rec.kind === "lower_threshold" || rec.kind === "raise_threshold") {
+        const current =
+          currentActiveProfile.job_filter_config.semantic_match_threshold ??
+          DEFAULT_SEMANTIC_MATCH_THRESHOLD;
+        const parsedPayload = Number(payload);
+        const rawNext =
+          payload &&
+          Number.isFinite(parsedPayload) &&
+          parsedPayload >= MIN_SEMANTIC_MATCH_THRESHOLD
+            ? Math.round(parsedPayload)
+            : rec.kind === "lower_threshold"
+              ? current - 5
+              : current + 5;
+        const next = Math.min(
+          MAX_SEMANTIC_MATCH_THRESHOLD,
+          Math.max(MIN_SEMANTIC_MATCH_THRESHOLD, rawNext),
+        );
+        const nextProfiles = currentProfiles.map((profile) =>
+          profile.id === currentActiveProfile.id
+            ? {
+                ...profile,
+                job_filter_config: {
+                  ...profile.job_filter_config,
+                  semantic_match_threshold: next,
+                  ...(rec.kind === "raise_threshold"
+                    ? { enable_semantic_filter: true }
+                    : {}),
+                },
+              }
+            : profile,
+        );
+        const successMsg =
+          rec.kind === "raise_threshold" &&
+          !currentActiveProfile.job_filter_config.enable_semantic_filter
+            ? `已开启 AI 初筛并将阈值调整为 ${next} 分`
+            : `AI 初筛阈值已调整为 ${next} 分`;
+        return persistProfileMutations(nextProfiles, successMsg);
+      }
 
-    openConfig("job", "advanced");
-  };
+      handleOpenConfig("job", "advanced");
+      return false;
+    },
+    [handleOpenConfig, messageApi],
+  );
 
   const updateProfiles = (nextProfiles: JobProfile[], defaultId = config.default_job_profile_id) =>
     update((c) => ({
@@ -831,7 +1003,7 @@ function MainShell({
     setActiveProfileId(id);
   };
 
-  const configPage = (
+  const renderConfigPage = () => (
     <ConfigPage
       config={profileConfig}
       status={status}
@@ -864,6 +1036,7 @@ function MainShell({
         setActiveProfileId(selectProfileAfterRemoval(profiles, activeProfile.id)?.id ?? "default");
       }}
       onOpenLlmConfig={openLlm}
+      onOpenAgentTraces={openAgentTraces}
       updateLlm={(llm_config) => update((c) => ({ ...c, llm_config }))}
       persistLlm={async (llm_config) => save({ ...config, llm_config })}
       updateLlmEnabled={(llm_enabled) => update((c) => ({ ...c, llm_enabled }))}
@@ -1043,9 +1216,9 @@ function MainShell({
         onSelectProfile={setActiveProfileId}
         environmentStates={environmentStates}
         onEnvironmentStateChange={updateEnvironmentState}
-        onNavigate={(tab) => void navigate(tab)}
+        onNavigate={navigate}
         onOpenInsights={openInsights}
-        onOpenConfig={openConfig}
+        onOpenConfig={handleOpenConfig}
         onOpenConversation={openConversation}
         pendingReviewCount={manualReview.records.length}
         onOpenManualReview={openReviewDrawer}
@@ -1089,7 +1262,7 @@ function MainShell({
       </Suspense>
     ) : (
       <DesktopRuntimePrefsContext.Provider value={desktopRuntimePrefs}>
-        <Suspense fallback={tabFallback}>{configPage}</Suspense>
+        <Suspense fallback={tabFallback}>{renderConfigPage()}</Suspense>
       </DesktopRuntimePrefsContext.Provider>
     );
 
@@ -1211,27 +1384,21 @@ function MainShell({
         <Suspense fallback={null}>
           <CommandPalette
             open={commandPaletteOpen}
-            onClose={() => setCommandPaletteOpen(false)}
+            onClose={closeCommandPalette}
             profiles={profiles}
             activeProfileId={activeProfile.id}
             jobs={cachedJobs}
-            onSyncPlatform={(p) => void triggerPlatformSync(p)}
+            onSyncPlatform={handleSyncPlatformFromPalette}
             onOpenInsights={openInsights}
             onOpenManualReview={openReviewDrawer}
             onOpenQuickFilter={openQuickFilter}
             onOpenOfferComparison={openOfferComparison}
             onOpenDecisionAudit={openDecisionAudit}
-            onSendDailyDigest={() => void sendDailyDigestNow()}
-            onStopAllTasks={() => void stopAllTasks()}
-            onCycleTheme={onCycleTheme}
+            onSendDailyDigest={handleSendDailyDigestFromPalette}
+            onStopAllTasks={handleStopAllTasksFromPalette}
+            onCycleTheme={handleCycleTheme}
             onNavigateTab={navigate}
-            onSelectProfile={(profileId) => {
-              setActiveProfileId(profileId);
-              const matched = profiles.find((p) => p.id === profileId);
-              if (matched) {
-                messageApi.success(`已切换方案 · ${matched.name}`);
-              }
-            }}
+            onSelectProfile={handleSelectProfileFromPalette}
             onInspectJob={inspectJob}
           />
         </Suspense>
@@ -1240,7 +1407,7 @@ function MainShell({
         <Suspense fallback={null}>
           <ManualReviewDrawer
             open={reviewDrawerOpen}
-            onClose={() => setReviewDrawerOpen(false)}
+            onClose={closeReviewDrawer}
             records={manualReview.records}
             loading={manualReview.loading}
             onResolve={(record) => void manualReview.resolve(record)}
@@ -1257,20 +1424,11 @@ function MainShell({
         <Suspense fallback={null}>
           <DecisionAuditDrawer
             open={auditDrawerOpen}
-            onClose={() => setAuditDrawerOpen(false)}
+            onClose={closeAuditDrawer}
+            initialTab={decisionAuditTab}
             onBlacklistCompany={blacklistCompany}
             onAddExcludeKeyword={addExcludeKeyword}
-            onAdjustRule={(category) => {
-              const target = resolveSkipChipTarget(category) ?? {
-                group: "job" as ConfigGroup,
-                mode: "advanced" as ConfigViewMode,
-                jobFilterTab: "guard" as JobFilterTab,
-              };
-              setAuditDrawerOpen(false);
-              openConfig(target.group, target.mode, {
-                jobFilterTab: target.jobFilterTab,
-              });
-            }}
+            onAdjustRule={handleAdjustAuditRule}
           />
         </Suspense>
       )}

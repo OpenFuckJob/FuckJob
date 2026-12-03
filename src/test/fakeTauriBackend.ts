@@ -11,6 +11,7 @@ import {
   DEFAULT_PLATFORM_FILTER_CONFIG,
   DEFAULT_REPLY_POLLING_CONFIG,
   getAppConfigSaveValidationError,
+  isLlmServiceUsable,
   type AppRuntimeConfig,
   type LlmProviderPreset,
   type RegexRule,
@@ -1470,6 +1471,19 @@ export class FakeTauriBackend {
         if (!resumeContent) {
           return err("简历内容不能为空", "validation");
         }
+        const hasUsablePrimary = isLlmServiceUsable(this.state.config.llm_config);
+        const hasUsableFallback = (this.state.config.llm_fallbacks ?? []).some(
+          (fb) => fb.enabled && isLlmServiceUsable(fb),
+        );
+        const hasAnyConfigured =
+          this.state.config.llm_config !== null ||
+          (this.state.config.llm_fallbacks ?? []).some((fb) => fb.enabled);
+        if (this.state.config.llm_enabled === false && hasAnyConfigured) {
+          return err("大模型已停用，请先启用模型服务", "configuration");
+        }
+        if (!hasUsablePrimary && !hasUsableFallback) {
+          return err("请先配置大模型服务", "configuration");
+        }
         const suggestion: ResumeBootstrapSuggestion = {
           suggested_profile_name: "高级 Rust / 后端开发",
           target_queries: ["Rust 后端工程师", "服务端架构师"],
@@ -1751,9 +1765,9 @@ export class FakeTauriBackend {
       case "search_job_workspace": {
         const query = String(args.query ?? "").trim();
         const limit =
-          typeof args.limit === "number" && args.limit > 0
-            ? Math.min(200, Math.floor(args.limit))
-            : 20;
+          typeof args.limit === "number" && Number.isFinite(args.limit)
+            ? Math.max(1, Math.min(100, Math.floor(args.limit)))
+            : 30;
         return ok(this.searchWorkspace(query, limit));
       }
 
@@ -1830,10 +1844,10 @@ export class FakeTauriBackend {
         total_jobs: list.length,
         communicated_jobs: list.length,
         replied_jobs: r,
-        reply_rate: list.length > 0 ? r / list.length : 0,
+        reply_rate: list.length > 0 ? (r * 100) / list.length : 0,
         resume_sent_jobs: list.filter((j) => j.is_send_resume).length,
         interview_jobs: iv,
-        interview_rate: list.length > 0 ? iv / list.length : 0,
+        interview_rate: list.length > 0 ? (iv * 100) / list.length : 0,
       };
     });
 
@@ -1843,12 +1857,12 @@ export class FakeTauriBackend {
         total_jobs: total,
         communicated_jobs: total,
         replied_jobs: replied,
-        reply_rate: total > 0 ? replied / total : 0,
+        reply_rate: total > 0 ? (replied * 100) / total : 0,
         resume_sent_jobs: sent,
         high_match_jobs: highMatch,
         analyzed_jobs: validAnalyses.length,
         interview_jobs: interviewJobs,
-        interview_rate: total > 0 ? interviewJobs / total : 0,
+        interview_rate: total > 0 ? (interviewJobs * 100) / total : 0,
       },
       previous_metrics: {
         total_jobs: 0,
@@ -1881,53 +1895,133 @@ export class FakeTauriBackend {
 
   private searchWorkspace(query: string, limit: number): WorkspaceSearchHit[] {
     if (!query) return [];
-    const tokens = query
-      .toLowerCase()
-      .split(/\s+/)
-      .filter(Boolean);
+    const tokens = Array.from(
+      new Set(
+        query
+          .toLowerCase()
+          .split(/\s+/)
+          .filter(Boolean),
+      ),
+    );
     if (tokens.length === 0) return [];
 
-    const matchesTokens = (text: string): boolean => {
-      const lower = text.toLowerCase();
-      return tokens.every((token) => lower.includes(token));
-    };
+    const SAME_FIELD_ALL_TOKENS_BONUS = 15;
+    const SNIPPET_MAX_CHARS = 120;
+    const SNIPPET_LEAD_CHARS = 40;
 
     const makeSnippet = (text: string): string => {
       const compact = text.replace(/\s+/g, " ").trim();
-      if (compact.length <= 90) return compact;
+      if (compact.length <= SNIPPET_MAX_CHARS) return compact;
       const lower = compact.toLowerCase();
-      const firstPos = lower.indexOf(tokens[0]);
-      if (firstPos < 0) return `${compact.slice(0, 88)}…`;
-      const start = Math.max(0, firstPos - 24);
-      const end = Math.min(compact.length, firstPos + tokens[0].length + 56);
+      let firstPos = -1;
+      for (const token of tokens) {
+        const pos = lower.indexOf(token);
+        if (pos >= 0 && (firstPos < 0 || pos < firstPos)) {
+          firstPos = pos;
+        }
+      }
+      if (firstPos < 0) return `${compact.slice(0, SNIPPET_MAX_CHARS - 1)}…`;
+      const bodyBudget = SNIPPET_MAX_CHARS - 2;
+      let start = Math.max(0, firstPos - SNIPPET_LEAD_CHARS);
+      let end = Math.min(compact.length, start + bodyBudget);
+      if (end === compact.length) {
+        start = Math.max(0, compact.length - bodyBudget);
+      }
+      if (start === 0) {
+        end = Math.min(compact.length, SNIPPET_MAX_CHARS - 1);
+      } else if (end === compact.length) {
+        start = Math.max(0, compact.length - (SNIPPET_MAX_CHARS - 1));
+      }
       const prefix = start > 0 ? "…" : "";
       const suffix = end < compact.length ? "…" : "";
       return `${prefix}${compact.slice(start, end)}${suffix}`;
     };
 
+    interface FieldCandidate {
+      field: WorkspaceSearchHit["match_field"];
+      baseScore: number;
+      score: number;
+      matchedCount: number;
+      text: string;
+    }
+
+    const evaluateField = (
+      field: WorkspaceSearchHit["match_field"],
+      baseScore: number,
+      entries: string[],
+      jobTokenHits: boolean[],
+    ): FieldCandidate | null => {
+      const fieldTokenHits = new Array<boolean>(tokens.length).fill(false);
+      let bestEntry: { count: number; text: string } | null = null;
+      for (const raw of entries) {
+        const trimmed = raw.trim();
+        if (!trimmed) continue;
+        const lower = trimmed.toLowerCase();
+        let entryHits = 0;
+        for (let i = 0; i < tokens.length; i += 1) {
+          if (lower.includes(tokens[i])) {
+            entryHits += 1;
+            fieldTokenHits[i] = true;
+            jobTokenHits[i] = true;
+          }
+        }
+        if (entryHits > 0 && (!bestEntry || entryHits > bestEntry.count)) {
+          bestEntry = { count: entryHits, text: trimmed };
+        }
+      }
+      if (!bestEntry) return null;
+      const matchedCount = fieldTokenHits.filter(Boolean).length;
+      const score =
+        baseScore + (matchedCount === tokens.length ? SAME_FIELD_ALL_TOKENS_BONUS : 0);
+      return {
+        field,
+        baseScore,
+        score,
+        matchedCount,
+        text: bestEntry.text,
+      };
+    };
+
     const hits: WorkspaceSearchHit[] = [];
 
     for (const job of this.state.jobs) {
-      const candidates: Array<{ field: WorkspaceSearchHit["match_field"]; text: string; score: number }> = [];
+      const jobTokenHits = new Array<boolean>(tokens.length).fill(false);
+      const candidates: FieldCandidate[] = [];
 
-      if (job.title && matchesTokens(job.title)) {
-        candidates.push({ field: "title", text: job.title, score: 100 });
+      const pushCandidate = (candidate: FieldCandidate | null) => {
+        if (candidate) candidates.push(candidate);
+      };
+
+      if (job.title) {
+        pushCandidate(evaluateField("title", 100, [job.title], jobTokenHits));
       }
-      if (job.company_name && matchesTokens(job.company_name)) {
-        candidates.push({ field: "company", text: job.company_name, score: 95 });
+      if (job.company_name) {
+        pushCandidate(evaluateField("company", 95, [job.company_name], jobTokenHits));
       }
-      if (job.notes && matchesTokens(job.notes)) {
-        candidates.push({ field: "notes", text: job.notes, score: 88 });
+      if (job.notes?.trim()) {
+        pushCandidate(evaluateField("notes", 85, [job.notes], jobTokenHits));
       }
-      const roundText = (job.interview_rounds ?? [])
-        .map((r) => [r.round_name, r.interviewer, r.scheduled_at, r.notes].filter(Boolean).join(" "))
-        .filter(Boolean)
-        .join(" | ");
-      if (roundText && matchesTokens(roundText)) {
-        candidates.push({ field: "round_notes", text: roundText, score: 84 });
+      const roundEntries = (job.interview_rounds ?? [])
+        .map((r) =>
+          [
+            r.round_name?.trim(),
+            r.interviewer?.trim() ? `面试官:${r.interviewer.trim()}` : "",
+            r.scheduled_at?.trim(),
+            r.notes?.trim(),
+          ]
+            .filter(Boolean)
+            .join(" · "),
+        )
+        .filter(Boolean);
+      if (roundEntries.length > 0) {
+        pushCandidate(evaluateField("round_notes", 82, roundEntries, jobTokenHits));
       }
       const offerText = job.offer_package
         ? [
+            job.offer_package.base_monthly_k != null
+              ? `${job.offer_package.base_monthly_k}K`
+              : "",
+            job.offer_package.months != null ? `${job.offer_package.months}薪` : "",
             job.offer_package.bonus_note,
             job.offer_package.equity_note,
             job.offer_package.sign_on_note,
@@ -1935,44 +2029,85 @@ export class FakeTauriBackend {
             job.offer_package.deadline,
           ]
             .filter(Boolean)
-            .join(" | ")
+            .join(" · ")
         : "";
-      if (offerText && matchesTokens(offerText)) {
-        candidates.push({ field: "offer", text: offerText, score: 82 });
+      if (offerText) {
+        pushCandidate(evaluateField("offer", 80, [offerText], jobTokenHits));
       }
 
-      const chatMessages = this.state.chatsByJob[job.id] ?? [];
-      const matchedChat = chatMessages.find((m) => matchesTokens(m.text));
-      if (matchedChat) {
-        candidates.push({ field: "chat", text: matchedChat.text, score: 80 });
-      } else if (job.latest_message && matchesTokens(job.latest_message)) {
-        candidates.push({ field: "chat", text: job.latest_message, score: 78 });
+      const chatMessages = [...(this.state.chatsByJob[job.id] ?? [])].sort(
+        (left, right) => right.time - left.time || right.mid - left.mid,
+      );
+      const chatEntries = chatMessages.map((m) => m.text).filter((t) => t.trim().length > 0);
+      if (chatEntries.length === 0 && job.latest_message?.trim()) {
+        chatEntries.push(job.latest_message);
       }
-
-      const jdText = this.state.jobDescriptions[job.id]?.clean_text || job.detail || "";
-      if (jdText && matchesTokens(jdText)) {
-        candidates.push({ field: "jd", text: jdText, score: 72 });
+      if (chatEntries.length > 0) {
+        pushCandidate(evaluateField("chat", 75, chatEntries, jobTokenHits));
       }
 
       const analysis = this.state.analyses[job.id];
       if (analysis) {
-        const analysisText = [
-          analysis.fit_summary,
-          ...analysis.strengths,
-          ...analysis.risks,
-          ...analysis.likely_questions.map((q) => `${q.question} ${q.answer_outline}`),
-          analysis.prep_pack?.salary_anchor ?? "",
-          ...(analysis.prep_pack?.next_round_focus ?? []),
-        ]
-          .filter(Boolean)
-          .join(" | ");
-        if (analysisText && matchesTokens(analysisText)) {
-          candidates.push({ field: "analysis", text: analysisText, score: 70 });
+        const analysisParts: string[] = [];
+        if (!analysis.parse_error) {
+          if (analysis.fit_summary?.trim()) analysisParts.push(analysis.fit_summary.trim());
+          for (const item of analysis.strengths ?? []) {
+            if (item.trim()) analysisParts.push(item.trim());
+          }
+          for (const item of analysis.risks ?? []) {
+            if (item.trim()) analysisParts.push(item.trim());
+          }
+          for (const q of analysis.likely_questions ?? []) {
+            const combined = `${q.question} ${q.answer_outline}`.trim();
+            if (combined) analysisParts.push(combined);
+          }
+        }
+        if (analysis.prep_pack) {
+          if (analysis.prep_pack.target_round?.trim()) {
+            analysisParts.push(`冲刺轮次:${analysis.prep_pack.target_round.trim()}`);
+          }
+          if (analysis.prep_pack.salary_anchor?.trim()) {
+            analysisParts.push(`谈薪锚点:${analysis.prep_pack.salary_anchor.trim()}`);
+          }
+          for (const focus of analysis.prep_pack.next_round_focus ?? []) {
+            if (focus.trim()) analysisParts.push(focus.trim());
+          }
+          for (const q of analysis.prep_pack.interviewer_questions ?? []) {
+            if (q.trim()) analysisParts.push(q.trim());
+          }
+          for (const pitch of analysis.prep_pack.star_pitches ?? []) {
+            const p = [pitch.topic?.trim(), pitch.pitch_2min?.trim()]
+              .filter(Boolean)
+              .join(" · ");
+            if (p) analysisParts.push(p);
+          }
+          for (const diff of analysis.prep_pack.resume_tailor_diffs ?? []) {
+            const d = [diff.section?.trim(), diff.after?.trim(), diff.rationale?.trim()]
+              .filter(Boolean)
+              .join(" · ");
+            if (d) analysisParts.push(d);
+          }
+        }
+        if (analysisParts.length > 1) {
+          analysisParts.push(analysisParts.join(" · "));
+        }
+        if (analysisParts.length > 0) {
+          pushCandidate(evaluateField("analysis", 65, analysisParts, jobTokenHits));
         }
       }
 
-      if (candidates.length === 0) continue;
-      candidates.sort((a, b) => b.score - a.score);
+      const jdText = this.state.jobDescriptions[job.id]?.clean_text || job.detail || "";
+      if (jdText.trim()) {
+        pushCandidate(evaluateField("jd", 60, [jdText], jobTokenHits));
+      }
+
+      if (!jobTokenHits.every(Boolean) || candidates.length === 0) continue;
+      candidates.sort(
+        (a, b) =>
+          b.score - a.score ||
+          b.matchedCount - a.matchedCount ||
+          b.baseScore - a.baseScore,
+      );
       const best = candidates[0];
       const platform =
         job.platform ||

@@ -134,6 +134,8 @@ const LLM_TASK_KIND_MAP: Record<string, string> = {
   parse_resume: "简历解析",
   resume: "简历解析",
   resume_bootstrap: "方案生成",
+  preview_greet: "试跑开场白",
+  preview_reply: "试跑回复",
   connection_test: "连通测试",
   other: "其他",
 };
