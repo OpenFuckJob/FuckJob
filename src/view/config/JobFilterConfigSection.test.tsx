@@ -13,6 +13,7 @@ vi.mock("@tauri-apps/plugin-process", async () => (await import("@/test/fakeTaur
 import App from "@/App";
 import { ConfigPage } from "./index";
 import { JobFilterConfigSection } from "./JobFilterConfigSection";
+import { ResumeConfigSection } from "./ResumeConfigSection";
 import {
   bindFakeTauriBackend,
   createDefaultAppConfig,
@@ -176,6 +177,7 @@ function StatefulFilterHarness({
         removeRule={removeRule}
       />
       <pre data-testid="filter-state">{JSON.stringify(config.job_filter_config)}</pre>
+      <pre data-testid="platform-filter-state">{JSON.stringify(config.platform_filter_config)}</pre>
     </Form>
   );
 }
@@ -567,5 +569,57 @@ describe("JobFilterConfigSection & Multi-Profile Filter Lifecycle", () => {
     expect(backend.state.config.job_profiles?.[0].job_filter_config.query).toBe(
       "Rust 系统研发",
     );
+  });
+
+  it("exposes Liepin active/headhunter filters, 51job issuedate, and 51job resume name cleanly", async () => {
+    setupBackend();
+    render(<StatefulFilterHarness />);
+
+    fireEvent.click(screen.getByText("平台专属与 AI"));
+    expect(screen.getByText("猎聘专属筛选")).toBeInTheDocument();
+
+    // Enable Liepin recruiter activity filter -> reveals threshold scale and updates config
+    const liepinActiveSwitch = screen.getByRole("switch", { name: "猎聘招聘者活跃度" });
+    expect(liepinActiveSwitch).not.toBeChecked();
+    fireEvent.click(liepinActiveSwitch);
+    expect(liepinActiveSwitch).toBeChecked();
+
+    // Toggle Liepin headhunter filter
+    const liepinHeadhunterSwitch = screen.getByRole("switch", { name: "猎聘过滤猎头岗位" });
+    fireEvent.click(liepinHeadhunterSwitch);
+    expect(liepinHeadhunterSwitch).toBeChecked();
+
+    // Change 51job issuedate ("发布时间") to 近 1 周 ("2")
+    const issuedateSelect = screen.getByRole("combobox", { name: "发布时间" });
+    fireEvent.mouseDown(issuedateSelect);
+    fireEvent.click(await screen.findByText("近 1 周"));
+
+    await waitFor(() => {
+      const pf = JSON.parse(
+        screen.getByTestId("platform-filter-state").textContent ?? "{}",
+      ) as PlatformFilterConfig;
+      expect(pf.liepin.active_filter_enabled).toBe(true);
+      expect(pf.liepin.active_threshold).toBe("this_week");
+      expect(pf.liepin.exclude_headhunter_jobs).toBe(true);
+      expect(pf.job51?.issuedate).toBe("2");
+    });
+
+    // Verify ResumeConfigSection exposes 前程无忧简历名 (job51_resume_name)
+    const onResumeChange = vi.fn();
+    render(
+      <Form>
+        <ResumeConfigSection
+          config={createDefaultAppConfig().resume_config}
+          llmActive={false}
+          llmConfigured={false}
+          onOpenLlmConfig={vi.fn()}
+          onSelectResumePdf={vi.fn().mockResolvedValue(undefined)}
+          onChange={onResumeChange}
+        />
+      </Form>,
+    );
+    const job51ResumeInput = screen.getByLabelText("前程无忧简历名");
+    fireEvent.change(job51ResumeInput, { target: { value: "Rust主简历" } });
+    expect(onResumeChange).toHaveBeenCalledWith({ job51_resume_name: "Rust主简历" });
   });
 });

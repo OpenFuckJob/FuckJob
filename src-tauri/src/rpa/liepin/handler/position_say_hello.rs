@@ -181,7 +181,12 @@ pub async fn position_say_hello_on_page(
         logger::info(format!("正在打开猎聘职位搜索页: {}", search_url))?;
         browser::navigate_with_retry(page, &search_url, 2)?;
         sleep_random_ms(1200, 2000);
+        if liepin_login_redirect_present(page) {
+            let _ = browser::retain_task_tab(page);
+            return Err(report_liepin_auth_expired("猎聘搜索页跳转至登录入口"));
+        }
         if liepin_security_challenge_present(page)? {
+            let _ = browser::retain_task_tab(page);
             return Err(report_liepin_security_challenge());
         }
         apply_liepin_filters_for(page, &config, *active_city)?;
@@ -211,7 +216,12 @@ pub async fn position_say_hello_on_page(
                 }
                 return Ok(());
             }
+            if liepin_login_redirect_present(page) {
+                let _ = browser::retain_task_tab(page);
+                return Err(report_liepin_auth_expired("猎聘列表页跳转至登录入口"));
+            }
             if liepin_security_challenge_present(page)? {
+                let _ = browser::retain_task_tab(page);
                 return Err(report_liepin_security_challenge());
             }
 
@@ -275,6 +285,59 @@ pub async fn position_say_hello_on_page(
                 found_new_job = true;
 
                 let profile_id = config.active_job_profile.as_ref().map(|p| p.id.as_str());
+                if config.platform_filter_config.liepin.exclude_headhunter_jobs
+                    && is_liepin_headhunter_job(
+                        &job.detail_url,
+                        &job.title,
+                        &job.company_name,
+                        &job.detail,
+                    )
+                {
+                    stats.skipped_headhunter += 1;
+                    crate::task::update_current_task_progress(|progress| {
+                        progress.skip_headhunter += 1;
+                    });
+                    logger::info(format!(
+                        "猎聘检测到猎头岗位，已按配置跳过：{} - {}",
+                        job.title, job.company_name
+                    ))?;
+                    record_decision_audit(
+                        AuditJobRef::from_rpa_job(&job, &db_id, profile_id),
+                        "skipped",
+                        "headhunter",
+                        "检测到猎头岗位，已按配置跳过",
+                        Some("exclude_headhunter_jobs".to_string()),
+                        None,
+                    );
+                    processed_job_ids.insert(db_id.clone());
+                    let _ = crate::dao::processed_job_dao::record(&db_id);
+                    continue;
+                }
+                if let Some(reason) = crate::rpa::boss::handler::evaluate_recruiter_active_skip_reason(
+                    &job.recruiter_active_time,
+                    config.platform_filter_config.liepin.active_filter_enabled,
+                    config.platform_filter_config.liepin.active_threshold,
+                ) {
+                    stats.skipped_inactive += 1;
+                    crate::task::update_current_task_progress(|progress| {
+                        progress.skip_inactive += 1;
+                    });
+                    logger::info(format!(
+                        "猎聘招聘者活跃度不满足要求，跳过 {}：{}",
+                        job.title, reason
+                    ))?;
+                    record_decision_audit(
+                        AuditJobRef::from_rpa_job(&job, &db_id, profile_id),
+                        "skipped",
+                        "inactive",
+                        reason,
+                        None,
+                        None,
+                    );
+                    processed_job_ids.insert(db_id.clone());
+                    let _ = crate::dao::processed_job_dao::record(&db_id);
+                    continue;
+                }
                 let pre_decision = verify::pre_filter_decision_with_global(
                     &job.title,
                     &job.company_name,
@@ -443,6 +506,9 @@ pub async fn position_say_hello_on_page(
                             );
                             return Err(anyhow::anyhow!(message));
                         }
+                        if crate::rpa::run_flow::is_auth_expired_error(&error.to_string()) {
+                            return Err(error);
+                        }
                         if error.to_string().contains("猎聘安全验证") {
                             return Err(report_liepin_security_challenge());
                         }
@@ -517,6 +583,56 @@ fn report_liepin_security_challenge() -> anyhow::Error {
     anyhow::anyhow!(MESSAGE)
 }
 
+fn report_liepin_auth_expired(detail: &str) -> anyhow::Error {
+    let message = format!(
+        "猎聘登录态已失效（{detail}），已停止本轮并保留页面；请重新登录后手动恢复任务"
+    );
+    let _ = logger::warning(&message);
+    anyhow::anyhow!(message)
+}
+
+fn is_liepin_login_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.contains("/simple-login")
+        || lower.contains("/passport")
+        || lower.contains("/account/login")
+}
+
+fn liepin_login_redirect_present(page: &Page) -> bool {
+    page.url()
+        .ok()
+        .is_some_and(|url| is_liepin_login_url(&url))
+}
+
+fn is_liepin_headhunter_job(
+    detail_url: &str,
+    title: &str,
+    company_name: &str,
+    card_text: &str,
+) -> bool {
+    let url_is_headhunter = tauri::Url::parse(detail_url)
+        .ok()
+        .is_some_and(|parsed| parsed.path().starts_with("/a/") || parsed.path().contains("/a/"))
+        || detail_url.trim().starts_with("/a/");
+    if url_is_headhunter {
+        return true;
+    }
+    if company_name.contains("猎头") {
+        return true;
+    }
+    // Check card metadata outside the job title so direct employer titles like
+    // "猎头系统开发工程师" on `/job/` URLs are not misclassified.
+    let trimmed_title = title.trim();
+    let card_without_title = if !trimmed_title.is_empty() {
+        card_text
+            .strip_prefix(trimmed_title)
+            .unwrap_or(card_text)
+    } else {
+        card_text
+    };
+    card_without_title.contains("猎头")
+}
+
 /// 把预算判定翻译成本轮的结束语。预算还够时返回 None。
 ///
 /// 提前结束不是故障，文案必须说清楚「下一轮还会继续」，否则用户会以为投递挂了
@@ -555,6 +671,10 @@ struct RoundStats {
     /// 本地库已有记录，之前沟通过
     skipped_processed: u32,
     skipped_seen_this_round: u32,
+    /// 招聘者活跃度过低或无法识别
+    skipped_inactive: u32,
+    /// 猎聘猎头岗位过滤跳过
+    skipped_headhunter: u32,
     /// 确定性规则未通过
     skipped_rule: u32,
     /// AI 语义复核未通过或失败
@@ -571,12 +691,14 @@ struct RoundStats {
 impl RoundStats {
     fn summary(&self) -> String {
         format!(
-            "猎聘本页 {} 条岗位：打招呼成功 {} 条，失败 {} 条；已沟通跳过 {} 条，本轮已检查跳过 {} 条，规则过滤跳过 {} 条，AI 复核跳过 {} 条，职责读取失败跳过 {} 条，拟人化跳过 {} 条，发送闸门拦下 {} 条",
+            "猎聘本页 {} 条岗位：打招呼成功 {} 条，失败 {} 条；已沟通跳过 {} 条，本轮已检查跳过 {} 条，活跃度跳过 {} 条，猎头岗位跳过 {} 条，规则过滤跳过 {} 条，AI 复核跳过 {} 条，职责读取失败跳过 {} 条，拟人化跳过 {} 条，发送闸门拦下 {} 条",
             self.scanned,
             self.greeted,
             self.greet_failed,
             self.skipped_processed,
             self.skipped_seen_this_round,
+            self.skipped_inactive,
+            self.skipped_headhunter,
             self.skipped_rule,
             self.skipped_ai,
             self.skipped_detail,
@@ -1057,6 +1179,11 @@ async fn greet_job(
         async {
             browser::navigate_with_retry(page, &job.detail_url, 2)?;
             sleep_random_ms(1200, 2000);
+            if liepin_login_redirect_present(page) {
+                let _ = browser::retain_task_tab(page);
+                retain_for_challenge = true;
+                return Err(report_liepin_auth_expired("猎聘详情页跳转至登录入口"));
+            }
             if liepin_security_challenge_present(page)? {
                 let _ = browser::retain_task_tab(page);
                 retain_for_challenge = true;
@@ -1184,7 +1311,16 @@ async fn greet_job(
                         logger::info("猎聘已点击投简历入口，继续发送招呼消息")?;
                     }
                     sleep_random_ms(800, 1200);
-                    send_resources(page, resources)?;
+                    if let Err(error) = send_resources(page, resources) {
+                        let err_text = error.to_string();
+                        if crate::rpa::run_flow::is_auth_expired_error(&err_text)
+                            || err_text.contains("猎聘安全验证")
+                        {
+                            let _ = browser::retain_task_tab(page);
+                            retain_for_challenge = true;
+                        }
+                        return Err(error);
+                    }
                     let resume_sent = confirm_resume_delivery(page)?;
                     if !resume_sent {
                         logger::warning("猎聘消息已发送，但尚未确认简历投递，保留简历未投递状态")?;
@@ -1603,6 +1739,11 @@ fn send_text_resource(page: &Page, text: &str) -> Result<(), anyhow::Error> {
         ));
     }
 
+    if let Some(kind) = classify_liepin_blocked_modal(reason) {
+        let _ = browser::retain_task_tab(page);
+        return Err(format_liepin_blocked_modal_error(kind, reason));
+    }
+
     if !success {
         return Err(anyhow::anyhow!("消息发送失败：{}", reason));
     }
@@ -1673,6 +1814,69 @@ fn build_send_text_script(text: &str) -> String {
         "#
     ));
     script
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LiepinBlockedModalKind {
+    AuthExpired,
+    SecurityVerification,
+}
+
+fn classify_liepin_blocked_modal(reason: &str) -> Option<LiepinBlockedModalKind> {
+    let modal_text = reason.strip_prefix("blocked-modal:")?.trim();
+    let lower = modal_text.to_ascii_lowercase();
+    const VERIFY_PRIORITY_HINTS: &[&str] = &[
+        "安全验证",
+        "滑块",
+        "滑动验证",
+        "人机验证",
+        "访问异常",
+        "账号异常",
+        "账号风险",
+        "风险提示",
+        "风控",
+        "captcha",
+    ];
+    const AUTH_HINTS: &[&str] = &[
+        "登录",
+        "扫码",
+        "手机号",
+        "密码",
+        "登录已失效",
+        "重新登录",
+        "账号登录",
+    ];
+    if VERIFY_PRIORITY_HINTS
+        .iter()
+        .any(|hint| modal_text.contains(hint) || lower.contains(hint))
+    {
+        return Some(LiepinBlockedModalKind::SecurityVerification);
+    }
+    if AUTH_HINTS.iter().any(|hint| modal_text.contains(hint)) {
+        return Some(LiepinBlockedModalKind::AuthExpired);
+    }
+    Some(LiepinBlockedModalKind::SecurityVerification)
+}
+
+fn format_liepin_blocked_modal_error(
+    kind: LiepinBlockedModalKind,
+    reason: &str,
+) -> anyhow::Error {
+    let snippet: String = reason
+        .strip_prefix("blocked-modal:")
+        .unwrap_or(reason)
+        .trim()
+        .chars()
+        .take(160)
+        .collect();
+    match kind {
+        LiepinBlockedModalKind::AuthExpired => anyhow::anyhow!(
+            "猎聘登录态已失效，发送消息被登录弹窗拦截（{snippet}），已保留页面等待重新登录"
+        ),
+        LiepinBlockedModalKind::SecurityVerification => anyhow::anyhow!(
+            "猎聘安全验证弹窗拦截（{snippet}），已保留页面；请完成验证或重新登录后手动恢复任务"
+        ),
+    }
 }
 
 pub(crate) fn is_liepin_daily_cap_text(text: &str) -> bool {
@@ -2364,6 +2568,8 @@ mod tests {
             scanned: 42,
             skipped_processed: 28,
             skipped_seen_this_round: 3,
+            skipped_inactive: 2,
+            skipped_headhunter: 1,
             skipped_rule: 8,
             skipped_ai: 3,
             skipped_detail: 2,
@@ -2380,6 +2586,8 @@ mod tests {
         assert!(summary.contains("失败 1 条"));
         assert!(summary.contains("已沟通跳过 28 条"));
         assert!(summary.contains("本轮已检查跳过 3 条"));
+        assert!(summary.contains("活跃度跳过 2 条"));
+        assert!(summary.contains("猎头岗位跳过 1 条"));
         assert!(summary.contains("规则过滤跳过 8 条"));
         assert!(summary.contains("AI 复核跳过 3 条"));
         assert!(summary.contains("职责读取失败跳过 2 条"));
@@ -2484,5 +2692,87 @@ mod tests {
         let url = build_job_search_url_for(&config, "Rust 开发", Some(101280600));
         assert!(url.contains("key=Rust"));
         assert!(url.contains("dq=050090"));
+    }
+
+    #[test]
+    fn liepin_blocked_modal_classifies_auth_and_verification_for_auth_pause() {
+        assert_eq!(
+            classify_liepin_blocked_modal("blocked-modal:请使用猎聘App扫码登录"),
+            Some(LiepinBlockedModalKind::AuthExpired)
+        );
+        assert_eq!(
+            classify_liepin_blocked_modal("blocked-modal:手机号验证码登录"),
+            Some(LiepinBlockedModalKind::AuthExpired)
+        );
+        assert_eq!(
+            classify_liepin_blocked_modal("blocked-modal:安全验证 请拖动滑块完成验证"),
+            Some(LiepinBlockedModalKind::SecurityVerification)
+        );
+        assert_eq!(
+            classify_liepin_blocked_modal("blocked-modal:账号存在异常风险，请完成验证"),
+            Some(LiepinBlockedModalKind::SecurityVerification)
+        );
+        assert_eq!(classify_liepin_blocked_modal("send-button-missing"), None);
+
+        let auth_err = format_liepin_blocked_modal_error(
+            LiepinBlockedModalKind::AuthExpired,
+            "blocked-modal:请扫码登录",
+        );
+        let verify_err = format_liepin_blocked_modal_error(
+            LiepinBlockedModalKind::SecurityVerification,
+            "blocked-modal:安全验证",
+        );
+        assert!(crate::rpa::run_flow::is_auth_expired_error(
+            &auth_err.to_string()
+        ));
+        assert!(crate::rpa::run_flow::is_auth_expired_error(
+            &verify_err.to_string()
+        ));
+    }
+
+    #[test]
+    fn liepin_headhunter_detection_matches_a_urls_and_card_markers_without_title_false_positives() {
+        assert!(is_liepin_headhunter_job(
+            "https://www.liepin.com/a/54321098.shtml",
+            "Rust 后端架构师",
+            "某知名互联网公司",
+            "Rust 后端架构师 【 上海 】 40-60k 某知名互联网公司 张女士·顾问 2天前在线",
+        ));
+        assert!(is_liepin_headhunter_job(
+            "https://www.liepin.com/job/1979771045.shtml",
+            "Rust 后端架构师",
+            "某科技公司",
+            "Rust 后端架构师 【 上海 】 40-60k 某科技公司 张女士·资深猎头顾问 刚刚在线",
+        ));
+        assert!(!is_liepin_headhunter_job(
+            "https://www.liepin.com/job/1979771045.shtml",
+            "大模型应用工程师",
+            "皓元医药",
+            "大模型应用工程师 【 上海-浦东新区 】 15-30k 皓元医药 张女士·HRBP经理 2天前在线",
+        ));
+        // Direct employer hiring for a system mentioning "猎头" in title should not be misclassified.
+        assert!(!is_liepin_headhunter_job(
+            "https://www.liepin.com/job/1979771045.shtml",
+            "猎头业务系统后端工程师",
+            "星辰科技",
+            "猎头业务系统后端工程师 【 北京 】 25-40k 星辰科技 李先生·技术总监 当前在线",
+        ));
+    }
+
+    #[test]
+    fn liepin_security_challenge_retains_search_page_tab() {
+        let source = include_str!("position_say_hello.rs");
+        let start = source.find("pub async fn position_say_hello_on_page").unwrap();
+        let end = source[start..].find("fn report_liepin_security_challenge").unwrap() + start;
+        let body = &source[start..end];
+        let challenge_checks: Vec<_> = body.match_indices("liepin_security_challenge_present(page)").collect();
+        assert!(challenge_checks.len() >= 2);
+        for (idx, _) in challenge_checks {
+            let window = &body[idx..(idx + 220).min(body.len())];
+            assert!(
+                window.contains("retain_task_tab(page)"),
+                "security challenge check must retain tab before returning: {window}"
+            );
+        }
     }
 }

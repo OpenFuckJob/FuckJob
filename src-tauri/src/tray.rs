@@ -236,7 +236,7 @@ fn format_tray_texts(
 /// 刷新系统托盘状态菜单、悬浮提示及 macOS 菜单栏摘要标题。
 pub fn refresh_tray_status(app_handle: &AppHandle) {
     let overview = crate::task::JOB_TASK_MANAGER.overview();
-    let jobs = crate::dao::job_detail_dao::try_list();
+    let jobs = crate::dao::job_detail_dao::try_list_shared();
     let today = Local::now().format("%Y-%m-%d").to_string();
     let boss_greets =
         crate::dao::job_detail_dao::count_jobs_on_date_for_platform(&jobs, "boss", &today);
@@ -256,9 +256,8 @@ pub fn refresh_tray_status(app_handle: &AppHandle) {
         .map(|cfg| cfg.periodic_delivery_config.max_greets_per_day)
         .unwrap_or(crate::config::DEFAULT_MAX_GREETS_PER_DAY);
 
-    let unread_total: u32 = crate::dao::sync_state_dao::list_signals()
-        .values()
-        .fold(0u32, |acc, sig| acc.saturating_add(sig.unread_count));
+    let unread_total: u32 = crate::dao::sync_state_dao::total_unread_count()
+        .min(u32::MAX as usize) as u32;
 
     let (status_line, macos_title) = format_tray_texts(
         overview.running_count,
@@ -384,5 +383,45 @@ mod tests {
         let (status, title) = format_tray_texts(1, 0, 12, 1, 40, 4);
         assert_eq!(status, "运行中 · 今日已投 12/40 · 4 未读");
         assert_eq!(title, "12/40 · 4 未读");
+    }
+
+    #[test]
+    fn tray_unread_matches_canonical_sync_state_after_unmatched_chats_and_clear() {
+        use crate::dao::sync_state_dao::{
+            clear_unread_for_job_in, total_unread_count_from, PlatformSyncMeta, SyncStateFile,
+            SyncedJobSignal,
+        };
+
+        let mut state = SyncStateFile::default();
+        state.platforms.insert(
+            "boss".into(),
+            PlatformSyncMeta {
+                platform: "boss".into(),
+                last_unread_total: 3,
+                ..Default::default()
+            },
+        );
+        state.signals.insert(
+            "boss:1".into(),
+            SyncedJobSignal {
+                job_id: "boss:1".into(),
+                platform: "boss".into(),
+                unread_count: 1,
+                ..Default::default()
+            },
+        );
+
+        let before = total_unread_count_from(&state) as u32;
+        assert_eq!(before, 3);
+        let (status_before, title_before) = format_tray_texts(0, 0, 0, 0, 40, before);
+        assert_eq!(status_before, "OfferFlow · 空闲 · 3 未读");
+        assert_eq!(title_before, "3 未读");
+
+        assert!(clear_unread_for_job_in(&mut state, "boss:1"));
+        let after = total_unread_count_from(&state) as u32;
+        assert_eq!(after, 2);
+        let (status_after, title_after) = format_tray_texts(0, 0, 0, 0, 40, after);
+        assert_eq!(status_after, "OfferFlow · 空闲 · 2 未读");
+        assert_eq!(title_after, "2 未读");
     }
 }

@@ -47,6 +47,16 @@ pub fn validate(filters: &Job51FilterConfig) -> Result<()> {
             bail!("51job {label}包含无效选项，请重新选择");
         }
     }
+    if let Some(issuedate) = filters
+        .issuedate
+        .as_deref()
+        .map(str::trim)
+        .filter(|code| !code.is_empty())
+    {
+        if !matches!(issuedate, "0" | "1" | "2" | "3" | "4" | "5" | "9") {
+            bail!("51job 发布时间包含无效选项，请重新选择");
+        }
+    }
     Ok(())
 }
 
@@ -82,6 +92,14 @@ pub fn search_url(config: &AppRuntimeConfig, query: &str) -> Result<String> {
                 pairs.append_pair(key, &codes.join(","));
             }
         }
+        if let Some(issuedate) = filters
+            .issuedate
+            .as_deref()
+            .map(str::trim)
+            .filter(|code| !code.is_empty())
+        {
+            pairs.append_pair("issuedate", issuedate);
+        }
     }
     Ok(url.to_string())
 }
@@ -99,6 +117,7 @@ mod tests {
             salary: vec!["201".into(), "07".into()],
             functions: vec!["0121".into()],
             company_size: vec!["02".into()],
+            issuedate: Some("2".into()),
         };
         let url = tauri::Url::parse(&search_url(&config, "Java 开发").unwrap()).unwrap();
         let params: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
@@ -106,7 +125,31 @@ mod tests {
         assert_eq!(params["salary"], "201,07");
         assert_eq!(params["function"], "0121");
         assert_eq!(params["companySize"], "02");
+        assert_eq!(params["issuedate"], "2");
         assert_eq!(params["keyword"], "Java 开发");
+    }
+    #[test]
+    fn issuedate_is_omitted_when_none_or_blank_and_validated_when_present() {
+        let mut config = default_app_config();
+        config.platform_filter_config.job51.issuedate = None;
+        let url = tauri::Url::parse(&search_url(&config, "Rust").unwrap()).unwrap();
+        let params: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert!(!params.contains_key("issuedate"));
+
+        config.platform_filter_config.job51.issuedate = Some("   ".into());
+        let url = tauri::Url::parse(&search_url(&config, "Rust").unwrap()).unwrap();
+        let params: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert!(!params.contains_key("issuedate"));
+
+        for valid in ["0", "1", "2", "3", "4", "5", "9"] {
+            config.platform_filter_config.job51.issuedate = Some(format!(" {valid} "));
+            let url = tauri::Url::parse(&search_url(&config, "Rust").unwrap()).unwrap();
+            let params: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+            assert_eq!(params["issuedate"], valid);
+        }
+
+        config.platform_filter_config.job51.issuedate = Some("invalid".into());
+        assert!(validate(&config.platform_filter_config.job51).is_err());
     }
     #[test]
     fn rejects_invalid_codes_and_more_than_five_functions() {

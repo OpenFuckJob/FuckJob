@@ -6,20 +6,23 @@ use rust_drission::utils::sleep_random_ms;
 use serde_json::Value;
 
 pub async fn login() -> Result<String, anyhow::Error> {
-    browser::with_browser(|page| {
+    browser::with_new_tab(|page| {
         Box::pin(async move {
             page.get(LIEPIN_LOGIN_PAGE_URL)?;
             sleep_random_ms(800, 1200);
             show_qr_login(page)?;
             sleep_random_ms(500, 900);
             wait_for_qr(page)?;
-            qr_base64(page)
+            let encoded = qr_base64(page)?;
+            // 保留二维码登录页供用户扫码完成认证，不随任务标签关闭。
+            let _ = browser::retain_task_tab(page);
+            Ok(encoded)
         })
     })
     .await
 }
 
-fn show_qr_login(page: &rust_drission::ChromiumPage) -> Result<(), anyhow::Error> {
+fn show_qr_login(page: &rust_drission::Page) -> Result<(), anyhow::Error> {
     let value = page
         .run_js_await(build_show_qr_login_script())
         .context("浏览器执行猎聘二维码入口点击脚本失败")?;
@@ -66,7 +69,7 @@ fn build_show_qr_login_script() -> &'static str {
     "#
 }
 
-fn wait_for_qr(page: &rust_drission::ChromiumPage) -> Result<(), anyhow::Error> {
+fn wait_for_qr(page: &rust_drission::Page) -> Result<(), anyhow::Error> {
     for selector in [
         "img[src*='qr']:not([src*='qrcode-btn'])",
         "img[src*='qrcode']:not([src*='qrcode-btn'])",
@@ -85,7 +88,7 @@ fn wait_for_qr(page: &rust_drission::ChromiumPage) -> Result<(), anyhow::Error> 
     Err(anyhow!("未找到猎聘登录二维码"))
 }
 
-fn qr_base64(page: &rust_drission::ChromiumPage) -> Result<String, anyhow::Error> {
+fn qr_base64(page: &rust_drission::Page) -> Result<String, anyhow::Error> {
     let data_url = page
         .run_js_await(build_qr_base64_script())
         .context("浏览器执行猎聘二维码导出脚本失败")?;

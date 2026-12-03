@@ -420,7 +420,7 @@ export function LlmConfigPanel({
           "success",
           "短连接测试成功",
           (
-            <Space direction="vertical" size={8}>
+            <Space orientation="vertical" size={8}>
               <Typography.Text>
                 模型：<Typography.Text strong>{result.data.model}</Typography.Text>
               </Typography.Text>
@@ -481,7 +481,7 @@ export function LlmConfigPanel({
 
   const removePrimaryConfig = () => {
     const fallbackCount = chain.length;
-    Modal.confirm({
+    modal.confirm({
       title: "移除模型配置？",
       width: 520,
       content: fallbackCount > 0
@@ -505,7 +505,7 @@ export function LlmConfigPanel({
   const removeFallback = (index: number) => {
     const entry = chain[index];
     if (!entry) return;
-    Modal.confirm({
+    modal.confirm({
       title: `删除「${fallbackTitle(entry, index)}」？`,
       content: "该服务会从列表中移除，已保存的 API Key 仍保留。",
       okText: "删除",
@@ -526,11 +526,11 @@ export function LlmConfigPanel({
   const promoteFallback = (index: number) => {
     const entry = chain[index];
     if (!entry || !config) return;
-    Modal.confirm({
+    modal.confirm({
       title: `将「${fallbackTitle(entry, index)}」设为主用服务？`,
       width: 520,
       content: (
-        <Space direction="vertical" size="small">
+        <Space orientation="vertical" size="small">
           <Typography.Text>它会移到第 1 位成为主用服务，当前的主用服务降级为备用 {index + 1}。</Typography.Text>
           <Typography.Text>
             两个服务已保存的 API Key 会跟随各自的服务一起对调，不需要重新填写。

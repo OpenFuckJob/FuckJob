@@ -5,14 +5,17 @@ use crate::{
     auto_analysis, browser,
     config::{AnalysisTrigger, AppRuntimeConfig},
     dao::{
-        company_history_dao, job_detail_dao, manual_review_dao,
+        company_history_dao::{self, CompanyGuardBlock},
+        job_detail_dao, manual_review_dao,
         model::{JobDetail, ManualReviewReason},
+        processed_job_dao,
+        sync_state_dao::{self, PlatformSyncMeta, SyncedJobSignal},
     },
     error::AppError,
     llm::JobSemanticMatch,
     logger,
     rpa::{
-        common::{record_decision_audit, AuditJobRef, RpaJob},
+        common::{record_decision_audit, AuditJobRef, LoginPreflightVerdict, RpaJob},
         human_pace::GreetPacer,
         run_flow::{current_job_task_id, is_job_task_stop_requested, PLATFORM_DAILY_CAP_PREFIX},
         schedule::{BudgetVerdict, RoundBudget},
@@ -33,6 +36,20 @@ use std::{
 const HOME: &str = "https://we.51job.com/pc/my/myjob";
 const LOGIN: &str =
     "https://login.51job.com/login.php?lang=c&url=https%3A%2F%2Fwe.51job.com%2Fpc%2Fmy%2Fmyjob";
+const PLATFORM: &str = "51job";
+
+pub(crate) fn processed_job_key(platform_job_id: &str) -> String {
+    format!("{PLATFORM}:{}", platform_job_id.trim())
+}
+
+fn persist_processed_job(processed_job_ids: &mut HashSet<String>, key: &str, dry_run: bool) {
+    processed_job_ids.insert(key.to_string());
+    if !dry_run {
+        if let Err(error) = processed_job_dao::record(key) {
+            let _ = logger::warning(format!("51job 持久化已处理岗位标识失败：{error}"));
+        }
+    }
+}
 
 static ACCEPTANCE_JOB_IDS: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
 
@@ -562,28 +579,52 @@ pub async fn resolve_slider(page: &Page) -> Result<bool> {
     wait_for_manual_slider(page, &mut recovery).await
 }
 
-pub async fn login_check() -> Result<Value> {
-    browser::with_task_browser(|_,page| Box::pin(async move {
-        page.get(HOME)?;
-        for _ in 0..30 {
-            let value=js(page,"({ login: location.hostname==='login.51job.com' || /扫码登录|验证码登录/.test(text51(document.body)), user: Array.from(document.querySelectorAll('a[href]')).some(e=> /\\/pc\\/my\\/myjob/.test(e.href) && !/登录|注册/.test(text51(e)) && text51(e).length>0) })")?;
-            if value["login"]==true { return Ok(json!({"success":false})); }
-            if value["user"]==true { return Ok(json!({"success":true})); }
-            tokio::time::sleep(Duration::from_millis(300)).await;
+pub(crate) async fn preflight_login_on_page(page: &Page) -> Result<LoginPreflightVerdict> {
+    browser::navigate_with_retry(page, HOME, 2)?;
+    for _ in 0..25 {
+        if is_job_task_stop_requested() {
+            return Ok(LoginPreflightVerdict::Unknown("任务已停止".to_string()));
         }
-        bail!("51job 登录状态未确认，请检查浏览器登录页")
-    })).await
+        let value = js(
+            page,
+            "({ login: location.hostname==='login.51job.com' || /扫码登录|验证码登录/.test(text51(document.body)), user: Array.from(document.querySelectorAll('a[href]')).some(e=> /\\/pc\\/my\\/myjob/.test(e.href) && !/登录|注册/.test(text51(e)) && text51(e).length>0) })",
+        )?;
+        if value["login"] == true {
+            return Ok(LoginPreflightVerdict::LoggedOut(
+                "页面已跳转至 51job 登录入口".to_string(),
+            ));
+        }
+        if value["user"] == true {
+            return Ok(LoginPreflightVerdict::LoggedIn);
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    Ok(LoginPreflightVerdict::Unknown(
+        "51job 登录状态在等待窗口内未确认".to_string(),
+    ))
+}
+
+pub async fn login_check() -> Result<Value> {
+    browser::with_task_browser(|_, page| {
+        Box::pin(async move {
+            match preflight_login_on_page(page).await? {
+                LoginPreflightVerdict::LoggedIn => Ok(json!({"success": true})),
+                LoginPreflightVerdict::LoggedOut(_) => Ok(json!({"success": false})),
+                LoginPreflightVerdict::Unknown(_) => {
+                    bail!("51job 登录状态未确认，请检查浏览器登录页")
+                }
+            }
+        })
+    })
+    .await
 }
 
 pub async fn login() -> Result<String> {
-    browser::with_browser(|connection| Box::pin(async move {
-        // Leave the QR page alive for phone authentication without replacing an existing job tab.
-        let mut login_tab = browser::ScopedTab::new(browser::new_stealth_tab(connection)?);
-        let encoded_qr = {
-            let page = login_tab.page();
+    browser::with_new_tab(|page| {
+        Box::pin(async move {
+            // Leave the QR page alive for phone authentication without replacing an existing job tab.
             page.get(LOGIN)?;
             let mut qr_requested = false;
-            let mut found = None;
             for _ in 0..30 {
                 if !qr_requested && js(page, "markQrEntry51(document)")? == true {
                     page.click("[data-fj-51-qr='1']")?;
@@ -594,19 +635,15 @@ pub async fn login() -> Result<String> {
                     .as_str()
                     .and_then(|s| s.split_once(";base64,").map(|(_, b)| b))
                 {
-                    found = Some(encoded.to_string());
-                    break;
+                    let _ = browser::retain_task_tab(page);
+                    return Ok(encoded.to_string());
                 }
                 tokio::time::sleep(Duration::from_millis(300)).await;
             }
-            found
-        };
-        if let Some(encoded) = encoded_qr {
-            login_tab.retain();
-            return Ok(encoded);
-        }
-        bail!("未读取到51job登录二维码，请在浏览器完成登录后重新检查")
-    })).await
+            bail!("未读取到51job登录二维码，请在浏览器完成登录后重新检查")
+        })
+    })
+    .await
 }
 
 #[derive(Debug, Deserialize)]
@@ -648,12 +685,49 @@ fn allows_apply(decision: &ApplyDecision) -> bool {
     decision.apply && (70..=100).contains(&decision.confidence)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DirectApplyVerdict {
+    apply: bool,
+    confidence: u8,
+    reason: String,
+    pre_match: Option<JobSemanticMatch>,
+}
+
+/// 单次 LLM 决策编排：开启语义复核时直接复用 `evaluate_job_match` 结论，不再二次计费调用 `ApplyTask`；
+/// 未开启语义复核时仅调用 `ApplyTask`。
+async fn decide_direct_apply_with<FSemantic, FutSemantic, FApply, FutApply>(
+    enable_semantic_filter: bool,
+    run_semantic: FSemantic,
+    run_apply_task: FApply,
+) -> Result<DirectApplyVerdict>
+where
+    FSemantic: FnOnce() -> FutSemantic,
+    FutSemantic: std::future::Future<Output = Result<JobSemanticMatch>>,
+    FApply: FnOnce() -> FutApply,
+    FutApply: std::future::Future<Output = Result<ApplyDecision>>,
+{
+    if enable_semantic_filter {
+        let semantic = run_semantic().await?;
+        return Ok(DirectApplyVerdict {
+            apply: semantic.matched,
+            confidence: semantic.score,
+            reason: semantic.reason.clone(),
+            pre_match: Some(semantic),
+        });
+    }
+    let decision = run_apply_task().await?;
+    Ok(DirectApplyVerdict {
+        apply: allows_apply(&decision),
+        confidence: decision.confidence,
+        reason: decision.reason,
+        pre_match: None,
+    })
+}
+
 pub async fn deliver(config: &AppRuntimeConfig, budget: RoundBudget) -> Result<()> {
     let config = config.clone();
-    browser::with_browser(|connection| {
-        Box::pin(
-            async move { deliver_on_page(connection, connection.tab(), &config, budget).await },
-        )
+    browser::with_task_browser(|connection, main_tab| {
+        Box::pin(async move { deliver_on_page(connection, main_tab, &config, budget).await })
     })
     .await
 }
@@ -677,9 +751,10 @@ pub async fn deliver_on_page(
     let mut delivered = 0;
     let mut failures = 0;
     let mut seen = HashSet::new();
+    let mut processed_job_ids: HashSet<String> = processed_job_dao::ids().unwrap_or_default();
     if let Some(ids)=ACCEPTANCE_JOB_IDS.get() {
         for id in ids {
-            if job_detail_dao::get_by_id(&format!("51job:{id}"))?.is_some_and(|record|record.is_send_resume || record.resume_delivery_pending) {
+            if job_detail_dao::get_by_id(&processed_job_key(id))?.is_some_and(|record|record.is_send_resume || record.resume_delivery_pending) {
                 seen.insert(id.clone());
             }
         }
@@ -751,8 +826,10 @@ pub async fn deliver_on_page(
                     });
                     continue;
                 }
-                let id = format!("51job:{}", job.platform_job_id);
-                if job_detail_dao::get_by_id(&id)?.is_some_and(|j| j.is_send_resume || j.resume_delivery_pending)
+                let id = processed_job_key(&job.platform_job_id);
+                if processed_job_ids.contains(&id)
+                    || job_detail_dao::get_by_id(&id)?
+                        .is_some_and(|j| j.is_send_resume || j.resume_delivery_pending)
                     || manual_review_dao::get("51job", &job.platform_job_id)?.is_some()
                 {
                     crate::task::update_current_task_progress(|progress| {
@@ -788,6 +865,7 @@ pub async fn deliver_on_page(
                             None,
                         );
                     }
+                    persist_processed_job(&mut processed_job_ids, &id, config.replay_config.dry_run);
                     continue;
                 }
                 if let Some(block) = company_history_dao::check_company_guard(
@@ -814,6 +892,12 @@ pub async fn deliver_on_page(
                             block.matched_rule(),
                             None,
                         );
+                    }
+                    processed_job_ids.insert(id.clone());
+                    if !config.replay_config.dry_run
+                        && matches!(block, CompanyGuardBlock::CrossPlatformDuplicate { .. })
+                    {
+                        let _ = processed_job_dao::record(&id);
                     }
                     continue;
                 }
@@ -846,6 +930,11 @@ pub async fn deliver_on_page(
                                 None,
                             );
                         }
+                        persist_processed_job(
+                            &mut processed_job_ids,
+                            &id,
+                            config.replay_config.dry_run,
+                        );
                         continue;
                     }
                 }
@@ -854,7 +943,15 @@ pub async fn deliver_on_page(
                     continue;
                 }
                 let result = abort_round_on_browser_disconnect(
-                    process_job(connection, page, &mut job, config, query.as_str()).await,
+                    process_job(
+                        connection,
+                        page,
+                        &mut job,
+                        config,
+                        query.as_str(),
+                        &mut processed_job_ids,
+                    )
+                    .await,
                 )?;
                 let result = match result {
                     Err(error) if is_fatal_access_error(&error) => return Err(error),
@@ -1012,6 +1109,7 @@ async fn process_job(
     job: &mut RpaJob,
     config: &AppRuntimeConfig,
     active_query: &str,
+    processed_job_ids: &mut HashSet<String>,
 ) -> Result<bool> {
     if !acceptance_allows(ACCEPTANCE_JOB_IDS.get(), &job.platform_job_id) {
         return Ok(false);
@@ -1035,7 +1133,7 @@ async fn process_job(
             .map(browser::ScopedTab::page)
             .or(existing.as_ref())
             .ok_or_else(|| anyhow::anyhow!("51job详情标签页缺失"))?;
-        let res = process_detail(tab, job, config, !reused, active_query).await;
+        let res = process_detail(tab, job, config, !reused, active_query, processed_job_ids).await;
         if res.as_ref().is_err_and(is_fatal_access_error) {
             let _ = browser::retain_task_tab(tab);
         }
@@ -1047,7 +1145,7 @@ async fn process_job(
             scoped.retain();
         }
     }
-    let pending=job_detail_dao::get_by_id(&format!("51job:{}",job.platform_job_id))?.is_some_and(|record|record.resume_delivery_pending);
+    let pending=job_detail_dao::get_by_id(&processed_job_key(&job.platform_job_id))?.is_some_and(|record|record.resume_delivery_pending);
     if !should_close_detail_tab(reused, is_job_task_stop_requested() || retain_on_error, pending) {
         if let Some(mut scoped) = owned_tab.take() {
             scoped.retain();
@@ -1109,6 +1207,7 @@ async fn process_detail(
     config: &AppRuntimeConfig,
     navigate: bool,
     active_query: &str,
+    processed_job_ids: &mut HashSet<String>,
 ) -> Result<bool> {
     if navigate { page.get(&job.detail_url)?; }
     for _ in 0..40 {
@@ -1147,7 +1246,7 @@ async fn process_detail(
     if job.detail.trim().is_empty() {
         bail!("职位职责未加载，跳过投递");
     }
-    let id = format!("51job:{}", job.platform_job_id);
+    let id = processed_job_key(&job.platform_job_id);
     let profile_id = config.active_job_profile.as_ref().map(|p| p.id.as_str());
     let filter=verify::filter_decision(job, config);
     if !filter.matched {
@@ -1166,40 +1265,24 @@ async fn process_detail(
                 None,
             );
         }
+        persist_processed_job(processed_job_ids, &id, config.replay_config.dry_run);
         return Ok(false);
     }
-    let mut pre_match: Option<JobSemanticMatch> = None;
-    if config.job_filter_config.enable_semantic_filter {
-        let decision = crate::llm::evaluate_job_match(config, job).await?;
-        if !decision.matched {
-            crate::task::update_current_task_progress(|progress| {
-                progress.skip_ai += 1;
-            });
-            logger::info(format!(
-                "51job岗位复核未通过（{}分）：{}",
-                decision.score, decision.reason
-            ))?;
-            if !config.replay_config.dry_run {
-                record_decision_audit(
-                    AuditJobRef::from_rpa_job(job, &id, profile_id),
-                    "skipped",
-                    "ai",
-                    decision.reason,
-                    None,
-                    Some(decision.score),
-                );
-            }
-            return Ok(false);
-        }
-        pre_match = Some(decision);
-    }
-    let decision = agent::run(&ApplyTask { config, job }, config).await?.output;
+    let verdict = decide_direct_apply_with(
+        config.job_filter_config.enable_semantic_filter,
+        || async { crate::llm::evaluate_job_match(config, job).await },
+        || async { Ok(agent::run(&ApplyTask { config, job }, config).await?.output) },
+    )
+    .await?;
     logger::info(format!(
         "51job直接投递判断：{}，{}，置信度{}，{}",
-        job.title, if decision.apply {"允许投递"} else {"不投递"}, decision.confidence, decision.reason
+        job.title,
+        if verdict.apply { "允许投递" } else { "不投递" },
+        verdict.confidence,
+        verdict.reason
     ))?;
-    if !allows_apply(&decision) || is_job_task_stop_requested() {
-        if !allows_apply(&decision) {
+    if !verdict.apply || is_job_task_stop_requested() {
+        if !verdict.apply {
             crate::task::update_current_task_progress(|progress| {
                 progress.skip_ai += 1;
             });
@@ -1208,15 +1291,16 @@ async fn process_detail(
                     AuditJobRef::from_rpa_job(job, &id, profile_id),
                     "skipped",
                     "ai",
-                    decision.reason,
+                    verdict.reason,
                     None,
-                    Some(decision.confidence),
+                    Some(verdict.confidence),
                 );
             }
+            persist_processed_job(processed_job_ids, &id, config.replay_config.dry_run);
         }
         return Ok(false);
     }
-    let mut record = build_record(job, config, active_query, pre_match.as_ref());
+    let mut record = build_record(job, config, active_query, verdict.pre_match.as_ref());
     auto_analysis::schedule(&record, AnalysisTrigger::FilterPassed, config);
     let state = js(
         page,
@@ -1227,6 +1311,7 @@ async fn process_detail(
             crate::task::update_current_task_progress(|progress| {
                 progress.skip_existing += 1;
             });
+            persist_processed_job(processed_job_ids, &id, config.replay_config.dry_run);
             return Ok(false);
         }
         "ready" => {}
@@ -1248,7 +1333,7 @@ async fn process_detail(
     }
     if config.replay_config.dry_run {
         PREVIEWS.with(|items| { if let Some((_, rows)) = items.borrow_mut().as_mut() {
-            rows.push(ApplyPreview { job: job.clone(), confidence: decision.confidence, reason: decision.reason });
+            rows.push(ApplyPreview { job: job.clone(), confidence: verdict.confidence, reason: verdict.reason });
         }});
         return Ok(false);
     }
@@ -1296,6 +1381,7 @@ async fn process_detail(
                 record.updated_at = now;
                 job_detail_dao::update(&id, record.clone())?;
                 manual_review_dao::resolve("51job", &job.platform_job_id)?;
+                persist_processed_job(processed_job_ids, &id, false);
                 let _ = company_history_dao::record_greet(
                     &id,
                     "51job",
@@ -1312,14 +1398,14 @@ async fn process_detail(
                         .clone()
                         .unwrap_or_else(|| "51job 投递成功".to_string()),
                     None,
-                    record.pre_match_score.or(Some(decision.confidence)),
+                    record.pre_match_score.or(Some(verdict.confidence)),
                 );
                 logger::info(format!("51job确认投递成功：{}，原始JD已保存", job.title))?;
                 auto_analysis::schedule(&record, AnalysisTrigger::GreetSent, config);
                 return Ok(true);
             }
             "selection" => {
-                select_resume(page).await?;
+                select_resume(page, config.resume_config.job51_resume_name.as_deref()).await?;
             }
             "blocked" | "blocked_timeout" => {
                 if !resolve_slider(page).await? {
@@ -1357,7 +1443,29 @@ struct ResumeSelection {
     selected: String,
 }
 
-fn choose_resume(selection: &ResumeSelection) -> Result<String> {
+fn choose_resume(selection: &ResumeSelection, preferred_name: Option<&str>) -> Result<String> {
+    if let Some(preferred) = preferred_name.map(str::trim).filter(|name| !name.is_empty()) {
+        let exact: Vec<&String> = selection
+            .names
+            .iter()
+            .filter(|name| name.trim() == preferred)
+            .collect();
+        if exact.len() == 1 {
+            return Ok(exact[0].clone());
+        }
+        if exact.len() > 1 {
+            bail!("51job 存在多份同名简历「{preferred}」，请在51job网站选择要投递的简历");
+        }
+        let preferred_lower = preferred.to_lowercase();
+        let fuzzy: Vec<&String> = selection
+            .names
+            .iter()
+            .filter(|name| name.trim().to_lowercase().contains(&preferred_lower))
+            .collect();
+        if fuzzy.len() == 1 {
+            return Ok(fuzzy[0].clone());
+        }
+    }
     if !selection.selected.is_empty() && selection.names.contains(&selection.selected) {
         return Ok(selection.selected.clone());
     }
@@ -1367,13 +1475,13 @@ fn choose_resume(selection: &ResumeSelection) -> Result<String> {
     bail!("51job 存在多份未选定的简历，请在51job网站选择要投递的简历");
 }
 
-async fn select_resume(page: &Page) -> Result<()> {
+async fn select_resume(page: &Page, preferred_name: Option<&str>) -> Result<()> {
     let mut selection: ResumeSelection =
         serde_json::from_value(js(page, "readSelection51(document)")?)?;
     if !matches!(selection.kind.as_str(), "online" | "attachment") {
         bail!("51job 简历选择弹窗未就绪");
     }
-    let name = choose_resume(&selection)?;
+    let name = choose_resume(&selection, preferred_name)?;
     let mark = |action: &str| {
         js(
             page,
@@ -1457,8 +1565,8 @@ fn build_record(
     JobDetail {
         resume_delivery_pending: false,
         source_url: Some(job.detail_url.clone()),
-        id: format!("51job:{}", job.platform_job_id),
-        platform: "51job".into(),
+        id: processed_job_key(&job.platform_job_id),
+        platform: PLATFORM.into(),
         source_task_id: current_job_task_id(),
         profile_id: profile.map(|p| p.id.clone()),
         profile_name: profile.map(|p| p.name.clone()),
@@ -1484,6 +1592,305 @@ fn build_record(
         resume_sent_at: None,
         updated_at: now,
     }
+}
+
+#[derive(Debug, Default, Clone, Copy, Serialize)]
+pub struct Job51DeliverySyncResult {
+    pub scanned: usize,
+    pub matched_jobs: usize,
+    pub jobs_updated: usize,
+    pub unread_total: u32,
+    pub interview_detected: usize,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct Job51MyJobEntry {
+    #[serde(default)]
+    pub job_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub company_name: String,
+    #[serde(default)]
+    pub status_text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Job51DeliveryStatus {
+    Viewed,
+    Interested,
+    Interview,
+    Rejected,
+    Delivered,
+    Unknown,
+}
+
+pub(crate) fn classify_delivery_status(status_text: &str) -> Job51DeliveryStatus {
+    let text = status_text.trim();
+    if text.is_empty() {
+        return Job51DeliveryStatus::Unknown;
+    }
+    if text.contains("不合适")
+        || text.contains("已淘汰")
+        || text.contains("淘汰")
+        || text.contains("已结束")
+        || text.contains("未通过")
+    {
+        return Job51DeliveryStatus::Rejected;
+    }
+    if text.contains("面试") || text.contains("邀面") || text.contains("约面") {
+        return Job51DeliveryStatus::Interview;
+    }
+    if text.contains("感兴趣") || text.contains("有意向") || text.contains("初筛通过") {
+        return Job51DeliveryStatus::Interested;
+    }
+    if text.contains("已查看")
+        || text.contains("被查看")
+        || text.contains("已阅")
+        || text.contains("查看了")
+    {
+        return Job51DeliveryStatus::Viewed;
+    }
+    if text.contains("已投递")
+        || text.contains("已申请")
+        || text.contains("已送达")
+        || text.contains("投递成功")
+    {
+        return Job51DeliveryStatus::Delivered;
+    }
+    Job51DeliveryStatus::Unknown
+}
+
+pub(crate) fn parse_myjob_entries(value: &Value) -> Vec<Job51MyJobEntry> {
+    let raw = value.get("value").unwrap_or(value);
+    serde_json::from_value::<Vec<Job51MyJobEntry>>(raw.clone())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|mut item| {
+            item.job_id = item.job_id.trim().to_string();
+            item.title = item.title.trim().to_string();
+            item.company_name = item.company_name.trim().to_string();
+            item.status_text = item.status_text.trim().to_string();
+            item
+        })
+        .filter(|item| {
+            !item.status_text.is_empty()
+                && (!item.job_id.is_empty()
+                    || (!item.title.is_empty() && !item.company_name.is_empty()))
+        })
+        .collect()
+}
+
+pub(crate) fn match_local_job51_job(
+    entry: &Job51MyJobEntry,
+    local_jobs: &[JobDetail],
+) -> Option<JobDetail> {
+    if !entry.job_id.is_empty() {
+        let target_key = processed_job_key(&entry.job_id);
+        return local_jobs
+            .iter()
+            .find(|job| {
+                (job.platform.eq_ignore_ascii_case(PLATFORM) || job.id.starts_with("51job:"))
+                    && (job.id == target_key || job.id == entry.job_id)
+            })
+            .cloned();
+    }
+
+    let company = verify::normalize_company_name(&entry.company_name);
+    let title = entry.title.trim().to_lowercase();
+    if company.is_empty() || title.is_empty() {
+        return None;
+    }
+    let candidates: Vec<&JobDetail> = local_jobs
+        .iter()
+        .filter(|job| {
+            (job.platform.eq_ignore_ascii_case(PLATFORM) || job.id.starts_with("51job:"))
+                && verify::normalize_company_name(&job.company_name) == company
+                && {
+                    let local_title = job.title.trim().to_lowercase();
+                    !local_title.is_empty()
+                        && (local_title == title
+                            || local_title.contains(&title)
+                            || title.contains(&local_title))
+                }
+        })
+        .collect();
+    (candidates.len() == 1).then(|| candidates[0].clone())
+}
+
+pub(crate) fn build_job51_sync_signal(
+    job_id: &str,
+    entry: &Job51MyJobEntry,
+    status: Job51DeliveryStatus,
+    observed_at_ms: i64,
+) -> Option<SyncedJobSignal> {
+    let (tag, interview_invited, rejected_by_platform, received) = match status {
+        Job51DeliveryStatus::Rejected => ("不合适", false, true, Some(true)),
+        Job51DeliveryStatus::Interview => ("收到约面", true, false, Some(true)),
+        Job51DeliveryStatus::Interested => ("有意向", false, false, Some(true)),
+        Job51DeliveryStatus::Viewed => ("已查看", false, false, Some(true)),
+        Job51DeliveryStatus::Delivered => ("已投递", false, false, Some(false)),
+        Job51DeliveryStatus::Unknown => return None,
+    };
+    Some(SyncedJobSignal {
+        job_id: job_id.to_string(),
+        platform: PLATFORM.to_string(),
+        unread_count: 0,
+        last_message_preview: (!entry.status_text.is_empty()).then(|| entry.status_text.clone()),
+        last_message_at: (observed_at_ms > 0).then_some(observed_at_ms),
+        last_message_received: received,
+        platform_status_tag: Some(tag.to_string()),
+        interview_invited,
+        rejected_by_platform,
+        updated_at: String::new(),
+    })
+}
+
+/// 51job 只读投递状态同步：访问「我的申请」列表并解析投递进展，不触发任何投递或写操作。
+pub async fn sync_delivery_status() -> Result<Job51DeliverySyncResult> {
+    browser::with_task_browser(|_, main_tab| {
+        Box::pin(async move { sync_delivery_status_on_page(main_tab).await })
+    })
+    .await
+}
+
+pub async fn sync_delivery_status_on_page(page: &Page) -> Result<Job51DeliverySyncResult> {
+    logger::info("开始 51job 只读投递状态同步")?;
+    browser::navigate_with_retry(page, HOME, 2).context("打开 51job 我的申请页失败")?;
+
+    let mut page_empty = false;
+    let mut ready = false;
+    for _ in 0..48 {
+        if is_job_task_stop_requested() {
+            return Ok(Job51DeliverySyncResult::default());
+        }
+        let state = js(page, "myJobPageReady51(document)")?;
+        match state["kind"].as_str().unwrap_or("loading") {
+            "login" => {
+                let _ = browser::retain_task_tab(page);
+                bail!("51job 登录态已失效，请重新登录");
+            }
+            "blocked" | "blocked_timeout" => {
+                if resolve_slider(page).await? {
+                    continue;
+                }
+                let _ = browser::retain_task_tab(page);
+                bail!("51job 需要完成网页验证");
+            }
+            "ready" => {
+                ready = true;
+                break;
+            }
+            "empty" => {
+                page_empty = true;
+                ready = true;
+                break;
+            }
+            _ => {}
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    if !ready {
+        bail!("51job 我的申请列表加载超时，请检查网络或确认登录状态");
+    }
+
+    let mut result = Job51DeliverySyncResult::default();
+    if page_empty {
+        sync_state_dao::save_platform_meta(PlatformSyncMeta {
+            platform: PLATFORM.to_string(),
+            last_synced_at: Some(Local::now().format("%Y-%m-%d %H:%M:%S").to_string()),
+            watermark_ms: chrono::Utc::now().timestamp_millis(),
+            last_scanned: 0,
+            last_updated: 0,
+            last_unread_total: 0,
+            last_error: None,
+            ..Default::default()
+        })?;
+        logger::info("51job 我的申请列表为空，无需同步")?;
+        return Ok(result);
+    }
+
+    let local_jobs = job_detail_dao::list()?;
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut signals_to_save: Vec<SyncedJobSignal> = Vec::new();
+    const MAX_MYJOB_PAGES: usize = 5;
+
+    for _page_idx in 0..MAX_MYJOB_PAGES {
+        if is_job_task_stop_requested() {
+            break;
+        }
+        let entries = parse_myjob_entries(&js(page, "collectMyJobs51(document)")?);
+        let mut new_on_page = 0usize;
+
+        for entry in entries {
+            let dedup_key = if !entry.job_id.is_empty() {
+                entry.job_id.clone()
+            } else {
+                format!("{}|{}", entry.company_name, entry.title)
+            };
+            if !seen_keys.insert(dedup_key) {
+                continue;
+            }
+            new_on_page += 1;
+            result.scanned += 1;
+
+            let Some(local_job) = match_local_job51_job(&entry, &local_jobs) else {
+                continue;
+            };
+            result.matched_jobs += 1;
+
+            let status = classify_delivery_status(&entry.status_text);
+            if status == Job51DeliveryStatus::Rejected {
+                let _ = company_history_dao::mark_rejected(
+                    &local_job.id,
+                    &local_job.company_name,
+                    PLATFORM,
+                    &local_job.title,
+                    now_ms,
+                );
+            }
+            if status == Job51DeliveryStatus::Interview {
+                result.interview_detected += 1;
+            }
+            if let Some(signal) = build_job51_sync_signal(&local_job.id, &entry, status, now_ms) {
+                signals_to_save.push(signal);
+            }
+        }
+
+        if new_on_page == 0 {
+            break;
+        }
+        let has_next = js(
+            page,
+            "(() => { const e = document.querySelector('.el-pagination .btn-next'); if (!e || e.disabled || e.classList.contains('disabled')) return false; e.setAttribute('data-fj-51-myjob-next', '1'); return true; })()",
+        )?;
+        if has_next != true {
+            break;
+        }
+        page.click("[data-fj-51-myjob-next='1']")?;
+        tokio::time::sleep(Duration::from_millis(800)).await;
+    }
+
+    let signals_changed = sync_state_dao::upsert_signals(signals_to_save)?;
+    result.jobs_updated = signals_changed;
+    sync_state_dao::save_platform_meta(PlatformSyncMeta {
+        platform: PLATFORM.to_string(),
+        last_synced_at: Some(Local::now().format("%Y-%m-%d %H:%M:%S").to_string()),
+        watermark_ms: now_ms,
+        last_scanned: result.scanned,
+        last_updated: result.jobs_updated,
+        last_unread_total: 0,
+        last_error: None,
+        ..Default::default()
+    })?;
+
+    logger::info(format!(
+        "51job 投递状态同步完成：扫描 {} 条投递记录，匹配 {} 个本地岗位，更新 {} 条，约面 {} 条",
+        result.scanned, result.matched_jobs, result.jobs_updated, result.interview_detected
+    ))?;
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -1654,18 +2061,45 @@ mod tests {
             names: vec!["Java".into(), "测试".into()],
             selected: "Java".into(),
         };
-        assert_eq!(choose_resume(&selection).unwrap(), "Java");
-        let selection = ResumeSelection {
+        assert_eq!(choose_resume(&selection, None).unwrap(), "Java");
+        assert_eq!(choose_resume(&selection, Some("   ")).unwrap(), "Java");
+        // Configured resume name overrides site default when present in options
+        assert_eq!(choose_resume(&selection, Some("测试")).unwrap(), "测试");
+        // Unmatched configured name falls back gracefully to site default
+        assert_eq!(choose_resume(&selection, Some("Rust")).unwrap(), "Java");
+
+        let unselected = ResumeSelection {
             selected: String::new(),
             ..selection
         };
-        assert!(choose_resume(&selection).is_err());
-        let selection = ResumeSelection {
+        assert!(choose_resume(&unselected, None).is_err());
+        assert_eq!(choose_resume(&unselected, Some("测试")).unwrap(), "测试");
+
+        // Substring match works when unambiguous (e.g. "Rust" -> "Rust后端简历.pdf")
+        let attachment_multi = ResumeSelection {
+            kind: "attachment".into(),
+            names: vec!["Java开发.pdf".into(), "Rust后端简历.pdf".into()],
+            selected: "Java开发.pdf".into(),
+        };
+        assert_eq!(
+            choose_resume(&attachment_multi, Some("Rust后端")).unwrap(),
+            "Rust后端简历.pdf"
+        );
+
+        // Duplicate exact names fail clearly instead of guessing
+        let dup_names = ResumeSelection {
+            kind: "attachment".into(),
+            names: vec!["Rust.pdf".into(), "Rust.pdf".into()],
+            selected: String::new(),
+        };
+        assert!(choose_resume(&dup_names, Some("Rust.pdf")).is_err());
+
+        let single = ResumeSelection {
             kind: "attachment".into(),
             names: vec!["Java.pdf".into()],
             selected: String::new(),
         };
-        assert_eq!(choose_resume(&selection).unwrap(), "Java.pdf");
+        assert_eq!(choose_resume(&single, None).unwrap(), "Java.pdf");
     }
     #[test]
     fn direct_apply_respects_the_shared_resume_context_switch() {
@@ -1738,5 +2172,218 @@ mod tests {
             record.pre_match_reason.as_deref(),
             Some("51job 语义复核通过")
         );
+    }
+
+    #[test]
+    fn job51_processed_key_matches_audit_record_and_unskip_store() {
+        let key = processed_job_key("173804025");
+        assert_eq!(key, "51job:173804025");
+
+        let config = crate::config::default_app_config();
+        let job: RpaJob = serde_json::from_value(json!({
+            "platform": "51job",
+            "platform_job_id": "173804025",
+            "title": "Rust 工程师",
+            "company_name": "星辰科技",
+            "detail": "岗位职责",
+            "salary": "25-35K",
+            "location": "上海",
+            "detail_url": "https://jobs.51job.com/shanghai/173804025.html"
+        }))
+        .unwrap();
+        let record = build_record(&job, &config, "Rust", None);
+        let audit_ref = AuditJobRef::from_rpa_job(&job, &key, Some("default"));
+        assert_eq!(record.id, key);
+        assert_eq!(audit_ref.job_id, key);
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::dao::store::JsonStore::<processed_job_dao::ProcessedJobId>::new(
+            dir.path(),
+            "processed_job_ids.json",
+        )
+        .unwrap();
+        processed_job_dao::record_in(&store, &key).unwrap();
+        assert!(processed_job_dao::ids_in(&store).unwrap().contains(&key));
+        let removed =
+            processed_job_dao::delete_by_job_ids_in(&store, &[audit_ref.job_id.to_string()])
+                .unwrap();
+        assert_eq!(removed, 1);
+        assert!(!processed_job_dao::ids_in(&store).unwrap().contains(&key));
+    }
+
+    #[test]
+    fn direct_apply_calls_single_llm_path_without_double_billing() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // When semantic filter is ON, ONLY evaluate_job_match runs (ApplyTask is never called).
+        let (mut sem_calls, mut apply_calls) = (0usize, 0usize);
+        let verdict = rt
+            .block_on(decide_direct_apply_with(
+                true,
+                || {
+                    sem_calls += 1;
+                    async {
+                        Ok(JobSemanticMatch {
+                            matched: true,
+                            score: 88,
+                            reason: "语义高度匹配".into(),
+                        })
+                    }
+                },
+                || {
+                    apply_calls += 1;
+                    async {
+                        Ok(ApplyDecision {
+                            apply: true,
+                            confidence: 95,
+                            reason: "should not run".into(),
+                        })
+                    }
+                },
+            ))
+            .unwrap();
+        assert_eq!(sem_calls, 1);
+        assert_eq!(apply_calls, 0);
+        assert!(verdict.apply);
+        assert_eq!(verdict.confidence, 88);
+        assert!(verdict.pre_match.is_some());
+
+        // When semantic filter is ON and rejects, ApplyTask is also never called.
+        let (mut sem_calls, mut apply_calls) = (0usize, 0usize);
+        let rejected = rt
+            .block_on(decide_direct_apply_with(
+                true,
+                || {
+                    sem_calls += 1;
+                    async {
+                        Ok(JobSemanticMatch {
+                            matched: false,
+                            score: 42,
+                            reason: "技术栈不符".into(),
+                        })
+                    }
+                },
+                || {
+                    apply_calls += 1;
+                    async { unreachable!("ApplyTask must not be called") }
+                },
+            ))
+            .unwrap();
+        assert_eq!(sem_calls, 1);
+        assert_eq!(apply_calls, 0);
+        assert!(!rejected.apply);
+        assert_eq!(rejected.confidence, 42);
+
+        // When semantic filter is OFF, ONLY ApplyTask runs.
+        let (mut sem_calls, mut apply_calls) = (0usize, 0usize);
+        let direct = rt
+            .block_on(decide_direct_apply_with(
+                false,
+                || {
+                    sem_calls += 1;
+                    async { unreachable!("semantic filter must not be called") }
+                },
+                || {
+                    apply_calls += 1;
+                    async {
+                        Ok(ApplyDecision {
+                            apply: true,
+                            confidence: 80,
+                            reason: "简历匹配岗位核心要求".into(),
+                        })
+                    }
+                },
+            ))
+            .unwrap();
+        assert_eq!(sem_calls, 0);
+        assert_eq!(apply_calls, 1);
+        assert!(direct.apply);
+        assert_eq!(direct.confidence, 80);
+        assert!(direct.pre_match.is_none());
+    }
+
+    #[test]
+    fn myjob_status_parser_and_matcher_classify_51job_delivery_stages() {
+        assert_eq!(classify_delivery_status("已查看"), Job51DeliveryStatus::Viewed);
+        assert_eq!(classify_delivery_status("简历被查看"), Job51DeliveryStatus::Viewed);
+        assert_eq!(classify_delivery_status("感兴趣"), Job51DeliveryStatus::Interested);
+        assert_eq!(classify_delivery_status("HR有意向"), Job51DeliveryStatus::Interested);
+        assert_eq!(classify_delivery_status("面试邀请"), Job51DeliveryStatus::Interview);
+        assert_eq!(classify_delivery_status("已邀面"), Job51DeliveryStatus::Interview);
+        assert_eq!(classify_delivery_status("不合适"), Job51DeliveryStatus::Rejected);
+        assert_eq!(classify_delivery_status("已淘汰"), Job51DeliveryStatus::Rejected);
+        assert_eq!(classify_delivery_status("已投递"), Job51DeliveryStatus::Delivered);
+        assert_eq!(classify_delivery_status("处理中"), Job51DeliveryStatus::Unknown);
+
+        let parsed = parse_myjob_entries(&json!({
+            "value": [
+                {"job_id": "173804025", "title": "Rust 工程师", "company_name": "星辰科技", "status_text": "已查看"},
+                {"job_id": "", "title": "Go 后端", "company_name": "云海网络", "status_text": "面试邀请"},
+                {"job_id": "173804099", "title": "Java 开发", "company_name": "远航软件", "status_text": "不合适"},
+                {"job_id": "", "title": "", "company_name": "", "status_text": "已查看"}
+            ]
+        }));
+        assert_eq!(parsed.len(), 3);
+
+        let config = crate::config::default_app_config();
+        let make_local = |id: &str, title: &str, company: &str| {
+            let job: RpaJob = serde_json::from_value(json!({
+                "platform": "51job",
+                "platform_job_id": id,
+                "title": title,
+                "company_name": company,
+                "detail": "JD",
+                "salary": "25-35K",
+                "location": "上海",
+                "detail_url": format!("https://jobs.51job.com/shanghai/{id}.html")
+            }))
+            .unwrap();
+            build_record(&job, &config, "Rust", None)
+        };
+        let local_jobs = vec![
+            make_local("173804025", "Rust 工程师", "星辰科技"),
+            make_local("173804088", "Go 后端工程师", "云海网络有限公司"),
+            make_local("173804099", "Java 开发", "远航软件"),
+        ];
+
+        let m0 = match_local_job51_job(&parsed[0], &local_jobs).unwrap();
+        assert_eq!(m0.id, "51job:173804025");
+        let sig0 = build_job51_sync_signal(
+            &m0.id,
+            &parsed[0],
+            classify_delivery_status(&parsed[0].status_text),
+            1_700_000_000_000,
+        )
+        .unwrap();
+        assert_eq!(sig0.platform_status_tag.as_deref(), Some("已查看"));
+        assert!(!sig0.interview_invited);
+        assert!(!sig0.rejected_by_platform);
+
+        // Fallback match by normalized company + title when DOM card has no job_id
+        let m1 = match_local_job51_job(&parsed[1], &local_jobs).unwrap();
+        assert_eq!(m1.id, "51job:173804088");
+        let sig1 = build_job51_sync_signal(
+            &m1.id,
+            &parsed[1],
+            classify_delivery_status(&parsed[1].status_text),
+            1_700_000_000_000,
+        )
+        .unwrap();
+        assert_eq!(sig1.platform_status_tag.as_deref(), Some("收到约面"));
+        assert!(sig1.interview_invited);
+
+        let m2 = match_local_job51_job(&parsed[2], &local_jobs).unwrap();
+        let sig2 = build_job51_sync_signal(
+            &m2.id,
+            &parsed[2],
+            classify_delivery_status(&parsed[2].status_text),
+            1_700_000_000_000,
+        )
+        .unwrap();
+        assert_eq!(sig2.platform_status_tag.as_deref(), Some("不合适"));
+        assert!(sig2.rejected_by_platform);
     }
 }

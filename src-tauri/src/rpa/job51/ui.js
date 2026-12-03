@@ -190,3 +190,97 @@ export function sliderStale51(doc, maxAgeMs=30000, now=Date.now()) {
   const requested=Date.parse(match[1].replace(' ','T')+'+08:00');
   return Number.isFinite(requested) && now>=requested && now-requested>=maxAgeMs;
 }
+
+const MYJOB_STATUS_RE = /(不合适|已淘汰|淘汰|已结束|未通过|邀面|约面|面试邀请|面试|感兴趣|有意向|初筛通过|简历被查看|被查看|已查看|已阅|已投递|已申请|已送达|投递成功)/;
+
+function extractJobIdFromHref51(href) {
+  const raw = String(href || '');
+  const htmlMatch = raw.match(/\/(\d+)\.html/i);
+  if (htmlMatch) return htmlMatch[1];
+  const queryMatch = raw.match(/[?&](?:jobid|jobId)=(\d+)/i);
+  return queryMatch ? queryMatch[1] : '';
+}
+
+export function collectMyJobs51(doc) {
+  const cardSelectors = [
+    '.myjob-item',
+    '.apply-item',
+    '.delivery-item',
+    '.job-item',
+    '.list-item',
+    '.el-card',
+    '[class*="myjob"] [class*="item"]',
+    '[class*="apply"] [class*="item"]',
+    '[class*="record"] [class*="item"]',
+    'table tbody tr',
+  ].join(',');
+  const candidates = new Set();
+  for (const el of doc.querySelectorAll(cardSelectors)) {
+    if (visible51(el)) candidates.add(el);
+  }
+  for (const link of doc.querySelectorAll('a[href]')) {
+    if (!visible51(link)) continue;
+    if (!extractJobIdFromHref51(link.href || link.getAttribute('href') || '')) continue;
+    const card = link.closest('.myjob-item,.apply-item,.delivery-item,.job-item,.list-item,.el-card,li,tr,[class*="item"],[class*="card"]');
+    if (card && visible51(card)) candidates.add(card);
+  }
+
+  const seen = new Set();
+  const rows = [];
+  for (const card of candidates) {
+    let jobId = '';
+    const sensorEl = card.matches('[sensorsdata]') ? card : card.querySelector('[sensorsdata]');
+    if (sensorEl) {
+      try {
+        const parsed = JSON.parse(sensorEl.getAttribute('sensorsdata') || '{}');
+        if (/^\d+$/.test(String(parsed.jobId || ''))) jobId = String(parsed.jobId);
+      } catch {}
+    }
+    const jobLink = Array.from(card.querySelectorAll('a[href]')).find((a) =>
+      Boolean(extractJobIdFromHref51(a.href || a.getAttribute('href') || ''))
+    );
+    if (!jobId && jobLink) {
+      jobId = extractJobIdFromHref51(jobLink.href || jobLink.getAttribute('href') || '');
+    }
+
+    const titleEl = card.querySelector('.jname,.job-name,.job-title,[class*="job-name"],[class*="jobTitle"]') || jobLink;
+    const title = text51(titleEl);
+    const companyEl = card.querySelector('.cname,.company-name,.comp-name,[class*="company"],[class*="comp-name"]');
+    const companyName = text51(companyEl);
+
+    const statusNodes = Array.from(
+      card.querySelectorAll('.status,.state,.tag,.el-tag,[class*="status"],[class*="state"],[class*="step"],[class*="progress"]')
+    ).filter(visible51);
+    let statusText = statusNodes.map(text51).filter(Boolean).join(' ');
+    if (!MYJOB_STATUS_RE.test(statusText)) {
+      const cardMatch = text51(card).match(MYJOB_STATUS_RE);
+      if (cardMatch) statusText = cardMatch[1];
+    }
+
+    if (!jobId && (!title || !companyName)) continue;
+    if (!statusText) continue;
+
+    const dedupKey = jobId || `${companyName}|${title}`;
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+    rows.push({
+      job_id: jobId,
+      title,
+      company_name: companyName,
+      status_text: statusText,
+    });
+  }
+  return rows;
+}
+
+export function myJobPageReady51(doc) {
+  const base = applyState51(doc, '').kind;
+  if (base === 'blocked' || base === 'blocked_timeout') return { kind: base };
+  if (base === 'login' || doc.location.hostname === 'login.51job.com') return { kind: 'login' };
+  if (collectMyJobs51(doc).length > 0) return { kind: 'ready' };
+  const body = text51(doc.body);
+  if (/暂无投递|暂无申请|还没有投递|还没有申请|暂无记录|空空如也|暂无数据|您还没有申请/.test(body)) {
+    return { kind: 'empty' };
+  }
+  return { kind: 'loading' };
+}

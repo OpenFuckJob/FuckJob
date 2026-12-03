@@ -365,70 +365,56 @@ describe("LlmConfigPanel 降级链界面", () => {
 
   it("can abandon the whole model draft without clearing saved credentials", async () => {
     const onFallbacks = vi.fn();
-    const confirm = vi.spyOn(Modal, "confirm").mockReturnValue({ destroy: vi.fn(), update: vi.fn() });
     render(<Harness onFallbacks={onFallbacks} initialFallbacks={[fallbackEntry("backup-a", "model-a")]} />);
 
     fireEvent.click(await screen.findByRole("button", { name: "移除配置" }));
-    const options = confirm.mock.calls[0]?.[0];
-    expect(options?.content).toContain("1 个备用服务");
-    expect(options?.content).toContain("API Key 仍保留");
-    await act(async () => {
-      await options?.onOk?.();
-    });
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog.textContent).toContain("1 个备用服务");
+    expect(dialog.textContent).toContain("API Key 仍保留");
+    const confirmBtns = screen.getAllByRole("button", { name: "移除配置" });
+    fireEvent.click(confirmBtns[confirmBtns.length - 1]);
 
-    expect(onFallbacks).toHaveBeenLastCalledWith([]);
+    await waitFor(() => expect(onFallbacks).toHaveBeenLastCalledWith([]));
     expect(screen.getByText("选择服务后开始配置")).toBeInTheDocument();
     expect(backend.commandCalls("clear_llm_api_key")).toHaveLength(0);
     expect(backend.commandCalls("clear_llm_api_key_for")).toHaveLength(0);
-    confirm.mockRestore();
   });
 
   it("blocks credential swapping while any retained service is incomplete", async () => {
-    const confirm = vi.spyOn(Modal, "confirm").mockReturnValue({ destroy: vi.fn(), update: vi.fn() });
     render(<Harness initialFallbacks={[fallbackEntry("backup-a", "model-a"), fallbackEntry("backup-b", "")]} />);
 
     const [promote] = await screen.findAllByRole("button", { name: "设为主用" });
     fireEvent.click(promote);
-    const options = confirm.mock.calls[0]?.[0];
-    await act(async () => {
-      await options?.onOk?.();
-    });
+    fireEvent.click(await screen.findByRole("button", { name: /^交\s*换$/ }));
 
+    await waitFor(() =>
+      expect(screen.getAllByText("暂时无法调整模型顺序").length).toBeGreaterThanOrEqual(1),
+    );
     expect(backend.commandCalls("swap_llm_credentials")).toHaveLength(0);
-    confirm.mockRestore();
   });
 
   it("removes a fallback draft without deleting its saved credential", async () => {
     const onFallbacks = vi.fn();
-    const confirm = vi.spyOn(Modal, "confirm").mockReturnValue({ destroy: vi.fn(), update: vi.fn() });
     render(<Harness onFallbacks={onFallbacks} initialFallbacks={[fallbackEntry("backup-a", "model-a")]} />);
 
     fireEvent.click(await screen.findByRole("button", { name: "删除备用 1" }));
-    const options = confirm.mock.calls[0]?.[0];
-    expect(options?.content).toContain("API Key 仍保留");
-    await act(async () => {
-      await options?.onOk?.();
-    });
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog.textContent).toContain("API Key 仍保留");
+    fireEvent.click(screen.getByRole("button", { name: /^删\s*除$/ }));
 
-    expect(onFallbacks).toHaveBeenLastCalledWith([]);
+    await waitFor(() => expect(onFallbacks).toHaveBeenLastCalledWith([]));
     expect(backend.commandCalls("clear_llm_api_key_for")).toHaveLength(0);
-    confirm.mockRestore();
   });
 
   it("persists a valid dirty chain before swapping credentials", async () => {
     const onPersistAll = vi.fn().mockResolvedValue(false);
-    const confirm = vi.spyOn(Modal, "confirm").mockReturnValue({ destroy: vi.fn(), update: vi.fn() });
     render(<Harness dirty onPersistAll={onPersistAll} initialFallbacks={[fallbackEntry("backup-a", "model-a")]} />);
 
     fireEvent.click(await screen.findByRole("button", { name: "设为主用" }));
-    const options = confirm.mock.calls[0]?.[0];
-    await act(async () => {
-      await options?.onOk?.();
-    });
+    fireEvent.click(await screen.findByRole("button", { name: /^交\s*换$/ }));
 
-    expect(onPersistAll).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(onPersistAll).toHaveBeenCalledTimes(1));
     expect(backend.commandCalls("swap_llm_credentials")).toHaveLength(0);
-    confirm.mockRestore();
   });
 
   it("新增备用服务后列表出现新条目，其标识非空且不等于 primary", async () => {

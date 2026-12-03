@@ -19,7 +19,7 @@ export function AiFeatureGate({
       showIcon
       title={configured ? "大模型已停用" : "AI 是可选功能，当前尚未配置大模型"}
       description={
-        <Space direction="vertical">
+        <Space orientation="vertical">
           <Button size="small" type="primary" onClick={onConfigure}>
             {configured ? "去启用" : "配置大模型"}
           </Button>

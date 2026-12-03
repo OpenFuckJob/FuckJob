@@ -354,7 +354,7 @@ export function JobFilterConfigSection({
   const regexRules = config.job_filter_config.regex_rules;
 
   return (
-    <Space direction="vertical" size="large" className="w-full">
+    <Space orientation="vertical" size="large" className="w-full">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <Title
           level={4}
@@ -843,6 +843,73 @@ export function JobFilterConfigSection({
                 updatePlatformFilter({
                   boss: {
                     ...config.platform_filter_config.boss,
+                    exclude_headhunter_jobs: checked,
+                  },
+                })
+              }
+            />
+          </div>
+        </Card>
+
+        <Card
+          size="small"
+          className="mt-4 border-indigo-500/25! bg-indigo-500/5!"
+          title="猎聘专属筛选"
+        >
+          <div className="flex items-center justify-between gap-4">
+            <Text strong>招聘者活跃度</Text>
+            <Switch
+              aria-label="猎聘招聘者活跃度"
+              checked={Boolean(
+                config.platform_filter_config.liepin.active_filter_enabled,
+              )}
+              onChange={(checked) =>
+                updatePlatformFilter({
+                  liepin: {
+                    ...config.platform_filter_config.liepin,
+                    active_filter_enabled: checked,
+                    active_threshold:
+                      config.platform_filter_config.liepin.active_threshold ??
+                      "this_week",
+                  },
+                })
+              }
+            />
+          </div>
+          {config.platform_filter_config.liepin.active_filter_enabled && (
+            <Row gutter={[16, 12]} className="mt-4">
+              <Col xs={24}>
+                <Form.Item label="最低活跃要求" className="mb-0!">
+                  <BossActiveThresholdScale
+                    value={
+                      config.platform_filter_config.liepin.active_threshold ??
+                      "this_week"
+                    }
+                    onChange={(active_threshold) =>
+                      updatePlatformFilter({
+                        liepin: {
+                          ...config.platform_filter_config.liepin,
+                          active_threshold,
+                        },
+                      })
+                    }
+                  />
+                </Form.Item>
+              </Col>
+            </Row>
+          )}
+          <Divider className="!my-3 opacity-10" />
+          <div className="flex items-center justify-between gap-4">
+            <Text strong>过滤猎头岗位</Text>
+            <Switch
+              aria-label="猎聘过滤猎头岗位"
+              checked={Boolean(
+                config.platform_filter_config.liepin.exclude_headhunter_jobs,
+              )}
+              onChange={(checked) =>
+                updatePlatformFilter({
+                  liepin: {
+                    ...config.platform_filter_config.liepin,
                     exclude_headhunter_jobs: checked,
                   },
                 })

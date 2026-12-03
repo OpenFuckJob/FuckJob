@@ -3,7 +3,7 @@ use crate::dao::store::{BatchResult, JsonStore};
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 static STORE: OnceLock<JsonStore<JobDetail>> = OnceLock::new();
 
@@ -32,6 +32,11 @@ pub fn list() -> Result<Vec<JobDetail>> {
     store().load_all()
 }
 
+/// 零拷贝只读列表（命中缓存直接共享 `Arc<Vec<JobDetail>>`，适合高频扫描/统计路径）。
+pub fn list_shared() -> Result<Arc<Vec<JobDetail>>> {
+    store().load_all_shared()
+}
+
 /// 在初始化前也能安全调用的只读列表（供托盘刷新等非关键路径使用）。
 pub fn try_list() -> Vec<JobDetail> {
     STORE
@@ -40,27 +45,39 @@ pub fn try_list() -> Vec<JobDetail> {
         .unwrap_or_default()
 }
 
+/// 在初始化前也能安全调用的零拷贝只读列表（供同公司护栏、托盘刷新、提醒扫描使用）。
+pub fn try_list_shared() -> Arc<Vec<JobDetail>> {
+    STORE
+        .get()
+        .and_then(|store| store.load_all_shared().ok())
+        .unwrap_or_else(|| Arc::new(Vec::new()))
+}
+
 pub fn get_by_id(id: &str) -> Result<Option<JobDetail>> {
     store().get_by_id(id)
 }
 
 /// 平台侧有时会给出带/不带平台前缀的岗位标识，按两种形式查找归属。
 pub fn find_by_platform_job_id(platform: &str, id: &str) -> Result<Option<JobDetail>> {
-    if let Some(job) = get_by_id(id)? {
-        return Ok(Some(job));
+    let jobs = store().load_all_shared()?;
+    if let Some(job) = jobs.iter().find(|job| job.id == id) {
+        return Ok(Some(job.clone()));
     }
     let prefixed = format!("{platform}:{id}");
-    if let Some(job) = get_by_id(&prefixed)? {
-        return Ok(Some(job));
+    if let Some(job) = jobs.iter().find(|job| job.id == prefixed) {
+        return Ok(Some(job.clone()));
     }
-    Ok(list()?.into_iter().find(|job| {
-        job.platform.eq_ignore_ascii_case(platform)
-            && job
-                .id
-                .strip_prefix(&format!("{platform}:"))
-                .unwrap_or(&job.id)
-                == id
-    }))
+    Ok(jobs
+        .iter()
+        .find(|job| {
+            job.platform.eq_ignore_ascii_case(platform)
+                && job
+                    .id
+                    .strip_prefix(&format!("{platform}:"))
+                    .unwrap_or(&job.id)
+                    == id
+        })
+        .cloned())
 }
 
 pub fn create(mut job: JobDetail) -> Result<()> {
@@ -155,7 +172,7 @@ pub fn delete_many(ids: &[String]) -> Result<usize> {
 /// 统计某个平台今天已新建联的岗位数，用于反封号每日配额护栏与工作台进度展示。
 pub fn count_today_for_platform(platform: &str) -> Result<u32> {
     let today_prefix = chrono::Local::now().format("%Y-%m-%d").to_string();
-    let jobs = store().load_all()?;
+    let jobs = store().load_all_shared()?;
     Ok(count_jobs_on_date_for_platform(&jobs, platform, &today_prefix))
 }
 
@@ -185,7 +202,7 @@ pub fn count_by_company_normalized(company_name: &str) -> Result<u32> {
     if target.is_empty() {
         return Ok(0);
     }
-    let jobs = store().load_all()?;
+    let jobs = store().load_all_shared()?;
     Ok(count_by_company_normalized_in(&jobs, company_name))
 }
 

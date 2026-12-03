@@ -1,5 +1,5 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Alert, Badge, Button, ConfigProvider, Spin, Tooltip, Typography, message as antdMessage, theme as antdTheme } from "antd";
+import { Alert, App as AntdApp, Badge, Button, ConfigProvider, Spin, Tooltip, Typography, theme as antdTheme } from "antd";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import "./App.css";
@@ -115,6 +115,59 @@ const moveAt = <T,>(items: T[], index: number, offset: -1 | 1) => {
   return next;
 };
 
+function isSameJsonPayload<T>(prev: T, next: T): boolean {
+  if (prev === next) return true;
+  return JSON.stringify(prev) === JSON.stringify(next);
+}
+
+function areJobListsEqual(prev: JobListItem[], next: JobListItem[]): boolean {
+  if (prev === next) return true;
+  if (prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i += 1) {
+    const a = prev[i];
+    const b = next[i];
+    if (a === b) continue;
+    if (
+      a.id !== b.id ||
+      a.updated_at !== b.updated_at ||
+      a.created_at !== b.created_at ||
+      a.communication_status !== b.communication_status ||
+      a.effective_stage !== b.effective_stage ||
+      a.pipeline_stage !== b.pipeline_stage ||
+      a.unread_count !== b.unread_count ||
+      a.is_reply !== b.is_reply ||
+      a.is_send_resume !== b.is_send_resume ||
+      a.resume_delivery_pending !== b.resume_delivery_pending ||
+      a.latest_message !== b.latest_message ||
+      a.latest_message_at !== b.latest_message_at ||
+      a.latest_message_received !== b.latest_message_received ||
+      a.platform_status_tag !== b.platform_status_tag ||
+      a.interview_at !== b.interview_at ||
+      a.notes !== b.notes ||
+      a.title !== b.title ||
+      a.company_name !== b.company_name ||
+      a.salary !== b.salary ||
+      a.location !== b.location ||
+      a.recruiter_active_time !== b.recruiter_active_time ||
+      a.pre_match_score !== b.pre_match_score ||
+      a.pre_match_reason !== b.pre_match_reason ||
+      a.detail !== b.detail ||
+      a.source_url !== b.source_url ||
+      JSON.stringify(a.interview_rounds ?? null) !== JSON.stringify(b.interview_rounds ?? null) ||
+      JSON.stringify(a.offer_package ?? null) !== JSON.stringify(b.offer_package ?? null) ||
+      JSON.stringify(a.extracted_interview_hint ?? null) !==
+        JSON.stringify(b.extracted_interview_hint ?? null) ||
+      JSON.stringify(a.cross_platform_siblings ?? null) !==
+        JSON.stringify(b.cross_platform_siblings ?? null) ||
+      JSON.stringify(a.company_reply_stats ?? null) !==
+        JSON.stringify(b.company_reply_stats ?? null)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function MainShell({
   config,
   update,
@@ -172,7 +225,7 @@ function MainShell({
   const taskRefreshPromiseRef = useRef<Promise<void> | null>(null);
   const jobsRefreshPromiseRef = useRef<Promise<void> | null>(null);
   const jobsRefreshDirtyRef = useRef(false);
-  const [messageApi, messageContextHolder] = antdMessage.useMessage();
+  const { message: messageApi } = AntdApp.useApp();
   const manualReview = useManualReview();
 
   const unreadTotal = useMemo(
@@ -244,11 +297,14 @@ function MainShell({
             const sorted = [...jobsRes.data].sort((a, b) =>
               b.created_at.localeCompare(a.created_at),
             );
-            setCachedJobs(sorted);
+            setCachedJobs((prev) => (areJobListsEqual(prev, sorted) ? prev : sorted));
             setJobsLoaded(true);
           }
           if (syncRes?.success && syncRes.data) {
-            setSyncMetaList(syncRes.data);
+            const nextSyncMeta = syncRes.data;
+            setSyncMetaList((prev) =>
+              isSameJsonPayload(prev, nextSyncMeta) ? prev : nextSyncMeta,
+            );
           }
         } catch {
           // ignore transient errors
@@ -292,7 +348,8 @@ function MainShell({
       try {
         const res = await invoke<CommandResult<JobTaskOverview>>("get_job_task_status");
         if (res.success && res.data) {
-          setTasks(res.data.tasks);
+          const nextTasks = res.data.tasks;
+          setTasks((prev) => (isSameJsonPayload(prev, nextTasks) ? prev : nextTasks));
         }
       } catch {
         // ignore transient poll errors
@@ -375,8 +432,13 @@ function MainShell({
   }, [messageApi]);
 
   const triggerPlatformSync = useCallback(
-    async (targetPlatform: "boss" | "liepin") => {
-      const label = targetPlatform === "boss" ? "BOSS" : "猎聘";
+    async (targetPlatform: "boss" | "liepin" | "51job") => {
+      const label =
+        targetPlatform === "boss"
+          ? "BOSS"
+          : targetPlatform === "liepin"
+            ? "猎聘"
+            : "51job";
       setActiveTab("job-data");
       const hide = messageApi.loading(`正在同步 ${label} 状态…`, 0);
       updateSyncRunningCount(1);
@@ -430,6 +492,8 @@ function MainShell({
         void triggerPlatformSync("boss");
       } else if (action === "sync_liepin") {
         void triggerPlatformSync("liepin");
+      } else if (action === "sync_51job" || action === "sync_job51") {
+        void triggerPlatformSync("51job");
       } else if (action === "open_workspace") {
         setActiveTab("workspace");
       } else if (action === "open_jobs") {
@@ -958,7 +1022,6 @@ function MainShell({
 
   return (
     <main className="app-shell">
-      {messageContextHolder}
       <header className="app-header">
         <div className="app-brand">
           <OfferFlowLogo size={32} className="app-brand-logo" />
@@ -1136,10 +1199,58 @@ function MainShell({
 export default function App() {
   const app = useAppConfig();
   const { mode: themeMode, isDark, cycleMode } = useThemeMode();
+  const antdConfigTheme = useMemo(
+    () => ({
+      algorithm: isDark ? antdTheme.darkAlgorithm : antdTheme.defaultAlgorithm,
+      token: {
+        colorPrimary: isDark ? "#6366f1" : "#4f46e5",
+        borderRadius: 10,
+        fontFamily:
+          "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'SF Pro Display', 'Inter', 'PingFang SC', 'Segoe UI', Roboto, sans-serif",
+        ...(isDark
+          ? {
+              colorBgContainer: "#11141d",
+              colorBgElevated: "#181d2b",
+              colorTextBase: "#f3f5fa",
+              colorTextSecondary: "#98a4bc",
+              colorBorder: "rgba(255, 255, 255, 0.09)",
+            }
+          : {
+              colorBgContainer: "#ffffff",
+              colorTextBase: "#0c111d",
+              colorTextSecondary: "#5b677f",
+            }),
+      },
+      components: {
+        Card: {
+          paddingLG: 20,
+        },
+        Button: {
+          borderRadius: 9,
+          fontWeight: 500,
+        },
+        Tabs: {
+          cardBg: isDark ? "#0d1018" : "#f7f8fb",
+        },
+        Slider: {
+          railSize: 6,
+          handleSize: 12,
+          handleSizeHover: 14,
+          handleLineWidth: 3,
+          handleLineWidthHover: 4,
+          railBg: isDark ? "#283044" : "#e2e6f0",
+          railHoverBg: isDark ? "#3b4661" : "#cbd3e3",
+          trackBg: isDark ? "#6366f1" : "#4f46e5",
+          trackHoverBg: isDark ? "#818cf8" : "#4338ca",
+        },
+      },
+    }),
+    [isDark],
+  );
   if (app.status === "loading" && !app.config) {
     return (
       <main className="app-loading">
-        <Spin size="large" tip="正在加载本地配置" />
+        <Spin size="large" description="正在加载本地配置" />
       </main>
     );
   }
@@ -1158,81 +1269,37 @@ export default function App() {
   }
 
   return (
-    <UpdaterProvider>
-      <ConfigProvider
-        theme={{
-          algorithm: isDark ? antdTheme.darkAlgorithm : antdTheme.defaultAlgorithm,
-          token: {
-            colorPrimary: isDark ? "#6366f1" : "#4f46e5",
-            borderRadius: 10,
-            fontFamily:
-              "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'SF Pro Display', 'Inter', 'PingFang SC', 'Segoe UI', Roboto, sans-serif",
-            ...(isDark
-              ? {
-                  colorBgContainer: "#11141d",
-                  colorBgElevated: "#181d2b",
-                  colorTextBase: "#f3f5fa",
-                  colorTextSecondary: "#98a4bc",
-                  colorBorder: "rgba(255, 255, 255, 0.09)",
-                }
-              : {
-                  colorBgContainer: "#ffffff",
-                  colorTextBase: "#0c111d",
-                  colorTextSecondary: "#5b677f",
-                }),
-          },
-          components: {
-            Card: {
-              paddingLG: 20,
-            },
-            Button: {
-              borderRadius: 9,
-              fontWeight: 500,
-            },
-            Tabs: {
-              cardBg: isDark ? "#0d1018" : "#f7f8fb",
-            },
-            Slider: {
-              railSize: 6,
-              handleSize: 12,
-              handleSizeHover: 14,
-              handleLineWidth: 3,
-              handleLineWidthHover: 4,
-              railBg: isDark ? "#283044" : "#e2e6f0",
-              railHoverBg: isDark ? "#3b4661" : "#cbd3e3",
-              trackBg: isDark ? "#6366f1" : "#4f46e5",
-              trackHoverBg: isDark ? "#818cf8" : "#4338ca",
-            },
-          },
-        }}
-      >
-        <AutoUpdaterModal />
-        {!app.config.onboarding_completed ? (
-          <Suspense
-            fallback={
-              <main className="app-loading">
-                <Spin size="large" />
-              </main>
-            }
-          >
-            <Onboarding config={app.config} onFinish={app.save} />
-          </Suspense>
-        ) : (
-          <MainShell
-            config={app.config}
-            update={app.updateConfig}
-            save={app.save}
-            status={app.status}
-            message={app.message}
-            dirty={app.dirty}
-            importConfig={app.importConfig}
-            exportConfig={app.exportConfig}
-            onConfigImported={app.load}
-            themeMode={themeMode}
-            onCycleTheme={cycleMode}
-          />
-        )}
-      </ConfigProvider>
-    </UpdaterProvider>
+    <ConfigProvider theme={antdConfigTheme}>
+      <AntdApp>
+        <UpdaterProvider>
+          <AutoUpdaterModal />
+          {!app.config.onboarding_completed ? (
+            <Suspense
+              fallback={
+                <main className="app-loading">
+                  <Spin size="large" />
+                </main>
+              }
+            >
+              <Onboarding config={app.config} onFinish={app.save} />
+            </Suspense>
+          ) : (
+            <MainShell
+              config={app.config}
+              update={app.updateConfig}
+              save={app.save}
+              status={app.status}
+              message={app.message}
+              dirty={app.dirty}
+              importConfig={app.importConfig}
+              exportConfig={app.exportConfig}
+              onConfigImported={app.load}
+              themeMode={themeMode}
+              onCycleTheme={cycleMode}
+            />
+          )}
+        </UpdaterProvider>
+      </AntdApp>
+    </ConfigProvider>
   );
 }

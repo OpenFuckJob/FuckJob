@@ -724,10 +724,11 @@ export class FakeTauriBackend {
       }
 
       case "sync_platform_status": {
-        const rawPlatform = args.platform as "boss" | "liepin" | null | undefined;
-        const platforms: Array<"boss" | "liepin"> = rawPlatform
-          ? [rawPlatform]
-          : ["boss", "liepin"];
+        const rawPlatform = args.platform as "boss" | "liepin" | "51job" | "job51" | null | undefined;
+        const normalizedPlatform = rawPlatform === "job51" ? "51job" : rawPlatform;
+        const platforms: Array<"boss" | "liepin" | "51job"> = normalizedPlatform
+          ? [normalizedPlatform]
+          : ["boss", "liepin", "51job"];
         const nowStr = nowIsoLocal();
         const nowMs = Date.now();
         let scanned = 0;

@@ -393,7 +393,7 @@ export function BasicSettingsView({
           </Button>
         </div>
 
-        <Space direction="vertical" size={16} style={{ width: "100%" }}>
+        <Space orientation="vertical" size={16} style={{ width: "100%" }}>
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--of-border)] bg-[var(--of-surface-subtle)] px-4 py-3">
             <div className="flex items-center gap-3">
               <FilePdfOutlined className="text-xl text-rose-500" />

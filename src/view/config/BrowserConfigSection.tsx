@@ -62,7 +62,7 @@ export function BrowserConfigSection({
   };
 
   return (
-    <Space direction="vertical" size="large" className="w-full">
+    <Space orientation="vertical" size="large" className="w-full">
       <Title
         level={4}
         className="text-slate-900! m-0! flex items-center gap-2"
@@ -132,40 +132,30 @@ export function BrowserConfigSection({
         </>
       )}
 
-      <Form.Item
-        label="用户数据目录"
-        name={["browser_config", "user_data_dir"]}
-      >
-        <Input
-          placeholder="选择或输入本地目录路径"
-          onChange={(e) => onChange({ user_data_dir: e.target.value })}
-          addonAfter={
-            <Button type="text" size="small" onClick={() => void selectUserDataDir()}>
-              选择目录
-            </Button>
-          }
-        />
+      <Form.Item label="用户数据目录">
+        <Space.Compact style={{ width: "100%" }}>
+          <Form.Item noStyle name={["browser_config", "user_data_dir"]}>
+            <Input
+              placeholder="选择或输入本地目录路径"
+              onChange={(e) => onChange({ user_data_dir: e.target.value })}
+            />
+          </Form.Item>
+          <Button onClick={() => void selectUserDataDir()}>选择目录</Button>
+        </Space.Compact>
       </Form.Item>
 
-      <Form.Item
-        label="浏览器路径"
-        name={["browser_config", "chrome_exe_path"]}
-      >
-        <Input
-          placeholder="留空则自动检测"
-          onChange={(e) =>
-            onChange({ chrome_exe_path: e.target.value || null })
-          }
-          addonAfter={
-            <Button
-              type="text"
-              size="small"
-              onClick={() => void selectChromeExePath()}
-            >
-              选择文件
-            </Button>
-          }
-        />
+      <Form.Item label="浏览器路径">
+        <Space.Compact style={{ width: "100%" }}>
+          <Form.Item noStyle name={["browser_config", "chrome_exe_path"]}>
+            <Input
+              placeholder="留空则自动检测"
+              onChange={(e) =>
+                onChange({ chrome_exe_path: e.target.value || null })
+              }
+            />
+          </Form.Item>
+          <Button onClick={() => void selectChromeExePath()}>选择文件</Button>
+        </Space.Compact>
       </Form.Item>
 
       <Form.Item

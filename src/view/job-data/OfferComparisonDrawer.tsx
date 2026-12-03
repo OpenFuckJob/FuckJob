@@ -441,7 +441,7 @@ export default function OfferComparisonDrawer({
   return (
     <Drawer
       title={rows.length > 0 ? `Offer 对比 · ${rows.length}` : "Offer 对比"}
-      width={840}
+      size={840}
       open={open}
       onClose={onClose}
       destroyOnHidden

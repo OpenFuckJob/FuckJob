@@ -2577,6 +2577,72 @@ mod communication_status_tests {
     }
 
     #[test]
+    fn crm_patch_and_job_update_normalize_relative_chinese_dates_without_altering_explicit_or_freeform() {
+        use crate::dao::company_history_dao::CompanyHistoryRecord;
+        use crate::dao::model::InterviewRound;
+        use crate::dao::store::JsonStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let jobs_store = JsonStore::<JobDetail>::new(dir.path(), "job_details.json").unwrap();
+        let history_store =
+            JsonStore::<CompanyHistoryRecord>::new(dir.path(), "company_history.json").unwrap();
+        jobs_store.insert(job("crm-rel-1")).unwrap();
+
+        let patch: super::JobCrmPatch = serde_json::from_str(
+            r#"{
+                "interview_at": "明天 10:00",
+                "interview_rounds": [
+                    { "id": "r1", "round_name": "一面", "scheduled_at": "今天下午3点" },
+                    { "id": "r2", "round_name": "二面", "scheduled_at": "后天 14:30" },
+                    { "id": "r3", "round_name": "三面", "scheduled_at": "2026-12-10 16:00" },
+                    { "id": "r4", "round_name": "终面", "scheduled_at": "待 HR 确认时间" }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let saved = super::apply_crm_patch_in(
+            &jobs_store,
+            &history_store,
+            "crm-rel-1",
+            patch,
+            "2026-12-02 11:00:00",
+            1_760_000_000_000,
+        )
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(saved.interview_at.as_deref(), Some("2026-12-03 10:00"));
+        assert_eq!(saved.interview_rounds[0].scheduled_at.as_deref(), Some("2026-12-02 15:00"));
+        assert_eq!(saved.interview_rounds[1].scheduled_at.as_deref(), Some("2026-12-04 14:30"));
+        assert_eq!(saved.interview_rounds[2].scheduled_at.as_deref(), Some("2026-12-10 16:00"));
+        assert_eq!(saved.interview_rounds[3].scheduled_at.as_deref(), Some("待 HR 确认时间"));
+
+        // Direct job_update normalization helper covers both interview_at and rounds
+        let mut raw_job = job("crm-rel-2");
+        raw_job.interview_at = Some("大后天上午九点".into());
+        raw_job.interview_rounds = vec![
+            InterviewRound {
+                id: "u1".into(),
+                round_name: "一面".into(),
+                scheduled_at: Some("明天下午2点半".into()),
+                ..Default::default()
+            },
+            InterviewRound {
+                id: "u2".into(),
+                round_name: "二面".into(),
+                scheduled_at: Some("今天下午".into()),
+                ..Default::default()
+            },
+        ];
+        let now = super::parse_local_datetime("2026-12-02 11:00:00").unwrap();
+        super::normalize_job_relative_interview_times(&mut raw_job, now);
+        assert_eq!(raw_job.interview_at.as_deref(), Some("2026-12-05 09:00"));
+        assert_eq!(raw_job.interview_rounds[0].scheduled_at.as_deref(), Some("2026-12-03 14:30"));
+        assert_eq!(raw_job.interview_rounds[1].scheduled_at.as_deref(), Some("今天下午"));
+    }
+
+    #[test]
     fn concurrent_crm_patch_and_rpa_patch_do_not_clobber_each_other() {
         use crate::dao::company_history_dao::CompanyHistoryRecord;
         use crate::dao::model::InterviewRound;
@@ -4624,11 +4690,61 @@ fn normalize_crm_text(value: Option<String>) -> Option<String> {
     value.filter(|s| !s.trim().is_empty())
 }
 
+fn normalize_crm_interview_time(
+    value: Option<String>,
+    now: chrono::DateTime<Local>,
+) -> Option<String> {
+    normalize_crm_text(value)
+        .map(|text| crate::reminder::normalize_relative_interview_time(&text, now))
+}
+
+fn normalize_interview_rounds_relative_times(
+    rounds: &[InterviewRound],
+    now: chrono::DateTime<Local>,
+) -> Vec<InterviewRound> {
+    rounds
+        .iter()
+        .cloned()
+        .map(|mut round| {
+            round.scheduled_at = round.scheduled_at.map(|raw| {
+                if raw.trim().is_empty() {
+                    raw
+                } else {
+                    crate::reminder::normalize_relative_interview_time(&raw, now)
+                }
+            });
+            round
+        })
+        .collect()
+}
+
+fn normalize_job_relative_interview_times(job: &mut JobDetail, now: chrono::DateTime<Local>) {
+    if let Some(raw) = job.interview_at.as_deref() {
+        if !raw.trim().is_empty() {
+            let normalized = crate::reminder::normalize_relative_interview_time(raw, now);
+            if normalized != raw {
+                job.interview_at = Some(normalized);
+            }
+        }
+    }
+    for round in &mut job.interview_rounds {
+        if let Some(raw) = round.scheduled_at.as_deref() {
+            if !raw.trim().is_empty() {
+                let normalized = crate::reminder::normalize_relative_interview_time(raw, now);
+                if normalized != raw {
+                    round.scheduled_at = Some(normalized);
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn apply_crm_patch_to_job(
     job: &mut JobDetail,
     patch: &JobCrmPatch,
     now_str: &str,
 ) -> bool {
+    let now = parse_local_datetime(now_str).unwrap_or_else(Local::now);
     let mut changed = false;
     if let Some(stage) = patch.pipeline_stage {
         if job.pipeline_stage != stage {
@@ -4637,7 +4753,7 @@ pub(crate) fn apply_crm_patch_to_job(
         }
     }
     if let Some(ref interview_at) = patch.interview_at {
-        let next = normalize_crm_text(interview_at.clone());
+        let next = normalize_crm_interview_time(interview_at.clone(), now);
         if job.interview_at != next {
             job.interview_at = next;
             changed = true;
@@ -4651,8 +4767,9 @@ pub(crate) fn apply_crm_patch_to_job(
         }
     }
     if let Some(ref rounds) = patch.interview_rounds {
-        if &job.interview_rounds != rounds {
-            job.interview_rounds = rounds.clone();
+        let normalized_rounds = normalize_interview_rounds_relative_times(rounds, now);
+        if job.interview_rounds != normalized_rounds {
+            job.interview_rounds = normalized_rounds;
             changed = true;
         }
     }
@@ -4720,7 +4837,9 @@ pub async fn job_update_crm(id: String, patch: JobCrmPatch) -> CommandResult<Job
 
 #[tauri::command]
 pub fn job_update(id: String, mut job: JobDetail) -> CommandResult<()> {
-    job.updated_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let now = Local::now();
+    job.updated_at = now.format("%Y-%m-%d %H:%M:%S").to_string();
+    normalize_job_relative_interview_times(&mut job, now);
     let mark_rejected_payload = (job.pipeline_stage == Some(JobPipelineStage::Rejected)).then(|| {
         (
             job.company_name.clone(),

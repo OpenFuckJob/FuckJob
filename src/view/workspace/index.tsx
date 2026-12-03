@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
   Button,
@@ -34,6 +34,7 @@ import {
   IconCalendarSpark,
   IconClockRepeat,
   IconPlaySolid,
+  IconRefreshSync,
   IconReplyPulse,
   IconResumeDoc,
   IconShieldCheck,
@@ -466,7 +467,7 @@ const VALID_MODES_BY_PLATFORM: Record<PlatformKind, readonly FlowMode[]> = {
     "polling_reply",
     "sync_chat_history",
   ],
-  "51job": ["job_hunting", "periodic_job_hunting"],
+  "51job": ["job_hunting", "periodic_job_hunting", "sync_chat_history"],
 };
 
 export function getRememberedModeKey(platform: PlatformKind): string {
@@ -752,8 +753,9 @@ const WorkspacePage = ({
   const [auditInitialCategory, setAuditInitialCategory] = useState<string>("all");
   const [auditProfileId, setAuditProfileId] = useState<string | null>(null);
   const [llmUsage, setLlmUsage] = useState<LlmUsageSummary | null>(null);
+  const [messageApi, contextHolder] = message.useMessage();
   const usesExternalReview = onOpenManualReview !== undefined;
-  const manualReview = useManualReview(!usesExternalReview);
+  const manualReview = useManualReview(!usesExternalReview, messageApi);
   const [modalPlatform, setModalPlatform] = useState<PlatformKind>("boss");
   const [pendingStartPlatforms, setPendingStartPlatforms] = useState<
     Partial<Record<PlatformKind, boolean>>
@@ -780,18 +782,26 @@ const WorkspacePage = ({
   const [logLevelFilter, setLogLevelFilter] = useState<"all" | "warn_error">("all");
   const [logSearch, setLogSearch] = useState("");
   const logRef = useRef<HTMLPreElement>(null);
+  const logStickToBottomRef = useRef(true);
+  const prevLogScrollHeightRef = useRef(0);
   const previousActiveTaskIdsRef = useRef<Set<string>>(new Set());
   const taskRefreshPromiseRef = useRef<Promise<void> | null>(null);
-  const [messageApi, contextHolder] = message.useMessage();
 
-  const availableProfiles = getJobProfiles(config).filter((profile) => !profile.archived);
-  const activeProfile =
-    availableProfiles.find((profile) => profile.id === selectedProfileId) ??
-    getDefaultJobProfile(config);
-  const availableProfileIdSet = new Set(availableProfiles.map((profile) => profile.id));
-  const effectivePeriodicProfileIds = periodicProfileIds.filter((id) =>
-    availableProfileIdSet.has(id),
+  const availableProfiles = useMemo(
+    () => getJobProfiles(config).filter((profile) => !profile.archived),
+    [config],
   );
+  const activeProfile = useMemo(
+    () =>
+      availableProfiles.find((profile) => profile.id === selectedProfileId) ??
+      getDefaultJobProfile(config),
+    [availableProfiles, config, selectedProfileId],
+  );
+  const effectivePeriodicProfileIds = useMemo(() => {
+    const availableProfileIdSet = new Set(availableProfiles.map((profile) => profile.id));
+    return periodicProfileIds.filter((id) => availableProfileIdSet.has(id));
+  }, [availableProfiles, periodicProfileIds]);
+  const effectivePeriodicPrimaryProfileId = effectivePeriodicProfileIds[0] ?? activeProfile.id;
 
   const loadJobs = useCallback(async () => {
     try {
@@ -1028,7 +1038,7 @@ const WorkspacePage = ({
       selectedMode === "job_hunting" || selectedMode === "periodic_job_hunting";
     const readinessProfileId =
       selectedMode === "periodic_job_hunting"
-        ? effectivePeriodicProfileIds[0] ?? activeProfile.id
+        ? effectivePeriodicPrimaryProfileId
         : activeProfile.id;
     void invoke<CommandResult<ReadinessReport>>("get_readiness_report", {
       platform: modalPlatform,
@@ -1049,13 +1059,19 @@ const WorkspacePage = ({
     return () => {
       stale = true;
     };
-  }, [activeProfile.id, effectivePeriodicProfileIds, modalPlatform, selectedMode, startModalOpen]);
+  }, [
+    activeProfile.id,
+    effectivePeriodicPrimaryProfileId,
+    modalPlatform,
+    selectedMode,
+    startModalOpen,
+  ]);
 
-  useEffect(() => {
-    if (logRef.current) {
-      logRef.current.scrollTop = logRef.current.scrollHeight;
-    }
-  }, [logContent]);
+  const handleLogScroll = useCallback(() => {
+    const el = logRef.current;
+    if (!el) return;
+    logStickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 24;
+  }, []);
 
   const handleCheckEnv = useCallback(
     async (targetPlatform: PlatformKind) => {
@@ -1307,24 +1323,46 @@ const WorkspacePage = ({
     messageApi.success("日志已复制到剪贴板");
   }, [logContent, messageApi, selectedTaskId]);
 
-  const activeTasks = tasks.filter(isActiveJobTask);
-  const taskCounts = countJobTasks(tasks);
-  const pausedAuthCount = countPausedAuthTasks(tasks);
+  const {
+    activeTasks,
+    taskCounts,
+    pausedAuthCount,
+    queueTasks,
+    queuedPositionById,
+  } = useMemo(() => {
+    const nextActiveTasks = tasks.filter(isActiveJobTask);
+    const nextQueueTasks = sortTasksNewestFirst(tasks);
+    const queuedInOrder = sortTasksForQueue(tasks).filter((task) => task.status === "queued");
+    const posMap = new Map<string, number>();
+    queuedInOrder.forEach((task, idx) => {
+      posMap.set(task.task_id, idx + 1);
+    });
+    return {
+      activeTasks: nextActiveTasks,
+      taskCounts: countJobTasks(tasks),
+      pausedAuthCount: countPausedAuthTasks(tasks),
+      queueTasks: nextQueueTasks,
+      queuedPositionById: posMap,
+    };
+  }, [tasks]);
   const modalTaskStartPending = pendingStartPlatforms[modalPlatform] === true;
-  const queueTasks = sortTasksNewestFirst(tasks);
-  const visibleQueueTasks = filterTasksByPlatform(queueTasks, queueFilter);
-  const queuedTasksInExecutionOrder = sortTasksForQueue(tasks).filter(
-    (task) => task.status === "queued",
+  const visibleQueueTasks = useMemo(
+    () => filterTasksByPlatform(queueTasks, queueFilter),
+    [queueFilter, queueTasks],
   );
   const currentPlatformMeta = PLATFORM_META[platform];
   const currentEnvironment = environmentStates[platform];
-  const currentPlatformActiveTask = getActiveTaskForPlatform(tasks, platform);
+  const currentPlatformActiveTask = useMemo(
+    () => getActiveTaskForPlatform(tasks, platform),
+    [platform, tasks],
+  );
   const currentPlatformPausedAuthTask =
     currentPlatformActiveTask?.status === "paused_for_auth"
       ? currentPlatformActiveTask
       : null;
-  const currentPlatformHasRunningTask = activeTasks.some(
-    (task) => task.platform === platform && task.status !== "paused_for_auth",
+  const currentPlatformHasRunningTask = useMemo(
+    () => activeTasks.some((task) => task.platform === platform && task.status !== "paused_for_auth"),
+    [activeTasks, platform],
   );
   const currentStartPending = pendingStartPlatforms[platform] === true;
   const heroLaunchLabel = `开始 ${currentPlatformMeta.shortLabel} · ${getFlowModeLabel(currentRememberedMode)}`;
@@ -1334,39 +1372,99 @@ const WorkspacePage = ({
   const currentQrSrc = currentEnvironment.result?.qr_code_base64
     ? `data:image/png;base64,${currentEnvironment.result.qr_code_base64}`
     : null;
-  const selectedTask = selectedTaskId
-    ? tasks.find((task) => task.task_id === selectedTaskId) ?? null
-    : null;
-  const filteredLogLines = filterLogLines(logContent, selectedTaskId, logLevelFilter, logSearch);
+  const selectedTask = useMemo(
+    () => (selectedTaskId ? tasks.find((task) => task.task_id === selectedTaskId) ?? null : null),
+    [selectedTaskId, tasks],
+  );
+  const filteredLogLines = useMemo(
+    () => filterLogLines(logContent, selectedTaskId, logLevelFilter, logSearch),
+    [logContent, logLevelFilter, logSearch, selectedTaskId],
+  );
+
+  useEffect(() => {
+    if (logCollapsed) {
+      logStickToBottomRef.current = true;
+      prevLogScrollHeightRef.current = 0;
+      return;
+    }
+    const el = logRef.current;
+    if (!el) return;
+    const prevHeight = prevLogScrollHeightRef.current;
+    const wasNearBottom =
+      prevHeight === 0
+        ? el.scrollHeight - el.scrollTop - el.clientHeight <= 24 || el.scrollTop === 0
+        : prevHeight - el.scrollTop - el.clientHeight <= 24;
+    if (logStickToBottomRef.current && wasNearBottom) {
+      el.scrollTop = el.scrollHeight;
+    }
+    prevLogScrollHeightRef.current = el.scrollHeight;
+  }, [filteredLogLines, logCollapsed]);
 
   /* ── Derived metrics for top status strip ── */
-  const totalJobs = jobs.length;
-  const repliedCount = jobs.filter((j) => {
-    const stage = resolveWorkspaceEffectiveStage(j);
-    return (
-      j.is_reply ||
-      j.communication_status === "replied" ||
-      j.communication_status === "interview_invited" ||
-      (j.communication_status === "rejected" && j.latest_message_received === true) ||
-      (j.unread_count ?? 0) > 0 ||
-      stage === "replied" ||
-      stage === "interview_scheduled" ||
-      stage === "interviewing" ||
-      stage === "offer"
-    );
-  }).length;
-  const replyRate = totalJobs > 0 ? `${((repliedCount / totalJobs) * 100).toFixed(0)}%` : "—";
-  const interviewCount = jobs.filter((j) => {
-    const stage = resolveWorkspaceEffectiveStage(j);
-    return stage === "interview_scheduled" || stage === "interviewing" || stage === "offer";
-  }).length;
-  const offerCount = jobs.filter((j) => resolveWorkspaceEffectiveStage(j) === "offer").length;
-  const nextInterviewHint = formatNextInterviewHint(jobs);
+  const { totalJobs, repliedCount, replyRate, interviewCount, offerCount, nextInterviewHint } =
+    useMemo(() => {
+      const total = jobs.length;
+      let replied = 0;
+      let interviews = 0;
+      let offers = 0;
+      for (const job of jobs) {
+        const stage = resolveWorkspaceEffectiveStage(job);
+        if (
+          job.is_reply ||
+          job.communication_status === "replied" ||
+          job.communication_status === "interview_invited" ||
+          (job.communication_status === "rejected" && job.latest_message_received === true) ||
+          (job.unread_count ?? 0) > 0 ||
+          stage === "replied" ||
+          stage === "interview_scheduled" ||
+          stage === "interviewing" ||
+          stage === "offer"
+        ) {
+          replied += 1;
+        }
+        if (stage === "interview_scheduled" || stage === "interviewing" || stage === "offer") {
+          interviews += 1;
+        }
+        if (stage === "offer") {
+          offers += 1;
+        }
+      }
+      return {
+        totalJobs: total,
+        repliedCount: replied,
+        replyRate: total > 0 ? `${((replied / total) * 100).toFixed(0)}%` : "—",
+        interviewCount: interviews,
+        offerCount: offers,
+        nextInterviewHint: formatNextInterviewHint(jobs),
+      };
+    }, [jobs]);
   const pendingReviewCount = externalPendingReviewCount ?? manualReview.records.length;
   const pendingReviewUi = describePendingReview(pendingReviewCount);
 
   const dailyLimit =
     getPeriodicDeliveryConfig(config).max_greets_per_day ?? DEFAULT_MAX_GREETS_PER_DAY;
+  const platformTabStatuses = useMemo(
+    () => ({
+      boss: describePlatformTabStatus("boss", tasks, todayCounts, dailyLimit, jobs, syncMetaList),
+      liepin: describePlatformTabStatus(
+        "liepin",
+        tasks,
+        todayCounts,
+        dailyLimit,
+        jobs,
+        syncMetaList,
+      ),
+      "51job": describePlatformTabStatus(
+        "51job",
+        tasks,
+        todayCounts,
+        dailyLimit,
+        jobs,
+        syncMetaList,
+      ),
+    }),
+    [dailyLimit, jobs, syncMetaList, tasks, todayCounts],
+  );
   const todayUsed =
     platform === "boss"
       ? todayCounts.boss
@@ -1646,20 +1744,13 @@ const WorkspacePage = ({
             } as React.CSSProperties
           }
         >
-          <Space direction="vertical" size={16} style={{ width: "100%", flex: 1 }}>
+          <Space orientation="vertical" size={16} style={{ width: "100%", flex: 1 }}>
             {/* Bespoke platform selector with custom SVG badges */}
             <div className="ws-platform-tabs" role="tablist" aria-label="选择招聘平台">
               {PLATFORM_ORDER.map((value) => {
                 const meta = PLATFORM_META[value];
                 const active = platform === value;
-                const tabStatus = describePlatformTabStatus(
-                  value,
-                  tasks,
-                  todayCounts,
-                  dailyLimit,
-                  jobs,
-                  syncMetaList,
-                );
+                const tabStatus = platformTabStatuses[value];
                 return (
                   <button
                     key={value}
@@ -1964,10 +2055,7 @@ const WorkspacePage = ({
                 </div>
               )}
 
-              <div
-                className="ws-secondary-actions"
-                style={!currentPlatformMeta.supportsChat ? { gridTemplateColumns: "1fr" } : undefined}
-              >
+              <div className="ws-secondary-actions">
                 {currentPlatformMeta.supportsChat ? (
                   <>
                     <Button
@@ -1986,13 +2074,22 @@ const WorkspacePage = ({
                     </Button>
                   </>
                 ) : (
-                  <Button
-                    icon={<IconClockRepeat size={15} />}
-                    disabled={currentStartPending}
-                    onClick={() => openStartModal(platform, "periodic_job_hunting")}
-                  >
-                    周期定时投递
-                  </Button>
+                  <>
+                    <Button
+                      icon={<IconRefreshSync size={15} />}
+                      disabled={currentStartPending}
+                      onClick={() => openStartModal(platform, "sync_chat_history")}
+                    >
+                      同步投递状态
+                    </Button>
+                    <Button
+                      icon={<IconClockRepeat size={15} />}
+                      disabled={currentStartPending}
+                      onClick={() => openStartModal(platform, "periodic_job_hunting")}
+                    >
+                      周期定时投递
+                    </Button>
+                  </>
                 )}
               </div>
 
@@ -2097,9 +2194,7 @@ const WorkspacePage = ({
                 const isPausedAuth = task.status === "paused_for_auth";
                 const queuePosition =
                   task.status === "queued"
-                    ? queuedTasksInExecutionOrder.findIndex(
-                        (candidate) => candidate.task_id === task.task_id,
-                      ) + 1
+                    ? queuedPositionById.get(task.task_id) ?? null
                     : null;
                 return (
                   <div
@@ -2334,7 +2429,7 @@ const WorkspacePage = ({
           </Space>
         </div>
         {!logCollapsed && (
-          <pre ref={logRef} className="ws-log-terminal">
+          <pre ref={logRef} className="ws-log-terminal" onScroll={handleLogScroll}>
             {filteredLogLines.length === 0 ? (
               <span className="ws-log-line is-info">
                 {logContent.trim() ? "// 当前过滤条件下无匹配日志" : "// 暂无运行日志..."}
@@ -2376,7 +2471,7 @@ const WorkspacePage = ({
         >
           {FLOW_MODE_OPTIONS.filter((option) =>
             modalPlatform === "51job"
-              ? ["job_hunting", "periodic_job_hunting"].includes(option.key)
+              ? ["job_hunting", "periodic_job_hunting", "sync_chat_history"].includes(option.key)
               : true,
           ).map((option) => {
             const selected = selectedMode === option.key;
@@ -2396,12 +2491,18 @@ const WorkspacePage = ({
                 }}
               >
                 <Radio value={option.key}>
-                  <Typography.Text strong={selected}>{option.label}</Typography.Text>
+                  <Typography.Text strong={selected}>
+                    {modalPlatform === "51job" && option.key === "sync_chat_history"
+                      ? "同步投递状态"
+                      : option.label}
+                  </Typography.Text>
                 </Radio>
                 <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                   {modalPlatform === "51job" && option.key === "periodic_job_hunting"
                     ? "按防封间隔分批直接投递，等待期间不执行聊天。"
-                    : option.description}
+                    : modalPlatform === "51job" && option.key === "sync_chat_history"
+                      ? "同步前程无忧已投递岗位的投递与反馈状态。"
+                      : option.description}
                 </Typography.Text>
               </div>
             );
@@ -2479,7 +2580,7 @@ const WorkspacePage = ({
       {/* ── Per-task periodic drawer ── */}
       <Drawer
         title="微调本次周期参数"
-        width={740}
+        size={740}
         open={paramsDrawerOpen}
         onClose={closeParamsDrawer}
         zIndex={1100}

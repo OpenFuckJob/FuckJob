@@ -249,10 +249,29 @@ fn strip_region_prefixes(input: &str) -> String {
     }
 }
 
+fn is_placeholder_company_name(halfwidth_lower: &str) -> bool {
+    let compact: String = halfwidth_lower
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect();
+    matches!(
+        compact.as_str(),
+        "未知公司"
+            | "未知"
+            | "unknown"
+            | "n/a"
+            | "暂无"
+            | "-"
+            | "boss会话"
+            | "猎聘会话"
+            | "前程无忧会话"
+    )
+}
+
 /// 标准化公司法定实体名称，用于跨平台实体去重、同公司冷却与统计聚合。
 pub fn normalize_company_name(name: &str) -> String {
     let base = to_halfwidth_lowercase(name);
-    if base.is_empty() {
+    if base.is_empty() || is_placeholder_company_name(&base) {
         return String::new();
     }
 
@@ -869,6 +888,37 @@ mod tests {
         assert_eq!(normalize_company_name("(腾讯)"), "腾讯");
         assert_eq!(normalize_company_name("有限公司"), "有限公司");
         assert_eq!(normalize_company_name("   "), "");
+    }
+
+    #[test]
+    fn placeholder_company_names_normalize_to_empty_and_never_trigger_cap() {
+        for placeholder in [
+            "未知公司",
+            " 未知公司 ",
+            "未知",
+            "unknown",
+            "UNKNOWN",
+            "n/a",
+            "N/A",
+            "暂无",
+            "-",
+            "BOSS 会话",
+            "boss 会话",
+            "BOSS会话",
+            "boss会话",
+            "猎聘会话",
+            "前程无忧会话",
+        ] {
+            assert_eq!(
+                normalize_company_name(placeholder),
+                "",
+                "placeholder `{placeholder}` must normalize to empty string"
+            );
+            assert!(
+                company_greet_limit_reason(placeholder, 10, 1).is_none(),
+                "placeholder `{placeholder}` must never trigger company greet cap"
+            );
+        }
     }
 
     #[test]

@@ -324,7 +324,7 @@ export function Onboarding({
   return (
     <main className="app-loading">
       <Card style={{ width: 760, maxWidth: "94vw" }}>
-        <Space direction="vertical" size={18} style={{ width: "100%" }}>
+        <Space orientation="vertical" size={18} style={{ width: "100%" }}>
           <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
             <OfferFlowLogo size={44} className="app-brand-logo" />
             <Typography.Title level={3} style={{ margin: 0, letterSpacing: "-0.02em" }}>
@@ -343,7 +343,7 @@ export function Onboarding({
           />
 
           {step === 0 && (
-            <Space direction="vertical" size={14} style={{ width: "100%" }}>
+            <Space orientation="vertical" size={14} style={{ width: "100%" }}>
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
                 <div>
                   <Typography.Text strong style={{ display: "block", marginBottom: 6 }}>
@@ -468,7 +468,7 @@ export function Onboarding({
           )}
 
           {step === 1 && (
-            <Space direction="vertical" size={14} style={{ width: "100%" }}>
+            <Space orientation="vertical" size={14} style={{ width: "100%" }}>
               {browser ? (
                 <Alert
                   type={browser.browser_found && browser.user_data_dir_ok ? "success" : "warning"}
@@ -535,7 +535,7 @@ export function Onboarding({
           )}
 
           {step === 2 && (
-            <Space direction="vertical" size={14} style={{ width: "100%" }}>
+            <Space orientation="vertical" size={14} style={{ width: "100%" }}>
               <div>
                 <Typography.Text strong style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 8 }}>
                   <IconShieldCheck size={15} style={{ color: "var(--of-accent)" }} />

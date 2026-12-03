@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
-import { message } from "antd";
+import { App as AntdApp } from "antd";
+import type { MessageInstance } from "antd/es/message/interface";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { CommandResult } from "@/types/command";
@@ -14,9 +15,23 @@ const REFRESH_INTERVAL_MS = 30_000;
  * 单独抽成 hook 是因为它有两个消费方：工作台顶部的统计磁贴只要一个数字，
  * 抽屉才需要完整列表。同时将其独立于抽屉组件文件外，保证抽屉可真正按需拆包。
  */
-export function useManualReview(enabled = true) {
+export function useManualReview(enabled = true, messageApi?: MessageInstance) {
   const [records, setRecords] = useState<ManualReviewRecord[]>([]);
   const [loading, setLoading] = useState(enabled);
+  const { message: appMessage } = AntdApp.useApp();
+
+  const reportError = useCallback(
+    (content: string) => {
+      if (typeof messageApi?.error === "function") {
+        messageApi.error(content);
+      } else if (typeof appMessage?.error === "function") {
+        appMessage.error(content);
+      } else {
+        console.error(content);
+      }
+    },
+    [appMessage, messageApi],
+  );
 
   const refresh = useCallback(async () => {
     if (!enabled) return;
@@ -44,34 +59,37 @@ export function useManualReview(enabled = true) {
     };
   }, [enabled, refresh]);
 
-  const resolve = useCallback(async (record: ManualReviewRecord) => {
-    try {
-      const result = await invoke<CommandResult<null>>("manual_review_resolve", {
-        platform: record.platform,
-        conversationId: record.conversation_id,
-      });
-      if (!result.success) {
-        message.error(commandErrorMessage(result.error, "标记失败"));
-        return;
+  const resolve = useCallback(
+    async (record: ManualReviewRecord) => {
+      try {
+        const result = await invoke<CommandResult<null>>("manual_review_resolve", {
+          platform: record.platform,
+          conversationId: record.conversation_id,
+        });
+        if (!result.success) {
+          reportError(commandErrorMessage(result.error, "标记失败"));
+          return;
+        }
+        setRecords((current) => current.filter((item) => item.id !== record.id));
+      } catch (error) {
+        reportError(`标记失败：${error}`);
       }
-      setRecords((current) => current.filter((item) => item.id !== record.id));
-    } catch (error) {
-      message.error(`标记失败：${error}`);
-    }
-  }, []);
+    },
+    [reportError],
+  );
 
   const clear = useCallback(async () => {
     try {
       const result = await invoke<CommandResult<null>>("manual_review_clear");
       if (!result.success) {
-        message.error(commandErrorMessage(result.error, "清空失败"));
+        reportError(commandErrorMessage(result.error, "清空失败"));
         return;
       }
       setRecords([]);
     } catch (error) {
-      message.error(`清空失败：${error instanceof Error ? error.message : String(error)}`);
+      reportError(`清空失败：${error instanceof Error ? error.message : String(error)}`);
     }
-  }, []);
+  }, [reportError]);
 
   return { records, loading, refresh, resolve, clear };
 }

@@ -277,7 +277,7 @@ export function GlobalBlacklistSection({
         onOk={handleConfirmBatchImport}
         onCancel={() => setBatchModalOpen(false)}
       >
-        <Space direction="vertical" size={12} style={{ width: "100%" }}>
+        <Space orientation="vertical" size={12} style={{ width: "100%" }}>
           <div className="flex items-center justify-between gap-2">
             <Button
               size="small"
@@ -325,7 +325,7 @@ export function GlobalBlacklistSection({
           </Button>,
         ]}
       >
-        <Space direction="vertical" size={10} style={{ width: "100%" }}>
+        <Space orientation="vertical" size={10} style={{ width: "100%" }}>
           <Text type="secondary" className="text-xs">
             {exportSummary}
           </Text>
@@ -352,7 +352,7 @@ export function GlobalBlacklistSection({
           setImportError(null);
         }}
       >
-        <Space direction="vertical" size={12} style={{ width: "100%" }}>
+        <Space orientation="vertical" size={12} style={{ width: "100%" }}>
           <div>
             <Button
               size="small"

@@ -61,11 +61,20 @@ function loadJob51Catalog(): Promise<PreparedJob51Catalog> {
   return catalogPromise;
 }
 
+const JOB51_ISSUEDATE_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: "", label: "不限" },
+  { value: "0", label: "近 24 小时" },
+  { value: "1", label: "近 3 天" },
+  { value: "2", label: "近 1 周" },
+  { value: "3", label: "近 1 个月" },
+];
+
 export default function Job51FilterSection({ value, onChange }: {
   value?: Job51FilterConfig;
   onChange: (next: Job51FilterConfig) => void;
 }) {
   const [catalog, setCatalog] = useState<PreparedJob51Catalog | null>(cachedCatalog);
+  const [messageApi, messageContextHolder] = message.useMessage();
 
   useEffect(() => {
     if (catalog) return;
@@ -87,6 +96,7 @@ export default function Job51FilterSection({ value, onChange }: {
   const pathByCode = catalog?.pathByCode;
 
   return <Card size="small" className="mt-4" title="51job 专属筛选">
+    {messageContextHolder}
     <Form.Item label="51job 月薪范围">
       <Select aria-label="51job 月薪范围" mode="multiple" allowClear loading={loading} placeholder="全部月薪范围"
         value={config.salary} options={catalog?.salaryOptions ?? []}
@@ -100,14 +110,22 @@ export default function Job51FilterSection({ value, onChange }: {
         onChange={paths => {
           if (!pathByCode) return;
           const functions = [...new Set(paths.map(path => String(path[path.length - 1])).filter(code => pathByCode.has(code)))];
-          if (functions.length > 5) { void message.warning("51job 最多选择 5 个工作职能"); return; }
+          if (functions.length > 5) { void messageApi.warning("51job 最多选择 5 个工作职能"); return; }
           onChange({ ...config, functions });
         }} />
     </Form.Item>
-    <Form.Item label="51job 公司规模" className="mb-0!">
+    <Form.Item label="51job 公司规模">
       <Select aria-label="51job 公司规模" mode="multiple" allowClear loading={loading} placeholder="全部公司规模"
         value={config.company_size} options={catalog?.companySizeOptions ?? []}
         onChange={company_size => onChange({ ...config, company_size })} />
+    </Form.Item>
+    <Form.Item label="发布时间" className="mb-0!">
+      <Select
+        aria-label="发布时间"
+        value={config.issuedate ?? ""}
+        options={JOB51_ISSUEDATE_OPTIONS}
+        onChange={(issuedate) => onChange({ ...config, issuedate: issuedate || null })}
+      />
     </Form.Item>
   </Card>;
 }

@@ -9,7 +9,7 @@ use chrono::{Local, NaiveDateTime, TimeZone};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 const DAY_MS: i64 = 86_400_000;
 
@@ -137,6 +137,13 @@ pub fn try_list() -> Vec<CompanyHistoryRecord> {
         .get()
         .and_then(|store| store.load_all().ok())
         .unwrap_or_default()
+}
+
+pub fn try_list_shared() -> Arc<Vec<CompanyHistoryRecord>> {
+    STORE
+        .get()
+        .and_then(|store| store.load_all_shared().ok())
+        .unwrap_or_else(|| Arc::new(Vec::new()))
 }
 
 pub fn replace_all(items: Vec<CompanyHistoryRecord>) -> Result<()> {
@@ -542,8 +549,11 @@ pub fn check_company_guard(
     config: &JobFilterConfig,
     now_ms: i64,
 ) -> Option<CompanyGuardBlock> {
-    let history = try_list();
-    let jobs = job_detail_dao::try_list();
+    if verify::normalize_company_name(company_name).is_empty() {
+        return None;
+    }
+    let history = try_list_shared();
+    let jobs = job_detail_dao::try_list_shared();
     let signals = sync_state_dao::list_signals();
     evaluate_company_guard(
         company_name,
@@ -832,5 +842,60 @@ mod tests {
                 last_platform: "boss".to_string(),
             })
         );
+    }
+
+    #[test]
+    fn placeholder_company_names_never_poison_history_or_trigger_cooldown() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonStore::<CompanyHistoryRecord>::new(dir.path(), "company_history.json")
+            .unwrap();
+        let day0 = 1_760_000_000_000i64;
+
+        // Recording placeholder names is ignored completely
+        record_greet_in(&store, "boss-u1", "boss", "未知公司", "Rust 工程师", day0).unwrap();
+        record_greet_in(&store, "boss-u2", "boss", "BOSS 会话", "Rust 工程师", day0).unwrap();
+        mark_rejected_in(&store, "boss-u1", "未知公司", "boss", "Rust 工程师", day0).unwrap();
+        assert!(store.load_all_shared().unwrap().is_empty());
+
+        // Even if legacy JobDetail or history records already hold placeholder names,
+        // evaluate_company_guard never triggers cooldown or cross-platform duplicate
+        let mut cfg = default_app_config().job_filter_config;
+        cfg.company_cooldown_days = 14;
+        cfg.rejected_company_cooldown_days = 30;
+        cfg.enable_cross_platform_dedup = true;
+
+        let legacy_unknown = sample_job(
+            "liepin:u1",
+            "liepin",
+            "未知公司",
+            "Rust 工程师",
+            "2026-12-01 10:00:00",
+            Some(JobPipelineStage::Rejected),
+        );
+        let legacy_boss_chat = sample_job(
+            "boss:u2",
+            "boss",
+            "BOSS 会话",
+            "Rust 工程师",
+            "2026-12-01 10:00:00",
+            Some(JobPipelineStage::Rejected),
+        );
+        let now_ms = parse_local_datetime_ms("2026-12-02 10:00:00").unwrap();
+        for placeholder in ["未知公司", "BOSS 会话", "猎聘会话", "unknown"] {
+            assert_eq!(
+                evaluate_company_guard(
+                    placeholder,
+                    "Rust 工程师",
+                    "51job",
+                    &cfg,
+                    now_ms,
+                    &[],
+                    &[legacy_unknown.clone(), legacy_boss_chat.clone()],
+                    &HashMap::new(),
+                ),
+                None,
+                "placeholder `{placeholder}` must never trigger company guard"
+            );
+        }
     }
 }

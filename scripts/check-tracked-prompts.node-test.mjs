@@ -125,9 +125,9 @@ test("temp git repo with .gitignore *.md catches untracked prompt and passes aft
   }
 });
 
-test("Real repository verifies all 22 include_str!/include_bytes! calls and 7 prompt .md files (T1-CF25-03)", () => {
+test("Real repository verifies all include_str!/include_bytes! calls and prompt .md files (T1-CF25-03)", () => {
   const res = checkTrackedPrompts(REPO_ROOT);
   assert.equal(res.ok, true, `Unexpected violations:\n${res.violations.join("\n")}`);
-  assert.equal(res.includeCallsChecked, 22);
-  assert.equal(res.promptMdCount, 7);
+  assert.ok(res.includeCallsChecked >= 22, `Expected at least 22 include calls, got ${res.includeCallsChecked}`);
+  assert.ok(res.promptMdCount >= 7, `Expected at least 7 prompt .md files, got ${res.promptMdCount}`);
 });

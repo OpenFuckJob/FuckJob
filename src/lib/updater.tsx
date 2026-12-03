@@ -221,7 +221,7 @@ export function AutoUpdaterModal() {
       okButtonProps={{ loading: downloading, disabled: downloading }}
       cancelButtonProps={{ disabled: downloading }}
       closable={!downloading}
-      maskClosable={!downloading}
+      mask={{ closable: !downloading }}
       keyboard={!downloading}
       onOk={() => void install()}
       onCancel={dismissUpdate}

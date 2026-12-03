@@ -10,7 +10,7 @@ const SEND_REQUEST_RE = /chat\.send-push|chat\.send|send-push/i;
 const DAILY_CAP_RE = /今日沟通.*上限|沟通次数已达上限|今日打招呼.*上限|打招呼.*上限|次数已用完/;
 const PRIORITY_HINT_RE = /优先沟通/;
 const PRIORITY_FEATURE_RE = /(体验|购买|开通|支付|送\d+次|赠\d+次|扫码|¥|￥)/;
-const BLOCKING_MODAL_RE = /(登录|验证码|验证|手机号|密码|安全验证|扫码|滑块)/;
+const BLOCKING_MODAL_RE = /(登录|验证码|验证|手机号|密码|安全验证|扫码|滑块|账号异常|访问异常|账号风险|风险提示)/;
 
 function textOf(node) {
   return String(node?.innerText || node?.textContent || "").replace(/\s+/g, " ").trim();
