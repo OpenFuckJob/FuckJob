@@ -284,3 +284,19 @@ export function myJobPageReady51(doc) {
   }
   return { kind: 'loading' };
 }
+
+export function myJobSignature51(doc) {
+  return collectMyJobs51(doc)
+    .map((row) => `${row.job_id || `${row.company_name}|${row.title}`}:${row.status_text}`)
+    .join(',');
+}
+
+export function markMyJobNext51(doc) {
+  doc.querySelectorAll('[data-fj-51-myjob-next]').forEach((el) => el.removeAttribute('data-fj-51-myjob-next'));
+  const next = doc.querySelector('.el-pagination .btn-next');
+  if (!next || !visible51(next) || next.disabled || next.classList.contains('disabled') || next.getAttribute('aria-disabled') === 'true') {
+    return false;
+  }
+  next.setAttribute('data-fj-51-myjob-next', '1');
+  return true;
+}

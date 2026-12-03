@@ -63,10 +63,7 @@ pub fn job_open_source(app_handle: tauri::AppHandle, id: String) -> CommandResul
 
 #[tauri::command]
 pub fn job_list() -> CommandResult<Vec<JobDetail>> {
-    match job_detail_dao::list() {
-        Ok(list) => CommandResult::ok(list),
-        Err(e) => CommandResult::err(e.to_string()),
-    }
+    CommandResult::ok((*job_detail_dao::try_list_shared()).clone())
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
@@ -733,34 +730,35 @@ pub(crate) fn resolve_effective_stage(
 
 #[cfg(test)]
 fn build_job_list_items(jobs: Vec<JobDetail>, messages: Vec<ChatMessageRecord>) -> Vec<JobListItem> {
-    build_job_list_items_with_signals(jobs, messages, &HashMap::new())
+    build_job_list_items_with_signals(&jobs, &messages, &HashMap::new())
 }
 
 fn build_job_list_items_with_signals(
-    jobs: Vec<JobDetail>,
-    messages: Vec<ChatMessageRecord>,
+    jobs: &[JobDetail],
+    messages: &[ChatMessageRecord],
     signals: &HashMap<String, SyncedJobSignal>,
 ) -> Vec<JobListItem> {
-    let mut replied_job_ids = HashSet::new();
-    let mut latest_rejected_at: HashMap<String, (i64, i64)> = HashMap::new();
-    let mut latest_interview_at: HashMap<String, (i64, i64)> = HashMap::new();
-    let mut latest_received_ts_by_job_id: HashMap<String, i64> = HashMap::new();
-    let mut latest_messages_by_job_id: HashMap<String, ChatMessageRecord> = HashMap::new();
-    let mut received_messages_by_job_id: HashMap<String, Vec<ChatMessageRecord>> = HashMap::new();
+    let mut replied_job_ids: HashSet<&str> = HashSet::new();
+    let mut latest_rejected_at: HashMap<&str, (i64, i64)> = HashMap::new();
+    let mut latest_interview_at: HashMap<&str, (i64, i64)> = HashMap::new();
+    let mut latest_received_ts_by_job_id: HashMap<&str, i64> = HashMap::new();
+    let mut latest_messages_by_job_id: HashMap<&str, &ChatMessageRecord> = HashMap::new();
+    let mut received_messages_by_job_id: HashMap<&str, Vec<&ChatMessageRecord>> = HashMap::new();
 
     for message in messages
-        .into_iter()
+        .iter()
         .filter(|message| !message.job_id.is_empty() && !message.text.trim().is_empty())
     {
+        let job_id = message.job_id.as_str();
         if message.received {
-            replied_job_ids.insert(message.job_id.clone());
+            replied_job_ids.insert(job_id);
             received_messages_by_job_id
-                .entry(message.job_id.clone())
+                .entry(job_id)
                 .or_default()
-                .push(message.clone());
+                .push(message);
             let key = (message.time, message.mid);
             latest_received_ts_by_job_id
-                .entry(message.job_id.clone())
+                .entry(job_id)
                 .and_modify(|ts| {
                     if message.time > *ts {
                         *ts = message.time;
@@ -769,7 +767,7 @@ fn build_job_list_items_with_signals(
                 .or_insert(message.time);
             if is_explicit_rejection(&message.text) {
                 latest_rejected_at
-                    .entry(message.job_id.clone())
+                    .entry(job_id)
                     .and_modify(|cur| {
                         if key > *cur {
                             *cur = key;
@@ -778,7 +776,7 @@ fn build_job_list_items_with_signals(
                     .or_insert(key);
             } else if is_interview_invite(&message.text) {
                 latest_interview_at
-                    .entry(message.job_id.clone())
+                    .entry(job_id)
                     .and_modify(|cur| {
                         if key > *cur {
                             *cur = key;
@@ -789,17 +787,19 @@ fn build_job_list_items_with_signals(
         }
 
         let should_replace = latest_messages_by_job_id
-            .get(&message.job_id)
+            .get(job_id)
             .map(|current| (message.time, message.mid) > (current.time, current.mid))
             .unwrap_or(true);
         if should_replace {
-            latest_messages_by_job_id.insert(message.job_id.clone(), message);
+            latest_messages_by_job_id.insert(job_id, message);
         }
     }
 
-    let mut items = jobs.into_iter()
+    let mut items = jobs
+        .iter()
         .map(|job| {
-            let signal = signals.get(&job.id);
+            let job_id = job.id.as_str();
+            let signal = signals.get(job_id);
             let unread_count = signal.map(|s| s.unread_count).unwrap_or(0);
             let signal_preview = signal
                 .and_then(|s| s.last_message_preview.as_deref())
@@ -812,23 +812,23 @@ fn build_job_list_items_with_signals(
             let signal_interview = signal.is_some_and(|s| s.interview_invited)
                 || (signal_replied && signal_preview.is_some_and(is_interview_invite));
 
-            let msg_latest = latest_messages_by_job_id.get(&job.id);
+            let msg_latest = latest_messages_by_job_id.get(job_id).copied();
             let msg_ts = msg_latest.map(|m| m.time).unwrap_or(0);
             let sig_ts = signal.and_then(|s| s.last_message_at).unwrap_or(0);
             let latest_received_msg_ts = latest_received_ts_by_job_id
-                .get(&job.id)
+                .get(job_id)
                 .copied()
                 .unwrap_or(0);
             let latest_signal_ts_ms = sig_ts.max(latest_received_msg_ts);
 
-            let reject_key = match (latest_rejected_at.get(&job.id).copied(), signal_rejected) {
+            let reject_key = match (latest_rejected_at.get(job_id).copied(), signal_rejected) {
                 (Some(m), true) => Some(m.max((sig_ts, 0))),
                 (Some(m), false) => Some(m),
                 (None, true) => Some((sig_ts, 0)),
                 (None, false) => None,
             };
             let interview_key =
-                match (latest_interview_at.get(&job.id).copied(), signal_interview) {
+                match (latest_interview_at.get(job_id).copied(), signal_interview) {
                     (Some(m), true) => Some(m.max((sig_ts, 0))),
                     (Some(m), false) => Some(m),
                     (None, true) => Some((sig_ts, 0)),
@@ -850,7 +850,7 @@ fn build_job_list_items_with_signals(
                 (Some(_), None) => CommunicationStatus::Rejected,
                 (None, Some(_)) => CommunicationStatus::InterviewInvited,
                 (None, None) => {
-                    if replied_job_ids.contains(&job.id) || signal_replied {
+                    if replied_job_ids.contains(job_id) || signal_replied {
                         CommunicationStatus::Replied
                     } else {
                         CommunicationStatus::NoReply
@@ -859,7 +859,7 @@ fn build_job_list_items_with_signals(
             };
 
             let effective_stage = resolve_effective_stage(
-                &job,
+                job,
                 communication_status,
                 unread_count,
                 signal,
@@ -894,11 +894,11 @@ fn build_job_list_items_with_signals(
                     JobPipelineStage::Rejected | JobPipelineStage::Archived
                 )
             {
-                let job_received = received_messages_by_job_id
-                    .get(&job.id)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let msg_hint = extract_interview_hint_from_messages(job_received);
+                let msg_hint = received_messages_by_job_id.get(job_id).and_then(|refs| {
+                    let owned: Vec<ChatMessageRecord> =
+                        refs.iter().map(|record| (*record).clone()).collect();
+                    extract_interview_hint_from_messages(&owned)
+                });
                 let signal_hint = signal_replied
                     .then_some(signal_preview)
                     .flatten()
@@ -927,7 +927,7 @@ fn build_job_list_items_with_signals(
             };
 
             JobListItem {
-                job,
+                job: job.clone(),
                 communication_status,
                 effective_stage,
                 unread_count,
@@ -1034,17 +1034,10 @@ fn enrich_company_siblings_and_stats(items: &mut [JobListItem]) {
 
 #[tauri::command]
 pub fn job_list_with_status() -> CommandResult<Vec<JobListItem>> {
-    let result = (|| -> anyhow::Result<Vec<JobListItem>> {
-        let jobs = job_detail_dao::list()?;
-        let messages = chat_message_dao::list()?;
-        let signals = sync_state_dao::list_signals();
-        Ok(build_job_list_items_with_signals(jobs, messages, &signals))
-    })();
-
-    match result {
-        Ok(list) => CommandResult::ok(list),
-        Err(error) => CommandResult::err(error.to_string()),
-    }
+    let jobs = job_detail_dao::try_list_shared();
+    let messages = chat_message_dao::try_list_shared();
+    let signals = sync_state_dao::list_signals();
+    CommandResult::ok(build_job_list_items_with_signals(&jobs, &messages, &signals))
 }
 
 #[tauri::command]
@@ -1194,8 +1187,8 @@ mod communication_status_tests {
         );
 
         let items = super::build_job_list_items_with_signals(
-            vec![applied_job, offer_job],
-            vec![],
+            &[applied_job, offer_job],
+            &[],
             &signals,
         );
         let advanced = items.iter().find(|i| i.job.id == "j-advance").unwrap();
@@ -1237,8 +1230,11 @@ mod communication_status_tests {
             },
         );
 
-        let items =
-            super::build_job_list_items_with_signals(vec![dragged.clone()], vec![], &signals);
+        let items = super::build_job_list_items_with_signals(
+            std::slice::from_ref(&dragged),
+            &[],
+            &signals,
+        );
         assert_eq!(items[0].effective_stage, super::JobPipelineStage::Replied);
 
         // 10:30 收到更新的真实邀约消息，应自动推进回 InterviewScheduled
@@ -1246,8 +1242,7 @@ mod communication_status_tests {
             .unwrap()
             .timestamp_millis();
         signals.get_mut("j-drag-back").unwrap().last_message_at = Some(newer_ms);
-        let items_after =
-            super::build_job_list_items_with_signals(vec![dragged], vec![], &signals);
+        let items_after = super::build_job_list_items_with_signals(&[dragged], &[], &signals);
         assert_eq!(
             items_after[0].effective_stage,
             super::JobPipelineStage::InterviewScheduled
@@ -3258,8 +3253,8 @@ pub fn job_batch_update_stage(
 #[tauri::command]
 pub fn job_archive_stale(stale_days: Option<u32>) -> CommandResult<usize> {
     let result = (|| -> anyhow::Result<usize> {
-        let jobs = job_detail_dao::list()?;
-        let messages = chat_message_dao::list().unwrap_or_default();
+        let jobs = job_detail_dao::try_list_shared();
+        let messages = chat_message_dao::try_list_shared();
         let signals = sync_state_dao::list_signals();
         let now = Local::now();
         let stale_ids = find_stale_job_ids(
@@ -3296,7 +3291,7 @@ pub fn job_batch_blacklist_companies(
         return CommandResult::ok(0);
     }
     let result = (|| -> anyhow::Result<usize> {
-        let jobs = job_detail_dao::list()?;
+        let jobs = job_detail_dao::try_list_shared();
         let mut app_config = config::load_app_config_inner(app_handle.clone())
             .map_err(|error| anyhow::anyhow!("加载配置失败: {error}"))?;
         let added = merge_companies_into_blacklist(
@@ -3326,19 +3321,13 @@ pub struct TodayGreetCounts {
 
 #[tauri::command]
 pub fn job_today_greet_counts() -> CommandResult<TodayGreetCounts> {
-    let result = (|| -> anyhow::Result<TodayGreetCounts> {
-        let jobs = job_detail_dao::list()?;
-        let today = Local::now().format("%Y-%m-%d").to_string();
-        Ok(TodayGreetCounts {
-            boss: job_detail_dao::count_jobs_on_date_for_platform(&jobs, "boss", &today),
-            liepin: job_detail_dao::count_jobs_on_date_for_platform(&jobs, "liepin", &today),
-            job51: job_detail_dao::count_jobs_on_date_for_platform(&jobs, "51job", &today),
-        })
-    })();
-    match result {
-        Ok(counts) => CommandResult::ok(counts),
-        Err(error) => CommandResult::err(error.to_string()),
-    }
+    let jobs = job_detail_dao::try_list_shared();
+    let today = Local::now().format("%Y-%m-%d").to_string();
+    CommandResult::ok(TodayGreetCounts {
+        boss: job_detail_dao::count_jobs_on_date_for_platform(&jobs, "boss", &today),
+        liepin: job_detail_dao::count_jobs_on_date_for_platform(&jobs, "liepin", &today),
+        job51: job_detail_dao::count_jobs_on_date_for_platform(&jobs, "51job", &today),
+    })
 }
 
 /// 岗位描述的结构化视图。

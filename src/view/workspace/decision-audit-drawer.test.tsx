@@ -452,4 +452,70 @@ describe("DecisionAuditDrawer", () => {
     );
     expect(await screen.findByText("暂无 AI 调用轨迹")).toBeInTheDocument();
   });
+
+  it("opens directly on traces via initialTab, formats preview_greet/preview_reply, syncs tab on reopen, and unmounts dialog via destroyOnHidden", async () => {
+    const traces: AgentTrace[] = [
+      {
+        id: "trace-pg-1",
+        task_name: "preview_greet",
+        started_at: new Date(Date.now() - 30_000).toISOString(),
+        duration_ms: 110,
+        rounds: [
+          {
+            round: 1,
+            prompt: "试跑开场白提示词",
+            raw: "您好，非常期待沟通",
+            model: "deepseek-chat",
+            usage: null,
+            duration_ms: 110,
+            verdict: { kind: "passed" },
+          },
+        ],
+        stop: "first_try",
+        error: null,
+      },
+      {
+        id: "trace-pr-1",
+        task_name: "preview_reply",
+        started_at: new Date(Date.now() - 45_000).toISOString(),
+        duration_ms: 140,
+        rounds: [
+          {
+            round: 1,
+            prompt: "试跑回复提示词",
+            raw: "{\"action\":\"reply\"}",
+            model: "deepseek-chat",
+            usage: null,
+            duration_ms: 140,
+            verdict: { kind: "passed" },
+          },
+        ],
+        stop: "first_try",
+        error: null,
+      },
+    ];
+    const backend = setupBackend({
+      agentTraces: traces,
+      decisionAudits: [makeRecord({ title: "已跳过测试岗位" })],
+    });
+
+    const { rerender } = render(
+      <DecisionAuditDrawer open initialTab="traces" onClose={vi.fn()} />,
+    );
+
+    expect(await screen.findByText("AI 调用轨迹 · 2")).toBeInTheDocument();
+    expect(screen.getByText("试跑开场白")).toBeInTheDocument();
+    expect(screen.getByText("试跑回复")).toBeInTheDocument();
+    expect(backend.commandCalls("list_decision_audit")).toHaveLength(0);
+
+    // Close drawer -> destroyOnHidden removes the modal dialog from DOM
+    rerender(<DecisionAuditDrawer open={false} initialTab="traces" onClose={vi.fn()} />);
+    await waitFor(() =>
+      expect(document.querySelector('[role="dialog"][aria-modal="true"]')).toBeNull(),
+    );
+
+    // Reopen with initialTab="decisions" -> switches active tab back to decisions
+    rerender(<DecisionAuditDrawer open initialTab="decisions" onClose={vi.fn()} />);
+    expect(await screen.findByText("已跳过测试岗位")).toBeInTheDocument();
+  });
 });

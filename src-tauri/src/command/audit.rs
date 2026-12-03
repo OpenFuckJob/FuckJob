@@ -6,7 +6,7 @@ use crate::agent::tasks::{GreetTask, ReplyDecisionTask};
 use crate::agent::trace::AgentTrace;
 use crate::agent::AgentRunner;
 use crate::command::base::CommandResult;
-use crate::config::{self, AppRuntimeConfig, ReplayResourceType};
+use crate::config::{self, AppRuntimeConfig, ReplayResourceType, ReplyResource};
 use crate::dao::chat_message_dao;
 use crate::dao::decision_audit_dao::{self, DecisionAuditRecord};
 use crate::dao::job_detail_dao;
@@ -20,7 +20,8 @@ use crate::dao::store::JsonStore;
 use crate::error::{AppError, AppErrorCode};
 use crate::rpa::common::{ChatMessage, RpaJob};
 use crate::rpa::conversation::{
-    ConversationContext, GreetAction, GreetDecision, ReplyAction, ReplyDecision, ResumeState,
+    self, ConversationContext, GateVerdict, GreetAction, GreetDecision, OutboundKind, ReplyAction,
+    ReplyDecision, ReplyLimits, ResumeState, SendVerdict,
 };
 use crate::rpa::run_flow::PlatformKind;
 
@@ -314,10 +315,18 @@ fn prepare_reply_preview_config(
     profile_id: Option<&str>,
     job: &JobDetail,
     prompt_override: Option<&str>,
+    background_context_override: Option<&str>,
+    max_reply_chars_override: Option<usize>,
 ) -> AppRuntimeConfig {
     let mut cfg = resolve_preview_config(base_config, profile_id, job);
     if let Some(override_prompt) = prompt_override.map(str::trim).filter(|s| !s.is_empty()) {
         cfg.replay_config.reply_prompt = Some(override_prompt.to_string());
+    }
+    if let Some(background) = background_context_override {
+        cfg.replay_config.background_context = non_empty_trimmed(background);
+    }
+    if let Some(max_chars) = max_reply_chars_override.filter(|&chars| chars > 0) {
+        cfg.replay_config.max_reply_chars = max_chars;
     }
     cfg
 }
@@ -341,20 +350,67 @@ fn find_greet_fallback_text(cfg: &AppRuntimeConfig) -> Option<String> {
         .and_then(|res| non_empty_trimmed(&res.content))
 }
 
+fn effective_vet_max_chars(max_reply_chars: usize) -> usize {
+    if max_reply_chars == 0 {
+        usize::MAX
+    } else {
+        max_reply_chars
+    }
+}
+
+fn vet_preview_greet_text(
+    text: &str,
+    max_reply_chars: usize,
+    trace_id: Option<String>,
+    accepted_reason: Option<String>,
+    latency_ms: u64,
+) -> PromptPreviewResult {
+    let resources = if text.trim().is_empty() {
+        Vec::new()
+    } else {
+        vec![ReplyResource {
+            resource_type: ReplayResourceType::Text,
+            content: text.to_string(),
+        }]
+    };
+    match conversation::vet_outbound(
+        resources,
+        effective_vet_max_chars(max_reply_chars),
+        OutboundKind::Greeting,
+    ) {
+        SendVerdict::Send(mut vetted) => PromptPreviewResult {
+            output: vetted.remove(0).content,
+            verdict: "accepted".to_string(),
+            trace_id,
+            decision_action: Some("send".to_string()),
+            reason: accepted_reason,
+            latency_ms,
+        },
+        SendVerdict::Hold(hold_reason) => PromptPreviewResult {
+            output: String::new(),
+            verdict: "rejected".to_string(),
+            trace_id,
+            decision_action: Some("skip".to_string()),
+            reason: Some(hold_reason),
+            latency_ms,
+        },
+    }
+}
+
 fn greet_decision_to_preview(
     decision: GreetDecision,
+    max_reply_chars: usize,
     trace_id: String,
     latency_ms: u64,
 ) -> PromptPreviewResult {
     match decision.action {
-        GreetAction::Send => PromptPreviewResult {
-            output: decision.greeting.trim().to_string(),
-            verdict: "accepted".to_string(),
-            trace_id: Some(trace_id),
-            decision_action: Some("send".to_string()),
-            reason: non_empty_trimmed(&decision.reason),
+        GreetAction::Send => vet_preview_greet_text(
+            &decision.greeting,
+            max_reply_chars,
+            Some(trace_id),
+            non_empty_trimmed(&decision.reason),
             latency_ms,
-        },
+        ),
         GreetAction::Skip => PromptPreviewResult {
             output: String::new(),
             verdict: "rejected".to_string(),
@@ -379,17 +435,34 @@ fn reply_decision_to_preview(
         ReplyAction::Escalate => "escalate",
         ReplyAction::Skip => "skip",
     };
-    let (verdict, output) = match decision.action {
+    let (verdict, output, reason) = match decision.action {
         ReplyAction::Reply | ReplyAction::ReplyAndSendResume => {
-            let trimmed = decision.reply.trim();
-            let text = if max_reply_chars > 0 {
-                crate::agent::output::truncate_at_sentence(trimmed, max_reply_chars)
+            let resources = if decision.reply.trim().is_empty() {
+                Vec::new()
             } else {
-                trimmed.to_string()
+                vec![ReplyResource {
+                    resource_type: ReplayResourceType::Text,
+                    content: decision.reply.clone(),
+                }]
             };
-            ("accepted", text)
+            match conversation::vet_outbound(
+                resources,
+                effective_vet_max_chars(max_reply_chars),
+                OutboundKind::Reply,
+            ) {
+                SendVerdict::Send(mut vetted) => (
+                    "accepted",
+                    vetted.remove(0).content,
+                    non_empty_trimmed(&decision.reason),
+                ),
+                SendVerdict::Hold(hold_reason) => ("rejected", String::new(), Some(hold_reason)),
+            }
         }
-        ReplyAction::Skip | ReplyAction::Escalate => ("rejected", String::new()),
+        ReplyAction::Skip | ReplyAction::Escalate => (
+            "rejected",
+            String::new(),
+            non_empty_trimmed(&decision.reason),
+        ),
     };
 
     PromptPreviewResult {
@@ -397,7 +470,7 @@ fn reply_decision_to_preview(
         verdict: verdict.to_string(),
         trace_id: Some(trace_id),
         decision_action: Some(action_str.to_string()),
-        reason: non_empty_trimmed(&decision.reason),
+        reason,
         latency_ms,
     }
 }
@@ -406,6 +479,7 @@ async fn preview_greet_with_loader<L>(
     job_id: &str,
     prompt_override: Option<&str>,
     profile_id: Option<&str>,
+    template_text_override: Option<&str>,
     base_config: &AppRuntimeConfig,
     load_job: L,
 ) -> Result<PromptPreviewResult, AppError>
@@ -426,34 +500,78 @@ where
     };
 
     let cfg = prepare_greet_preview_config(base_config, profile_id, &job, prompt_override);
+    let explicit_template = template_text_override.and_then(non_empty_trimmed);
+    let configured_static = find_greet_fallback_text(&cfg);
+    let has_prompt_override = prompt_override.and_then(non_empty_trimmed).is_some();
+
+    // 显式传入静态模板，或当前处于静态模板模式（非 LLM 模式）时，直接走发送前体检，不依赖 LLM
+    let use_static_mode = explicit_template.is_some()
+        || (!cfg.greet_config.enable_llm
+            && (configured_static.is_some() || !has_prompt_override));
+    if use_static_mode {
+        let started = Instant::now();
+        let candidate = explicit_template
+            .or(configured_static)
+            .unwrap_or_default();
+        let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        return Ok(vet_preview_greet_text(
+            &candidate,
+            cfg.replay_config.max_reply_chars,
+            None,
+            Some("静态模板体检通过".to_string()),
+            latency_ms,
+        ));
+    }
+
     ensure_preview_llm_ready(&cfg)?;
 
     let rpa_job = job_detail_to_preview_rpa_job(&job);
     let task = GreetTask::new(&cfg, &rpa_job);
     let trace_id = crate::agent::trace::next_id();
     let started = Instant::now();
-    let run_result = AgentRunner::new(&cfg)
-        .with_trace_id(trace_id.clone())
-        .run(&task)
-        .await;
+    let run_result = crate::llm::service::with_task_kind(
+        "preview_greet",
+        AgentRunner::new(&cfg)
+            .with_trace_id(trace_id.clone())
+            .run(&task),
+    )
+    .await;
     let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     match run_result {
         Ok(outcome) => Ok(greet_decision_to_preview(
             outcome.output,
+            cfg.replay_config.max_reply_chars,
             outcome.trace_id,
             latency_ms,
         )),
         Err(error) if error.code == AppErrorCode::Provider => {
             if let Some(fallback) = find_greet_fallback_text(&cfg) {
-                Ok(PromptPreviewResult {
-                    output: fallback,
-                    verdict: "fallback".to_string(),
-                    trace_id: Some(trace_id),
-                    decision_action: None,
-                    reason: Some(error.message),
-                    latency_ms,
-                })
+                match conversation::vet_outbound(
+                    vec![ReplyResource {
+                        resource_type: ReplayResourceType::Text,
+                        content: fallback,
+                    }],
+                    effective_vet_max_chars(cfg.replay_config.max_reply_chars),
+                    OutboundKind::Greeting,
+                ) {
+                    SendVerdict::Send(mut vetted) => Ok(PromptPreviewResult {
+                        output: vetted.remove(0).content,
+                        verdict: "fallback".to_string(),
+                        trace_id: Some(trace_id),
+                        decision_action: Some("send".to_string()),
+                        reason: Some(error.message),
+                        latency_ms,
+                    }),
+                    SendVerdict::Hold(hold_reason) => Ok(PromptPreviewResult {
+                        output: String::new(),
+                        verdict: "rejected".to_string(),
+                        trace_id: Some(trace_id),
+                        decision_action: Some("skip".to_string()),
+                        reason: Some(hold_reason),
+                        latency_ms,
+                    }),
+                }
             } else {
                 Ok(PromptPreviewResult {
                     output: String::new(),
@@ -469,11 +587,14 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn preview_reply_with_loaders<L, H>(
     job_id: &str,
     hr_message: &str,
     prompt_override: Option<&str>,
     profile_id: Option<&str>,
+    background_context_override: Option<&str>,
+    max_reply_chars_override: Option<usize>,
     base_config: &AppRuntimeConfig,
     load_job: L,
     load_history: H,
@@ -500,16 +621,101 @@ where
 
     let history = load_history(&job.id).unwrap_or_default();
     let context = build_preview_conversation_context(&job, &history, hr_message)?;
-    let cfg = prepare_reply_preview_config(base_config, profile_id, &job, prompt_override);
+    let cfg = prepare_reply_preview_config(
+        base_config,
+        profile_id,
+        &job,
+        prompt_override,
+        background_context_override,
+        max_reply_chars_override,
+    );
+
+    let started = Instant::now();
+    // 1. 与生产自动回复完全对齐：先过确定性风控闸门（敏感关键词/节流规则）
+    let limits = ReplyLimits::from_config(&cfg.replay_config);
+    match conversation::gate(&context, &limits) {
+        GateVerdict::Escalate { reason, .. } => {
+            let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            return Ok(PromptPreviewResult {
+                output: String::new(),
+                verdict: "accepted".to_string(),
+                trace_id: None,
+                decision_action: Some("escalate".to_string()),
+                reason: Some(reason),
+                latency_ms,
+            });
+        }
+        GateVerdict::Skip(reason) => {
+            let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            return Ok(PromptPreviewResult {
+                output: String::new(),
+                verdict: "rejected".to_string(),
+                trace_id: None,
+                decision_action: Some("skip".to_string()),
+                reason: Some(reason),
+                latency_ms,
+            });
+        }
+        GateVerdict::Proceed => {}
+    }
+
+    // 2. 与生产自动回复一致：开启正则模板回复时优先匹配模板，无需调用大模型
+    if cfg.replay_config.enable_template_reply {
+        if let Some(hit) = conversation::match_template(&cfg.replay_config.templates, &context) {
+            let rule_name = hit.rule_name.trim().to_string();
+            let verdict = conversation::vet_outbound(
+                hit.resources,
+                effective_vet_max_chars(cfg.replay_config.max_reply_chars),
+                OutboundKind::Reply,
+            );
+            let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            return Ok(match verdict {
+                SendVerdict::Send(vetted) => {
+                    let output = vetted
+                        .iter()
+                        .map(|res| match res.resource_type {
+                            ReplayResourceType::Image => format!("[图片] {}", res.content.trim()),
+                            _ => res.content.clone(),
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let reason = if rule_name.is_empty() {
+                        "命中正则模板".to_string()
+                    } else {
+                        format!("命中正则模板：{rule_name}")
+                    };
+                    PromptPreviewResult {
+                        output,
+                        verdict: "accepted".to_string(),
+                        trace_id: None,
+                        decision_action: Some("reply".to_string()),
+                        reason: Some(reason),
+                        latency_ms,
+                    }
+                }
+                SendVerdict::Hold(hold_reason) => PromptPreviewResult {
+                    output: String::new(),
+                    verdict: "rejected".to_string(),
+                    trace_id: None,
+                    decision_action: Some("skip".to_string()),
+                    reason: Some(hold_reason),
+                    latency_ms,
+                },
+            });
+        }
+    }
+
     ensure_preview_llm_ready(&cfg)?;
 
     let task = ReplyDecisionTask::new(&cfg, &context);
     let trace_id = crate::agent::trace::next_id();
-    let started = Instant::now();
-    let run_result = AgentRunner::new(&cfg)
-        .with_trace_id(trace_id.clone())
-        .run(&task)
-        .await;
+    let run_result = crate::llm::service::with_task_kind(
+        "preview_reply",
+        AgentRunner::new(&cfg)
+            .with_trace_id(trace_id.clone())
+            .run(&task),
+    )
+    .await;
     let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     match run_result {
@@ -531,13 +737,14 @@ where
     }
 }
 
-/// 严格只读：使用指定岗位与可选提示词覆盖，干跑打招呼决策并返回预览结果与轨迹 ID。
+/// 严格只读：使用指定岗位与可选提示词/静态模板覆盖，干跑打招呼决策并返回预览结果与轨迹 ID。
 #[tauri::command]
 pub async fn preview_greet_prompt(
     app_handle: tauri::AppHandle,
     job_id: String,
     prompt_override: Option<String>,
     profile_id: Option<String>,
+    template_text_override: Option<String>,
 ) -> CommandResult<PromptPreviewResult> {
     if job_id.trim().is_empty() {
         return CommandResult::err(AppError::validation("岗位标识不能为空"));
@@ -550,6 +757,7 @@ pub async fn preview_greet_prompt(
         &job_id,
         prompt_override.as_deref(),
         profile_id.as_deref(),
+        template_text_override.as_deref(),
         &base_config,
         job_detail_dao::get_by_id,
     )
@@ -568,6 +776,8 @@ pub async fn preview_reply_prompt(
     hr_message: String,
     prompt_override: Option<String>,
     profile_id: Option<String>,
+    background_context_override: Option<String>,
+    max_reply_chars_override: Option<usize>,
 ) -> CommandResult<PromptPreviewResult> {
     if job_id.trim().is_empty() {
         return CommandResult::err(AppError::validation("岗位标识不能为空"));
@@ -584,6 +794,8 @@ pub async fn preview_reply_prompt(
         &hr_message,
         prompt_override.as_deref(),
         profile_id.as_deref(),
+        background_context_override.as_deref(),
+        max_reply_chars_override,
         &base_config,
         job_detail_dao::get_by_id,
         chat_message_dao::find_by_job_id,
@@ -849,16 +1061,28 @@ mod tests {
             Some("归档打招呼模板")
         );
 
-        let reply_cfg =
-            prepare_reply_preview_config(&base, None, &job, Some("自定义自动回复提示词"));
+        let reply_cfg = prepare_reply_preview_config(
+            &base,
+            None,
+            &job,
+            Some("自定义自动回复提示词"),
+            Some("期望薪资 35K，两周内可到岗"),
+            Some(120),
+        );
         assert_eq!(
             reply_cfg.replay_config.reply_prompt.as_deref(),
             Some("自定义自动回复提示词")
         );
+        assert_eq!(
+            reply_cfg.replay_config.background_context.as_deref(),
+            Some("期望薪资 35K，两周内可到岗")
+        );
+        assert_eq!(reply_cfg.replay_config.max_reply_chars, 120);
+        assert_eq!(base.job_profiles[1].replay_config.background_context, None);
     }
 
     #[test]
-    fn decision_to_preview_maps_verdicts_actions_and_trace_metadata() {
+    fn decision_to_preview_maps_verdicts_actions_vetting_and_trace_metadata() {
         let sent = greet_decision_to_preview(
             GreetDecision {
                 action: GreetAction::Send,
@@ -866,6 +1090,7 @@ mod tests {
                 reason: "技术栈高度契合".into(),
                 confidence: 92,
             },
+            200,
             "trace-11".into(),
             128,
         );
@@ -876,6 +1101,44 @@ mod tests {
         assert_eq!(sent.reason.as_deref(), Some("技术栈高度契合"));
         assert_eq!(sent.latency_ms, 128);
 
+        // Prohibited placeholder or declining text in LLM greeting must be rejected by vet_outbound
+        let placeholder_greet = greet_decision_to_preview(
+            GreetDecision {
+                action: GreetAction::Send,
+                greeting: "您好，我对[公司名]的岗位很感兴趣。".into(),
+                reason: "匹配".into(),
+                confidence: 90,
+            },
+            200,
+            "trace-11b".into(),
+            100,
+        );
+        assert_eq!(placeholder_greet.verdict, "rejected");
+        assert_eq!(placeholder_greet.decision_action.as_deref(), Some("skip"));
+        assert!(placeholder_greet.output.is_empty());
+        assert!(placeholder_greet
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("占位符")));
+
+        let declining_greet = greet_decision_to_preview(
+            GreetDecision {
+                action: GreetAction::Send,
+                greeting: "您好，我暂时不考虑猎头渠道，谢谢。".into(),
+                reason: "匹配".into(),
+                confidence: 90,
+            },
+            200,
+            "trace-11c".into(),
+            100,
+        );
+        assert_eq!(declining_greet.verdict, "rejected");
+        assert!(declining_greet.output.is_empty());
+        assert!(declining_greet
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("不考虑")));
+
         let skipped_greet = greet_decision_to_preview(
             GreetDecision {
                 action: GreetAction::Skip,
@@ -883,6 +1146,7 @@ mod tests {
                 reason: "方向不匹配".into(),
                 confidence: 88,
             },
+            200,
             "trace-12".into(),
             95,
         );
@@ -909,6 +1173,25 @@ mod tests {
         assert_eq!(reply.trace_id.as_deref(), Some("trace-13"));
         assert_eq!(reply.latency_ms, 210);
 
+        // Reply with placeholder must be rejected by vet_outbound
+        let bad_reply = reply_decision_to_preview(
+            ReplyDecision {
+                action: ReplyAction::Reply,
+                reply: "您好，我的期望薪资是[请填写薪资]。".into(),
+                reason: "回答薪资".into(),
+                confidence: 85,
+            },
+            200,
+            "trace-13b".into(),
+            115,
+        );
+        assert_eq!(bad_reply.verdict, "rejected");
+        assert!(bad_reply.output.is_empty());
+        assert!(bad_reply
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("占位符")));
+
         let escalate = reply_decision_to_preview(
             ReplyDecision {
                 action: ReplyAction::Escalate,
@@ -930,35 +1213,42 @@ mod tests {
         let base_cfg = config::default_app_config();
 
         // 1. Greet: blank job_id -> Validation
-        let blank_job_err = preview_greet_with_loader("   ", None, None, &base_cfg, |_| {
-            panic!("空白岗位 ID 不应触发 DAO 查询")
-        })
-        .await
-        .unwrap_err();
+        let blank_job_err =
+            preview_greet_with_loader("   ", None, None, None, &base_cfg, |_| {
+                panic!("空白岗位 ID 不应触发 DAO 查询")
+            })
+            .await
+            .unwrap_err();
         assert_eq!(blank_job_err.code, AppErrorCode::Validation);
 
         // 2. Greet: missing job -> Validation
         let missing_job_err =
-            preview_greet_with_loader("boss-missing", None, None, &base_cfg, |_| Ok(None))
+            preview_greet_with_loader("boss-missing", None, None, None, &base_cfg, |_| Ok(None))
                 .await
                 .unwrap_err();
         assert_eq!(missing_job_err.code, AppErrorCode::Validation);
         assert!(missing_job_err.message.contains("岗位不存在"));
 
-        // 3. Greet: existing job but unconfigured LLM -> Configuration
+        // 3. Greet: existing job + LLM prompt override + unconfigured LLM -> Configuration
         let job = sample_job_detail("boss-ok", "boss", None);
-        let no_llm_err =
-            preview_greet_with_loader("boss-ok", Some("测试提示词"), None, &base_cfg, |_| {
-                Ok(Some(job.clone()))
-            })
-            .await
-            .unwrap_err();
+        let no_llm_err = preview_greet_with_loader(
+            "boss-ok",
+            Some("测试提示词"),
+            None,
+            None,
+            &base_cfg,
+            |_| Ok(Some(job.clone())),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(no_llm_err.code, AppErrorCode::Configuration);
 
         // 4. Reply: empty HR message -> Validation (before touching DAO)
         let empty_hr_err = preview_reply_with_loaders(
             "boss-ok",
             "   ",
+            None,
+            None,
             None,
             None,
             &base_cfg,
@@ -976,6 +1266,8 @@ mod tests {
             "方便聊一下吗？",
             None,
             None,
+            None,
+            None,
             &base_cfg,
             |_| Ok(None),
             |_| panic!("岗位不存在不应查询聊天记录"),
@@ -990,6 +1282,8 @@ mod tests {
             "方便聊一下吗？",
             Some("测试回复提示词"),
             None,
+            None,
+            None,
             &base_cfg,
             |_| Ok(Some(job.clone())),
             |_| Ok(Vec::new()),
@@ -997,5 +1291,110 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(reply_no_llm_err.code, AppErrorCode::Configuration);
+    }
+
+    #[tokio::test]
+    async fn preview_greet_and_reply_match_production_static_gate_and_template_parity_without_llm() {
+        use crate::config::{GreetResource, ReplyRegexRule, ReplyTemplate};
+
+        let job = sample_job_detail("boss-parity", "boss", None);
+        let mut cfg = config::default_app_config();
+        // No LLM configured at all!
+        cfg.llm_config = None;
+        cfg.greet_config.enable_llm = false;
+        cfg.greet_config.default_template = vec![GreetResource::new(
+            ReplayResourceType::Text,
+            "您好，我有 6 年 Rust 后端经验，熟悉 Tokio 与高并发服务。".to_string(),
+        )];
+        cfg.job_profiles[0].greet_config = cfg.greet_config.clone();
+
+        // 1. Greet static template mode (via !enable_llm) succeeds without LLM
+        let static_ok =
+            preview_greet_with_loader("boss-parity", None, None, None, &cfg, |_| {
+                Ok(Some(job.clone()))
+            })
+            .await
+            .unwrap();
+        assert_eq!(static_ok.verdict, "accepted");
+        assert_eq!(static_ok.decision_action.as_deref(), Some("send"));
+        assert!(static_ok.output.contains("Tokio"));
+
+        // 2. Greet explicit template_text_override with placeholder is rejected by vet_outbound
+        let static_rejected = preview_greet_with_loader(
+            "boss-parity",
+            None,
+            None,
+            Some("您好，我对[公司名]很感兴趣"),
+            &cfg,
+            |_| Ok(Some(job.clone())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(static_rejected.verdict, "rejected");
+        assert_eq!(static_rejected.decision_action.as_deref(), Some("skip"));
+        assert!(static_rejected.output.is_empty());
+        assert!(static_rejected
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("占位符")));
+
+        // 3. Reply gate catches ESCALATE_KEYWORDS ("身份证") BEFORE LLM or template
+        cfg.replay_config.enable_template_reply = true;
+        cfg.replay_config.templates = vec![ReplyTemplate {
+            regex_rule: ReplyRegexRule {
+                name: "薪资模板".to_string(),
+                pattern: "薪资|待遇".to_string(),
+                limit: 3,
+            },
+            content: vec![ReplyResource {
+                resource_type: ReplayResourceType::Text,
+                content: "您好，我目前期望薪资在 35-40K，具体可结合团队和岗位情况沟通。".to_string(),
+            }],
+        }];
+        cfg.job_profiles[0].replay_config = cfg.replay_config.clone();
+
+        let escalated = preview_reply_with_loaders(
+            "boss-parity",
+            "麻烦把身份证照片和银行卡号发过来",
+            None,
+            None,
+            None,
+            None,
+            &cfg,
+            |_| Ok(Some(job.clone())),
+            |_| Ok(Vec::new()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(escalated.verdict, "accepted");
+        assert_eq!(escalated.decision_action.as_deref(), Some("escalate"));
+        assert!(escalated.output.is_empty());
+        assert!(escalated
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("身份证")));
+
+        // 4. Reply regex template matches without LLM and obeys max_reply_chars_override
+        let templated = preview_reply_with_loaders(
+            "boss-parity",
+            "方便说下你的期望薪资吗？",
+            None,
+            None,
+            None,
+            Some(20),
+            &cfg,
+            |_| Ok(Some(job.clone())),
+            |_| Ok(Vec::new()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(templated.verdict, "accepted");
+        assert_eq!(templated.decision_action.as_deref(), Some("reply"));
+        assert!(templated
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("命中正则模板")));
+        assert!(!templated.output.is_empty());
+        assert!(templated.output.chars().count() <= 20);
     }
 }

@@ -683,5 +683,167 @@ describe("JobDataPage M2 UX, A11y, Countdown, Windowing & Offer Comparison", () 
     expect(screen.queryByText("产品经理")).not.toBeInTheDocument();
     expect(screen.getByText("聊天记录")).toBeInTheDocument();
     expect(screen.getByText("面试官重点考察 TiKV 事务隔离与 Raft 调优")).toBeInTheDocument();
+
+    // Typing a new query immediately ignores stale remote hits during the 180ms debounce window
+    fireEvent.change(searchInput, { target: { value: "完全无关的新词" } });
+    expect(screen.queryByText("后端研发专家")).not.toBeInTheDocument();
+    expect(screen.queryByText("面试官重点考察 TiKV 事务隔离与 Raft 调优")).not.toBeInTheDocument();
+  });
+
+  it("ignores hidden AntD drawer dialogs, guards Escape/triage against visible overlays & IME, respects nested buttons, and toggles Kanban selection on Enter", async () => {
+    const silentJob = makeJob({
+      id: "boss:kb-nested-1",
+      title: "核心后端研发",
+      company_name: "星河科技",
+      effective_stage: "applied",
+      created_at: "2026-12-03 10:00:00",
+    });
+    const secondJob = makeJob({
+      id: "boss:kb-nested-2",
+      title: "分布式系统专家",
+      company_name: "极光科技",
+      effective_stage: "applied",
+      created_at: "2026-12-02 10:00:00",
+    });
+
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === "job_list_with_status") {
+        return { success: true, data: [silentJob, secondJob], error: null };
+      }
+      if (command === "analysis_list" || command === "job_sync_status" || command === "chat_messages_by_job") {
+        return { success: true, data: [], error: null };
+      }
+      if (command === "job_description_view") {
+        return {
+          success: true,
+          data: { sections: [], highlights: [], workplace: null, recruiter: null, clean_text: "", empty: true },
+          error: null,
+        };
+      }
+      return { success: true, data: null, error: null };
+    });
+
+    render(<JobDataPage aiConfigured llmConfigured onConfigureAi={() => {}} />);
+    await waitFor(() => expect(screen.getByText("核心后端研发")).toBeInTheDocument());
+
+    // 1. A hidden AntD drawer left in DOM must NOT kill keyboard triage
+    const hiddenWrapper = document.createElement("div");
+    hiddenWrapper.className = "ant-drawer-content-wrapper ant-drawer-content-wrapper-hidden";
+    const hiddenDialog = document.createElement("div");
+    hiddenDialog.setAttribute("role", "dialog");
+    hiddenDialog.setAttribute("aria-modal", "true");
+    hiddenWrapper.appendChild(hiddenDialog);
+    document.body.appendChild(hiddenWrapper);
+    try {
+      fireEvent.keyDown(window, { key: "j" });
+      expect(document.querySelector('[data-keyboard-focused="true"]')).toHaveAttribute(
+        "data-job-id",
+        "boss:kb-nested-1",
+      );
+    } finally {
+      hiddenWrapper.remove();
+    }
+
+    // 2. IME composition (keyCode 229) must NOT move focus or open Inspector
+    fireEvent.keyDown(window, { key: "j", keyCode: 229 });
+    expect(document.querySelector('[data-keyboard-focused="true"]')).toHaveAttribute(
+      "data-job-id",
+      "boss:kb-nested-1",
+    );
+    fireEvent.keyDown(window, { key: "Enter", keyCode: 229 });
+    expect(document.querySelector(".job-inspector-drawer")).toBeNull();
+
+    // 3. Pressing Enter on a nested interactive button inside focused card must NOT hijack into openInspector
+    const focusedCard = document.querySelector('[data-keyboard-focused="true"]') as HTMLElement;
+    const followupBtn = focusedCard.querySelector(".job-card-followup-btn") as HTMLButtonElement;
+    expect(followupBtn).not.toBeNull();
+    fireEvent.keyDown(followupBtn, { key: "Enter" });
+    expect(document.querySelector(".job-inspector-drawer")).toBeNull();
+
+    // 4. In kanbanSelectMode, Enter toggles checkbox selection instead of opening Inspector
+    fireEvent.click(screen.getByRole("button", { name: /批量选择/ }));
+    fireEvent.keyDown(window, { key: "Enter" });
+    expect(document.querySelector(".job-inspector-drawer")).toBeNull();
+    expect(await screen.findByText("已选 · 1")).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: "Enter" });
+    await waitFor(() => expect(screen.queryByText("已选 · 1")).not.toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: /退出多选/ }));
+
+    // 5. Open Inspector Drawer; visible dropdown/modal guards Escape so underlying drawer stays open
+    fireEvent.keyDown(window, { key: "Enter" });
+    await waitFor(() => expect(document.querySelector(".job-inspector-drawer")).not.toBeNull());
+
+    const visibleDropdown = document.createElement("div");
+    visibleDropdown.className = "ant-dropdown";
+    document.body.appendChild(visibleDropdown);
+    try {
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(document.querySelector(".job-inspector-drawer")).not.toBeNull();
+    } finally {
+      visibleDropdown.remove();
+    }
+
+    const visibleConfirm = document.createElement("div");
+    visibleConfirm.setAttribute("role", "dialog");
+    visibleConfirm.setAttribute("aria-modal", "true");
+    document.body.appendChild(visibleConfirm);
+    try {
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(document.querySelector(".job-inspector-drawer")).not.toBeNull();
+    } finally {
+      visibleConfirm.remove();
+    }
+
+    // Once blocking overlays close, Escape closes the Inspector Drawer cleanly
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => expect(document.querySelector(".job-inspector-drawer")).toBeNull());
+  });
+
+  it("scopes Table view navigableJobIds to the current visible page", async () => {
+    const twentyJobs: JobListItem[] = Array.from({ length: 20 }, (_, idx) => {
+      const n = idx + 1;
+      return makeJob({
+        id: `boss:tbl-${n}`,
+        title: `表格岗位-${String(n).padStart(2, "0")}`,
+        company_name: `公司-${n}`,
+        effective_stage: "applied",
+        // Descending created_at order: tbl-20 is first on page 1, tbl-05 is first on page 2
+        created_at: `2026-12-01 10:${String(n).padStart(2, "0")}:00`,
+      });
+    });
+
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === "job_list_with_status") {
+        return { success: true, data: twentyJobs, error: null };
+      }
+      if (command === "analysis_list" || command === "job_sync_status") {
+        return { success: true, data: [], error: null };
+      }
+      return { success: true, data: null, error: null };
+    });
+
+    render(<JobDataPage aiConfigured llmConfigured onConfigureAi={() => {}} />);
+    await waitFor(() => expect(screen.getByText("表格岗位-20")).toBeInTheDocument());
+
+    fireEvent.click(screen.getByText("表格"));
+    await waitFor(() => expect(document.querySelector(".job-data-table")).not.toBeNull());
+
+    // Page 1: j focuses first row on Page 1 (tbl-20)
+    fireEvent.keyDown(window, { key: "j" });
+    expect(document.querySelector('[data-keyboard-focused="true"]')).toHaveTextContent(
+      "表格岗位-20",
+    );
+
+    // Switch to Page 2 -> j focuses first visible row on Page 2 (tbl-05), NOT tbl-20
+    const page2Item = document.querySelector('.ant-pagination-item-2') as HTMLElement;
+    expect(page2Item).not.toBeNull();
+    fireEvent.click(page2Item);
+    await waitFor(() => expect(screen.getByText("表格岗位-05")).toBeInTheDocument());
+
+    fireEvent.keyDown(window, { key: "j" });
+    expect(document.querySelector('[data-keyboard-focused="true"]')).toHaveTextContent(
+      "表格岗位-05",
+    );
   });
 });

@@ -296,6 +296,16 @@ export function Onboarding({
     }
   };
 
+  const persistLlmDraft = async (
+    llmConfig: AppRuntimeConfig["llm_config"],
+  ): Promise<boolean> =>
+    onFinish({
+      ...draft,
+      onboarding_completed: false,
+      llm_config: llmConfig,
+      llm_fallbacks: (draft.llm_fallbacks ?? []).filter(isLlmServiceUsable),
+    });
+
   const handleBootstrapStrategy = async () => {
     const resumeText = activeResume.resume_content?.trim();
     if (!resumeText || !draft.llm_config || !isValidLlmConfig(draft.llm_config)) {
@@ -312,6 +322,11 @@ export function Onboarding({
           return;
         }
         setPendingApiKey("");
+      }
+      const persisted = await persistLlmDraft(draft.llm_config);
+      if (!persisted) {
+        setBootstrapError("模型配置保存失败，请检查模型设置后重试");
+        return;
       }
       const result = await invoke<CommandResult<ResumeBootstrapSuggestion>>(
         "bootstrap_profile_from_resume",
@@ -769,14 +784,7 @@ export function Onboarding({
                       <LlmConfigPanel
                         config={draft.llm_config}
                         onChange={(llm_config) => setDraft((v) => ({ ...v, llm_config }))}
-                        onPersist={async (llm_config) =>
-                          onFinish({
-                            ...draft,
-                            onboarding_completed: false,
-                            llm_config,
-                            llm_fallbacks: (draft.llm_fallbacks ?? []).filter(isLlmServiceUsable),
-                          })
-                        }
+                        onPersist={persistLlmDraft}
                         onPendingApiKeyChange={setPendingApiKey}
                         compact
                       />

@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   Alert,
   Button,
@@ -86,6 +86,9 @@ function formatReplyVerdictMeta(verdict: string): {
   if (norm === "passed" || norm === "accepted" || norm === "ok") {
     return { label: "通过", color: "green" };
   }
+  if (norm === "template" || norm === "static") {
+    return { label: "规则命中", color: "blue" };
+  }
   if (norm === "fallback") {
     return { label: "兜底模板", color: "orange" };
   }
@@ -165,6 +168,7 @@ export interface ReplyConfigSectionProps {
   llmActive: boolean;
   llmConfigured: boolean;
   onOpenLlmConfig: () => void;
+  onOpenAgentTraces?: () => void;
   onGoRuntime: () => void;
   updateReplay: (next: Partial<ReplayConfig>) => void;
   updateReplyTemplate: (index: number, next: Partial<ReplyTemplate>) => void;
@@ -186,6 +190,7 @@ export function ReplyConfigSection({
   llmActive,
   llmConfigured,
   onOpenLlmConfig,
+  onOpenAgentTraces,
   onGoRuntime,
   updateReplay,
   updateReplyTemplate,
@@ -210,6 +215,12 @@ export function ReplyConfigSection({
     replayStrategy === "llm" || replayStrategy === "template_first";
   const usesTemplateReply =
     replayStrategy === "template" || replayStrategy === "template_first";
+  const canRunReplyPreview = llmActive || usesTemplateReply;
+
+  useEffect(() => {
+    setPreviewResult(null);
+    setPreviewError(null);
+  }, [activeProfileId]);
 
   const loadJobs = useCallback(async () => {
     setJobsLoading(true);
@@ -247,10 +258,17 @@ export function ReplyConfigSection({
 
   const handleRunPreview = async () => {
     const hrMessage = sampleHrMessage.trim();
-    if (!selectedJobId || !hrMessage) return;
+    if (!selectedJobId || !hrMessage || !canRunReplyPreview) return;
     setPreviewLoading(true);
     setPreviewError(null);
     try {
+      const backgroundContextOverride = config.background_context?.trim() || null;
+      const maxReplyCharsOverride =
+        typeof config.max_reply_chars === "number" &&
+        Number.isFinite(config.max_reply_chars) &&
+        config.max_reply_chars > 0
+          ? Math.round(config.max_reply_chars)
+          : null;
       const result = await invoke<CommandResult<PromptPreviewResult>>(
         "preview_reply_prompt",
         {
@@ -258,6 +276,8 @@ export function ReplyConfigSection({
           hrMessage,
           promptOverride: config.reply_prompt?.trim() || null,
           profileId: activeProfileId ?? null,
+          backgroundContextOverride,
+          maxReplyCharsOverride,
         },
       );
       if (!result.success || !result.data) {
@@ -660,11 +680,13 @@ export function ReplyConfigSection({
                       icon={<PlayCircleOutlined />}
                       loading={previewLoading}
                       disabled={
-                        !selectedJobId || !sampleHrMessage.trim() || !llmActive
+                        !selectedJobId ||
+                        !sampleHrMessage.trim() ||
+                        !canRunReplyPreview
                       }
                       title={
-                        !llmActive
-                          ? "请先启用 AI 模型"
+                        !canRunReplyPreview
+                          ? "请先启用 AI 模型或开启固定回复规则"
                           : "只读试跑，不实际发送消息或简历"
                       }
                       onClick={() => void handleRunPreview()}
@@ -708,9 +730,19 @@ export function ReplyConfigSection({
                           {previewResult.latency_ms} ms
                         </Text>
                         {previewResult.trace_id && (
-                          <Text type="secondary" className="text-xs font-mono">
-                            轨迹 · {previewResult.trace_id}
-                          </Text>
+                          <>
+                            <Text type="secondary" className="text-xs font-mono">
+                              轨迹 · {previewResult.trace_id}
+                            </Text>
+                            <Button
+                              type="link"
+                              size="small"
+                              className="!h-auto !p-0 text-xs"
+                              onClick={() => onOpenAgentTraces?.()}
+                            >
+                              查看 AI 轨迹
+                            </Button>
+                          </>
                         )}
                       </div>
 

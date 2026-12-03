@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button, Drawer, Empty, Segmented, Skeleton, Space, message } from "antd";
 import {
   BulbOutlined,
@@ -26,7 +26,10 @@ export function buildWeeklyReviewFilename(now: Date = new Date()): string {
 export interface ConversionInsightsDrawerProps {
   open: boolean;
   onClose: () => void;
-  onApplyRecommendation?: (rec: OverviewRecommendation) => void | Promise<void>;
+  keyboard?: boolean;
+  onApplyRecommendation?: (
+    rec: OverviewRecommendation,
+  ) => boolean | void | Promise<boolean | void>;
 }
 
 type RangeDays = 7 | 30 | 0;
@@ -136,6 +139,7 @@ function AttributionBarRow({ row }: { row: OverviewAttribution }) {
 export default function ConversionInsightsDrawer({
   open,
   onClose,
+  keyboard = true,
   onApplyRecommendation,
 }: ConversionInsightsDrawerProps) {
   const [days, setDays] = useState<RangeDays>(30);
@@ -148,8 +152,11 @@ export default function ConversionInsightsDrawer({
   const [exportingWeekly, setExportingWeekly] = useState(false);
   const [copyingWeekly, setCopyingWeekly] = useState(false);
   const [messageApi, messageContextHolder] = message.useMessage();
+  const reqSeqRef = useRef(0);
+  const trendStripRef = useRef<HTMLDivElement | null>(null);
 
   const loadOverview = useCallback(async (targetDays: RangeDays) => {
+    const seq = ++reqSeqRef.current;
     setLoading(true);
     setErrorText(null);
     try {
@@ -157,20 +164,27 @@ export default function ConversionInsightsDrawer({
         "job_search_overview",
         { days: targetDays },
       );
+      if (seq !== reqSeqRef.current) return;
       if (!result.success || !result.data) {
         setErrorText(commandErrorMessage(result.error, "加载转化数据失败"));
         return;
       }
       setOverview(result.data);
     } catch (error: unknown) {
+      if (seq !== reqSeqRef.current) return;
       setErrorText(error instanceof Error ? error.message : "加载转化数据失败");
     } finally {
-      setLoading(false);
+      if (seq === reqSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      reqSeqRef.current += 1;
+      return;
+    }
     void loadOverview(days);
   }, [days, loadOverview, open]);
 
@@ -193,6 +207,13 @@ export default function ConversionInsightsDrawer({
   }, [breakdown, overview]);
 
   const dailyActivity = useMemo(() => overview?.daily_activity ?? [], [overview]);
+  useEffect(() => {
+    if (!open || dailyActivity.length === 0) return;
+    const strip = trendStripRef.current;
+    if (strip) {
+      strip.scrollLeft = strip.scrollWidth;
+    }
+  }, [dailyActivity, open, overview]);
   const maxDailyValue = useMemo(
     () =>
       dailyActivity.reduce(
@@ -220,8 +241,10 @@ export default function ConversionInsightsDrawer({
     if (!onApplyRecommendation) return;
     setApplyingRecId(rec.id);
     try {
-      await onApplyRecommendation(rec);
-      setAppliedRecIds((prev) => ({ ...prev, [rec.id]: true }));
+      const applied = await onApplyRecommendation(rec);
+      if (applied !== false) {
+        setAppliedRecIds((prev) => ({ ...prev, [rec.id]: true }));
+      }
     } finally {
       setApplyingRecId(null);
     }
@@ -288,12 +311,17 @@ export default function ConversionInsightsDrawer({
     : null;
 
   return (
-    <Drawer
-      title="转化复盘"
-      size={640}
-      open={open}
-      onClose={onClose}
-      extra={
+    <>
+      {messageContextHolder}
+      <Drawer
+        title="转化复盘"
+        size={640}
+        open={open}
+        onClose={onClose}
+        keyboard={keyboard}
+        destroyOnHidden
+        className="job-insights-drawer"
+        extra={
         <Space size={6} wrap>
           <Button
             size="small"
@@ -318,10 +346,9 @@ export default function ConversionInsightsDrawer({
             options={RANGE_OPTIONS}
           />
         </Space>
-      }
-    >
-      {messageContextHolder}
-      <div className="insights-drawer-body">
+        }
+      >
+        <div className="insights-drawer-body">
         {loading && !overview ? (
           <Skeleton active paragraph={{ rows: 7 }} />
         ) : errorText ? (
@@ -468,7 +495,12 @@ export default function ConversionInsightsDrawer({
                     </span>
                   </div>
                 </div>
-                <div className="insights-trend-strip" role="list" aria-label="每日建联与回复趋势">
+                <div
+                  ref={trendStripRef}
+                  className="insights-trend-strip"
+                  role="list"
+                  aria-label="每日建联与回复趋势"
+                >
                   {dailyActivity.map((day) => {
                     const greets = day.communicated || day.jobs;
                     const greetPct = clampBarHeight(greets, maxDailyValue);
@@ -542,7 +574,8 @@ export default function ConversionInsightsDrawer({
             )}
           </>
         )}
-      </div>
-    </Drawer>
+        </div>
+      </Drawer>
+    </>
   );
 }

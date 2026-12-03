@@ -381,4 +381,168 @@ describe("ConversionInsightsDrawer", () => {
     await waitFor(() => expect(writeTextMock).toHaveBeenCalledTimes(1));
     expect(writeTextMock.mock.calls[0]?.[0]).toContain("# 求职转化复盘周报 · 近 7 天");
   });
+
+  it("returns 0..100 rates from fakeTauriBackend, ignores stale out-of-order range responses, scrolls trend strip to latest date, and does not lock 已应用 when onApplyRecommendation returns false", async () => {
+    setupBackend({
+      jobs: [
+        {
+          id: "boss:ov-1",
+          platform: "boss",
+          title: "架构师",
+          company_name: "甲公司",
+          detail: "",
+          salary: "40-60K",
+          location: "上海",
+          is_reply: true,
+          is_send_resume: true,
+          created_at: "2026-12-01 10:00:00",
+          resume_sent_at: "2026-12-01 10:05:00",
+          updated_at: "2026-12-01 10:10:00",
+          communication_status: "interview_invited",
+          effective_stage: "interview_scheduled",
+          unread_count: 0,
+        },
+        {
+          id: "boss:ov-2",
+          platform: "boss",
+          title: "研发工程师",
+          company_name: "乙公司",
+          detail: "",
+          salary: "30-45K",
+          location: "上海",
+          is_reply: false,
+          is_send_resume: false,
+          created_at: "2026-12-02 10:00:00",
+          resume_sent_at: null,
+          updated_at: "2026-12-02 10:10:00",
+          communication_status: "no_reply",
+          effective_stage: "pending",
+          unread_count: 0,
+        },
+      ],
+    });
+
+    // Verify fakeTauriBackend returns 0..100 percentages matching Rust overview.rs
+    const rawOverview = await invoke<{ success: boolean; data: JobSearchOverview }>(
+      "job_search_overview",
+      { days: 30 },
+    );
+    expect(rawOverview.success).toBe(true);
+    expect(rawOverview.data.metrics.reply_rate).toBe(50);
+    expect(rawOverview.data.metrics.interview_rate).toBe(50);
+    expect(rawOverview.data.platform_attribution[0]?.reply_rate).toBe(50);
+    expect(rawOverview.data.platform_attribution[0]?.interview_rate).toBe(50);
+
+    // Out-of-order range responses: slow 30d vs fast 7d
+    let resolveSlow30d: ((value: { success: true; data: JobSearchOverview; error: null }) => void) | null =
+      null;
+    const overview7d: JobSearchOverview = {
+      ...makeOverview(7),
+      metrics: {
+        ...makeOverview(7).metrics,
+        total_jobs: 9,
+        communicated_jobs: 6,
+        replied_jobs: 4,
+        reply_rate: 66.7,
+        interview_jobs: 2,
+        interview_rate: 33.3,
+      },
+      daily_activity: [
+        { date: "2026-12-01", jobs: 3, communicated: 3, replies: 1, resume_sent: 1, high_match: 1 },
+        { date: "2026-12-02", jobs: 6, communicated: 6, replies: 3, resume_sent: 2, high_match: 1 },
+      ],
+      recommendations: [
+        {
+          id: "rec-redirect",
+          kind: "pause_query",
+          title: "前往调整搜索词",
+          detail: "需在设置中手动调整",
+          action_label: "前往调整",
+          action_payload: "不存在的词",
+        },
+        {
+          id: "rec-apply",
+          kind: "lower_threshold",
+          title: "下调初筛阈值",
+          detail: "提高召回率",
+          action_label: "下调阈值",
+          action_payload: "70",
+        },
+      ],
+    };
+
+    backend.setCommandOverride("job_search_overview", (args) => {
+      if (args.days === 30) {
+        return new Promise((resolve) => {
+          resolveSlow30d = resolve;
+        });
+      }
+      return {
+        success: true,
+        data: {
+          ...overview7d,
+          days: typeof args.days === "number" ? args.days : 7,
+          daily_activity: [...overview7d.daily_activity],
+        },
+        error: null,
+      };
+    });
+
+    const onApplyRecommendation = vi.fn(async (rec: { id: string }) => {
+      return rec.id === "rec-apply";
+    });
+
+    render(
+      <ConversionInsightsDrawer
+        open
+        onClose={() => {}}
+        onApplyRecommendation={onApplyRecommendation}
+      />,
+    );
+
+    await waitFor(() => expect(resolveSlow30d).not.toBeNull());
+
+    // Switch to 近 7 天 before 30d resolves
+    fireEvent.click(screen.getByText("近 7 天"));
+    expect(await screen.findByText("66.7%")).toBeInTheDocument();
+
+    // Now resolve the stale 30d response -> must NOT overwrite 7d KPI
+    resolveSlow30d!({
+      success: true,
+      data: {
+        ...makeOverview(30),
+        metrics: {
+          ...makeOverview(30).metrics,
+          reply_rate: 12.5,
+        },
+      },
+      error: null,
+    });
+    await Promise.resolve();
+    expect(screen.getByText("66.7%")).toBeInTheDocument();
+    expect(screen.queryByText("12.5%")).not.toBeInTheDocument();
+
+    // Auto-scroll trend strip to scrollWidth when daily_activity renders
+    const trendStrip = screen.getByRole("list", { name: "每日建联与回复趋势" });
+    Object.defineProperty(trendStrip, "scrollWidth", {
+      value: 420,
+      configurable: true,
+    });
+    // Trigger another load so effect observes the mocked scrollWidth
+    fireEvent.click(screen.getByText("全部"));
+    await waitFor(() => expect(trendStrip.scrollLeft).toBe(420));
+
+    // Redirect-only fallback returning false does NOT lock button as 已应用
+    const redirectBtn = screen.getByRole("button", { name: /前往调整/ });
+    fireEvent.click(redirectBtn);
+    await waitFor(() => expect(onApplyRecommendation).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(redirectBtn).not.toHaveClass("ant-btn-loading"));
+    expect(redirectBtn).not.toBeDisabled();
+    expect(redirectBtn).toHaveTextContent("前往调整");
+
+    // Returning true locks button as 已应用
+    const applyBtn = screen.getByRole("button", { name: /下调阈值/ });
+    fireEvent.click(applyBtn);
+    expect(await screen.findByRole("button", { name: /已应用/ })).toBeDisabled();
+  });
 });

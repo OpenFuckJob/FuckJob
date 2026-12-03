@@ -1719,26 +1719,61 @@ pub(crate) fn match_local_job51_job(
     (candidates.len() == 1).then(|| candidates[0].clone())
 }
 
+pub(crate) fn should_confirm_pending_delivery(status: Job51DeliveryStatus) -> bool {
+    matches!(
+        status,
+        Job51DeliveryStatus::Delivered
+            | Job51DeliveryStatus::Viewed
+            | Job51DeliveryStatus::Interested
+            | Job51DeliveryStatus::Interview
+    )
+}
+
+pub(crate) fn apply_confirmed_delivery_to_job(job: &mut JobDetail, now: &str) -> bool {
+    if !job.resume_delivery_pending {
+        return false;
+    }
+    job.resume_delivery_pending = false;
+    job.is_send_resume = true;
+    if job.resume_sent_at.is_none() {
+        job.resume_sent_at = Some(now.to_string());
+    }
+    job.updated_at = now.to_string();
+    true
+}
+
 pub(crate) fn build_job51_sync_signal(
     job_id: &str,
     entry: &Job51MyJobEntry,
     status: Job51DeliveryStatus,
     observed_at_ms: i64,
+    existing: Option<&SyncedJobSignal>,
 ) -> Option<SyncedJobSignal> {
     let (tag, interview_invited, rejected_by_platform, received) = match status {
         Job51DeliveryStatus::Rejected => ("不合适", false, true, Some(true)),
         Job51DeliveryStatus::Interview => ("收到约面", true, false, Some(true)),
         Job51DeliveryStatus::Interested => ("有意向", false, false, Some(true)),
-        Job51DeliveryStatus::Viewed => ("已查看", false, false, Some(true)),
+        // 简历被查看属于被动浏览，不是 HR 回复，不得计入回复率或推进到已回复阶段
+        Job51DeliveryStatus::Viewed => ("已查看", false, false, Some(false)),
         Job51DeliveryStatus::Delivered => ("已投递", false, false, Some(false)),
         Job51DeliveryStatus::Unknown => return None,
+    };
+    let same_tag = existing
+        .and_then(|sig| sig.platform_status_tag.as_deref())
+        .is_some_and(|prev_tag| prev_tag == tag);
+    let last_message_at = if same_tag {
+        existing
+            .and_then(|sig| sig.last_message_at.filter(|ts| *ts > 0))
+            .or_else(|| (observed_at_ms > 0).then_some(observed_at_ms))
+    } else {
+        (observed_at_ms > 0).then_some(observed_at_ms)
     };
     Some(SyncedJobSignal {
         job_id: job_id.to_string(),
         platform: PLATFORM.to_string(),
         unread_count: 0,
         last_message_preview: (!entry.status_text.is_empty()).then(|| entry.status_text.clone()),
-        last_message_at: (observed_at_ms > 0).then_some(observed_at_ms),
+        last_message_at,
         last_message_received: received,
         platform_status_tag: Some(tag.to_string()),
         interview_invited,
@@ -1812,13 +1847,15 @@ pub async fn sync_delivery_status_on_page(page: &Page) -> Result<Job51DeliverySy
         return Ok(result);
     }
 
-    let local_jobs = job_detail_dao::list()?;
+    let local_jobs = job_detail_dao::try_list_shared();
+    let existing_signals = sync_state_dao::list_signals();
     let now_ms = chrono::Utc::now().timestamp_millis();
     let mut seen_keys: HashSet<String> = HashSet::new();
     let mut signals_to_save: Vec<SyncedJobSignal> = Vec::new();
+    let mut pending_confirmed = 0usize;
     const MAX_MYJOB_PAGES: usize = 5;
 
-    for _page_idx in 0..MAX_MYJOB_PAGES {
+    for page_idx in 0..MAX_MYJOB_PAGES {
         if is_job_task_stop_requested() {
             break;
         }
@@ -1843,6 +1880,21 @@ pub async fn sync_delivery_status_on_page(page: &Page) -> Result<Job51DeliverySy
             result.matched_jobs += 1;
 
             let status = classify_delivery_status(&entry.status_text);
+            if local_job.resume_delivery_pending && should_confirm_pending_delivery(status) {
+                let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+                let mut cleared = false;
+                if let Ok(Some(_)) = job_detail_dao::patch_by_id(&local_job.id, |job| {
+                    let changed = apply_confirmed_delivery_to_job(job, &now_str);
+                    cleared = changed;
+                    changed
+                }) {
+                    if cleared {
+                        let raw_id = local_job.id.strip_prefix("51job:").unwrap_or(&local_job.id);
+                        let _ = manual_review_dao::resolve(PLATFORM, raw_id);
+                        pending_confirmed += 1;
+                    }
+                }
+            }
             if status == Job51DeliveryStatus::Rejected {
                 let _ = company_history_dao::mark_rejected(
                     &local_job.id,
@@ -1855,27 +1907,68 @@ pub async fn sync_delivery_status_on_page(page: &Page) -> Result<Job51DeliverySy
             if status == Job51DeliveryStatus::Interview {
                 result.interview_detected += 1;
             }
-            if let Some(signal) = build_job51_sync_signal(&local_job.id, &entry, status, now_ms) {
+            if let Some(signal) = build_job51_sync_signal(
+                &local_job.id,
+                &entry,
+                status,
+                now_ms,
+                existing_signals.get(&local_job.id),
+            ) {
                 signals_to_save.push(signal);
             }
         }
 
-        if new_on_page == 0 {
+        if new_on_page == 0 || page_idx + 1 >= MAX_MYJOB_PAGES {
             break;
         }
-        let has_next = js(
-            page,
-            "(() => { const e = document.querySelector('.el-pagination .btn-next'); if (!e || e.disabled || e.classList.contains('disabled')) return false; e.setAttribute('data-fj-51-myjob-next', '1'); return true; })()",
-        )?;
-        if has_next != true {
+        let before_sig = js(page, "myJobSignature51(document)")?
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        if js(page, "markMyJobNext51(document)")? != true {
             break;
         }
         page.click("[data-fj-51-myjob-next='1']")?;
-        tokio::time::sleep(Duration::from_millis(800)).await;
+        let mut page_changed = false;
+        for _ in 0..32 {
+            if is_job_task_stop_requested() {
+                break;
+            }
+            let state = js(page, "myJobPageReady51(document)")?;
+            match state["kind"].as_str().unwrap_or("loading") {
+                "login" => {
+                    let _ = browser::retain_task_tab(page);
+                    bail!("51job 登录态已失效，请重新登录");
+                }
+                "blocked" | "blocked_timeout" => {
+                    if resolve_slider(page).await? {
+                        continue;
+                    }
+                    let _ = browser::retain_task_tab(page);
+                    bail!("51job 需要完成网页验证");
+                }
+                "ready" => {
+                    let after_sig = js(page, "myJobSignature51(document)")?
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    if !after_sig.is_empty() && after_sig != before_sig {
+                        page_changed = true;
+                        break;
+                    }
+                }
+                "empty" => break,
+                _ => {}
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        if !page_changed {
+            break;
+        }
     }
 
     let signals_changed = sync_state_dao::upsert_signals(signals_to_save)?;
-    result.jobs_updated = signals_changed;
+    result.jobs_updated = signals_changed.max(pending_confirmed);
     sync_state_dao::save_platform_meta(PlatformSyncMeta {
         platform: PLATFORM.to_string(),
         last_synced_at: Some(Local::now().format("%Y-%m-%d %H:%M:%S").to_string()),
@@ -2357,9 +2450,11 @@ mod tests {
             &parsed[0],
             classify_delivery_status(&parsed[0].status_text),
             1_700_000_000_000,
+            None,
         )
         .unwrap();
         assert_eq!(sig0.platform_status_tag.as_deref(), Some("已查看"));
+        assert_eq!(sig0.last_message_received, Some(false));
         assert!(!sig0.interview_invited);
         assert!(!sig0.rejected_by_platform);
 
@@ -2371,9 +2466,11 @@ mod tests {
             &parsed[1],
             classify_delivery_status(&parsed[1].status_text),
             1_700_000_000_000,
+            None,
         )
         .unwrap();
         assert_eq!(sig1.platform_status_tag.as_deref(), Some("收到约面"));
+        assert_eq!(sig1.last_message_received, Some(true));
         assert!(sig1.interview_invited);
 
         let m2 = match_local_job51_job(&parsed[2], &local_jobs).unwrap();
@@ -2382,9 +2479,120 @@ mod tests {
             &parsed[2],
             classify_delivery_status(&parsed[2].status_text),
             1_700_000_000_000,
+            None,
         )
         .unwrap();
         assert_eq!(sig2.platform_status_tag.as_deref(), Some("不合适"));
+        assert_eq!(sig2.last_message_received, Some(true));
         assert!(sig2.rejected_by_platform);
+    }
+
+    #[test]
+    fn myjob_signal_treats_viewed_as_passive_preserves_timestamp_and_clears_pending_delivery() {
+        let entry_viewed = Job51MyJobEntry {
+            job_id: "173804025".into(),
+            title: "Rust 工程师".into(),
+            company_name: "星辰科技".into(),
+            status_text: "已查看".into(),
+        };
+        let t1 = 1_700_000_000_000i64;
+        let t2 = 1_700_086_400_000i64;
+
+        let first = build_job51_sync_signal(
+            "51job:173804025",
+            &entry_viewed,
+            Job51DeliveryStatus::Viewed,
+            t1,
+            None,
+        )
+        .unwrap();
+        assert_eq!(first.last_message_received, Some(false));
+        assert_eq!(first.last_message_at, Some(t1));
+
+        // Same status tag on a later sync must preserve original last_message_at (idempotent!)
+        let second = build_job51_sync_signal(
+            "51job:173804025",
+            &entry_viewed,
+            Job51DeliveryStatus::Viewed,
+            t2,
+            Some(&first),
+        )
+        .unwrap();
+        assert_eq!(second.last_message_at, Some(t1));
+        assert!(sync_state_dao::signal_semantically_eq(&first, &second));
+
+        // Existing signal with same tag but missing timestamp gets stamped with now_ms
+        let mut timeless = first.clone();
+        timeless.last_message_at = None;
+        let stamped = build_job51_sync_signal(
+            "51job:173804025",
+            &entry_viewed,
+            Job51DeliveryStatus::Viewed,
+            t2,
+            Some(&timeless),
+        )
+        .unwrap();
+        assert_eq!(stamped.last_message_at, Some(t2));
+
+        // Status transition (Viewed -> Interview) stamps the new timestamp t2
+        let entry_interview = Job51MyJobEntry {
+            status_text: "面试邀请".into(),
+            ..entry_viewed
+        };
+        let transitioned = build_job51_sync_signal(
+            "51job:173804025",
+            &entry_interview,
+            Job51DeliveryStatus::Interview,
+            t2,
+            Some(&first),
+        )
+        .unwrap();
+        assert_eq!(transitioned.platform_status_tag.as_deref(), Some("收到约面"));
+        assert_eq!(transitioned.last_message_at, Some(t2));
+        assert_eq!(transitioned.last_message_received, Some(true));
+        assert!(transitioned.interview_invited);
+
+        // Confirming pending delivery on Delivered / Viewed / Interview clears resume_delivery_pending
+        assert!(should_confirm_pending_delivery(Job51DeliveryStatus::Delivered));
+        assert!(should_confirm_pending_delivery(Job51DeliveryStatus::Viewed));
+        assert!(should_confirm_pending_delivery(Job51DeliveryStatus::Interview));
+        assert!(!should_confirm_pending_delivery(Job51DeliveryStatus::Unknown));
+
+        let config = crate::config::default_app_config();
+        let job: RpaJob = serde_json::from_value(json!({
+            "platform": "51job",
+            "platform_job_id": "173804025",
+            "title": "Rust 工程师",
+            "company_name": "星辰科技",
+            "detail": "JD",
+            "salary": "25-35K",
+            "location": "上海",
+            "detail_url": "https://jobs.51job.com/shanghai/173804025.html"
+        }))
+        .unwrap();
+        let mut pending_record = build_record(&job, &config, "Rust", None);
+        pending_record.resume_delivery_pending = true;
+        pending_record.is_send_resume = false;
+        assert!(apply_confirmed_delivery_to_job(
+            &mut pending_record,
+            "2026-12-03 12:00:00"
+        ));
+        assert!(!pending_record.resume_delivery_pending);
+        assert!(pending_record.is_send_resume);
+        assert_eq!(
+            pending_record.resume_sent_at.as_deref(),
+            Some("2026-12-03 12:00:00")
+        );
+        // Second call is a no-op once already confirmed
+        assert!(!apply_confirmed_delivery_to_job(
+            &mut pending_record,
+            "2026-12-03 13:00:00"
+        ));
+
+        // Pagination helper in ui.js clears stale marker and uses DOM card signature
+        let ui_js = include_str!("ui.js");
+        assert!(ui_js.contains("export function markMyJobNext51"));
+        assert!(ui_js.contains("removeAttribute('data-fj-51-myjob-next')"));
+        assert!(ui_js.contains("export function myJobSignature51"));
     }
 }

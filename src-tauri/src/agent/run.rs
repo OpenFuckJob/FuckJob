@@ -258,7 +258,7 @@ impl<'a> AgentRunner<'a> {
             // 全部作废这两个坑。区别只在增量推不推出去——不推才敢重试和降级
             let call_started = Instant::now();
             let task_kind = crate::llm::service::canonical_task_kind(task.name()).to_string();
-            let called = crate::llm::service::with_task_kind(task_kind, async {
+            let called = crate::llm::service::with_preserved_preview_task_kind(task_kind, async {
                 match on_delta.as_mut() {
                     Some(callback) => service.stream_with(prompt.clone(), callback).await,
                     None => service.stream_collect(prompt.clone()).await,

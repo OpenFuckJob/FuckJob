@@ -31,6 +31,15 @@ fn shared_http_client() -> &'static reqwest::Client {
     HTTP_CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 5 {
+                    attempt.error("Webhook 重定向次数过多")
+                } else if is_blocked_webhook_url(attempt.url()) {
+                    attempt.error("Webhook 重定向目标不允许指向本机或链路本地地址")
+                } else {
+                    attempt.follow()
+                }
+            }))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
@@ -253,8 +262,50 @@ pub fn should_send_webhook_direct(config: &NotificationConfig) -> bool {
     config.enabled && !config.webhook_url.trim().is_empty()
 }
 
-/// 校验 Webhook URL 合法性（只允许 http/https，拒绝无效地址）。
-pub fn validate_webhook_url(raw: &str) -> Result<String, String> {
+fn is_blocked_webhook_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_link_local() || v4.is_unspecified(),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_blocked_webhook_ip(std::net::IpAddr::V4(mapped));
+            }
+            let is_link_local = (v6.segments()[0] & 0xffc0) == 0xfe80;
+            v6.is_loopback() || v6.is_unspecified() || is_link_local
+        }
+    }
+}
+
+fn is_blocked_webhook_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    if lowered == "localhost" || lowered.ends_with(".localhost") {
+        return true;
+    }
+    let candidate = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let candidate = candidate.split('%').next().unwrap_or(candidate);
+    if let Ok(ip) = candidate.parse::<std::net::IpAddr>() {
+        return is_blocked_webhook_ip(ip);
+    }
+    false
+}
+
+fn is_blocked_webhook_url(url: &reqwest::Url) -> bool {
+    if !matches!(url.scheme(), "http" | "https") {
+        return true;
+    }
+    match url.host_str() {
+        Some(host) => is_blocked_webhook_host(host),
+        None => true,
+    }
+}
+
+fn validate_webhook_url_inner(raw: &str, allow_local: bool) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("请先填写 Webhook 地址".to_string());
@@ -263,15 +314,23 @@ pub fn validate_webhook_url(raw: &str) -> Result<String, String> {
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
         return Err("Webhook 地址仅支持 http:// 或 https://".to_string());
     }
+    if !allow_local && is_blocked_webhook_url(&url) {
+        return Err("Webhook 地址不允许指向本机或链路本地地址".to_string());
+    }
     Ok(trimmed.to_string())
 }
 
-/// 校验并按提供商规整 Webhook URL（Bark 去除非根路径末尾 `/` 以兼容严格反向代理）。
-pub(crate) fn normalize_webhook_url(
+/// 校验 Webhook URL 合法性（只允许 http/https，拒绝本机回环与链路本地地址）。
+pub fn validate_webhook_url(raw: &str) -> Result<String, String> {
+    validate_webhook_url_inner(raw, false)
+}
+
+fn normalize_webhook_url_inner(
     provider: NotificationProvider,
     raw: &str,
+    allow_local: bool,
 ) -> Result<String, String> {
-    let validated = validate_webhook_url(raw)?;
+    let validated = validate_webhook_url_inner(raw, allow_local)?;
     if provider == NotificationProvider::Bark {
         if let Ok(mut parsed) = reqwest::Url::parse(&validated) {
             let path = parsed.path().to_string();
@@ -287,6 +346,14 @@ pub(crate) fn normalize_webhook_url(
         }
     }
     Ok(validated)
+}
+
+/// 校验并按提供商规整 Webhook URL（Bark 去除非根路径末尾 `/` 以兼容严格反向代理）。
+pub(crate) fn normalize_webhook_url(
+    provider: NotificationProvider,
+    raw: &str,
+) -> Result<String, String> {
+    normalize_webhook_url_inner(provider, raw, false)
 }
 
 /// 校验 HTTP 2xx 响应中的平台业务状态码（飞书 / 企业微信 / 钉钉 / Bark 常用 200 包裹业务错误）。
@@ -364,18 +431,16 @@ pub(crate) fn check_provider_response(
     Ok(())
 }
 
-/// 异步发送一条 Webhook 通知并返回可读结果（测试按钮用）。
-pub async fn send_webhook(
+async fn send_webhook_normalized(
     provider: NotificationProvider,
-    webhook_url: &str,
+    url: &str,
     event: NotificationEvent,
     title: &str,
     body: &str,
 ) -> Result<(), String> {
-    let url = normalize_webhook_url(provider, webhook_url)?;
     let payload = build_webhook_payload(provider, event, title, body);
     let response = shared_http_client()
-        .post(&url)
+        .post(url)
         .json(&payload)
         .send()
         .await
@@ -389,6 +454,30 @@ pub async fn send_webhook(
     let response_body = response.text().await.unwrap_or_default();
     check_provider_response(provider, &response_body)?;
     Ok(())
+}
+
+/// 异步发送一条 Webhook 通知并返回可读结果（测试按钮用）。
+pub async fn send_webhook(
+    provider: NotificationProvider,
+    webhook_url: &str,
+    event: NotificationEvent,
+    title: &str,
+    body: &str,
+) -> Result<(), String> {
+    let url = normalize_webhook_url(provider, webhook_url)?;
+    send_webhook_normalized(provider, &url, event, title, body).await
+}
+
+#[cfg(test)]
+async fn send_webhook_unchecked(
+    provider: NotificationProvider,
+    webhook_url: &str,
+    event: NotificationEvent,
+    title: &str,
+    body: &str,
+) -> Result<(), String> {
+    let url = normalize_webhook_url_inner(provider, webhook_url, true)?;
+    send_webhook_normalized(provider, &url, event, title, body).await
 }
 
 fn enqueue_webhook(
@@ -847,7 +936,7 @@ mod tests {
         for (provider, resp_body) in cases {
             let (url, rx, handle) =
                 spawn_mock_webhook_server("200 OK", resp_body.to_string());
-            let res = send_webhook(
+            let res = send_webhook_unchecked(
                 provider,
                 &url,
                 NotificationEvent::Test,
@@ -884,7 +973,7 @@ mod tests {
             "200 OK",
             r#"{"errcode":9499,"errmsg":"rate limit"}"#.to_string(),
         );
-        let err = send_webhook(
+        let err = send_webhook_unchecked(
             NotificationProvider::Wecom,
             &err_url,
             NotificationEvent::RiskAlert,
@@ -919,7 +1008,7 @@ mod tests {
             assert!(should_send(&cfg, event));
         }
 
-        send_webhook(
+        send_webhook_unchecked(
             cfg.provider,
             &cfg.webhook_url,
             NotificationEvent::HrReply,
@@ -931,5 +1020,53 @@ mod tests {
         let payload = rx.recv().unwrap();
         assert_eq!(payload["msg_type"], "text");
         handle.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn webhook_ssrf_guard_rejects_loopback_link_local_and_unspecified_hosts() {
+        let blocked_urls = [
+            "http://localhost:9876/json/version",
+            "http://LOCALHOST.:9876/json",
+            "http://cdp.localhost:9876/json",
+            "http://127.0.0.1:9876/json/version",
+            "http://127.0.0.2:9876/hook",
+            "http://127.1:9876/hook",
+            "http://2130706433:9876/hook",
+            "http://[::1]:9876/json",
+            "http://[::ffff:127.0.0.1]:9876/json",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[fe80::1]/hook",
+            "http://0.0.0.0:9876/json",
+            "http://[::]:9876/json",
+        ];
+        for blocked in blocked_urls {
+            assert!(
+                validate_webhook_url(blocked).is_err(),
+                "validate_webhook_url must reject {blocked}"
+            );
+            assert!(
+                send_webhook(
+                    NotificationProvider::Generic,
+                    blocked,
+                    NotificationEvent::Test,
+                    "测试",
+                    "正文",
+                )
+                .await
+                .is_err(),
+                "send_webhook must reject {blocked}"
+            );
+        }
+
+        for allowed in [
+            "https://open.feishu.cn/open-apis/bot/v2/hook/test",
+            "https://api.day.app/KEY",
+            "http://192.168.1.50:8080/hook",
+        ] {
+            assert!(
+                validate_webhook_url(allowed).is_ok(),
+                "validate_webhook_url should allow {allowed}"
+            );
+        }
     }
 }

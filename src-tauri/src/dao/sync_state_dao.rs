@@ -32,6 +32,9 @@ pub struct PlatformSyncMeta {
     /// 平台侧软风控冷却截止时刻（毫秒时间戳），过期自动失效。
     #[serde(default)]
     pub cooldown_until_ms: Option<i64>,
+    /// 平台历史会话全量回填是否已完成；旧版本升级后首次同步忽略旧水位线完成一次全量回填。
+    #[serde(default)]
+    pub backfill_completed: bool,
 }
 
 /// 零点击列表同步采集到的单岗位实时信号（不覆盖 `JobDetail` 主结构，保证完全向后兼容）。
@@ -180,11 +183,15 @@ pub fn merge_state(incoming: SyncStateFile) -> Result<usize> {
                     if meta.cooldown_until_ms.is_none() {
                         meta.cooldown_until_ms = existing.cooldown_until_ms;
                     }
+                    if !meta.backfill_completed {
+                        meta.backfill_completed = existing.backfill_completed;
+                    }
                     meta.watermark_ms > existing.watermark_ms
                         || (meta.watermark_ms == existing.watermark_ms
                             && meta.last_synced_at > existing.last_synced_at)
                         || meta.daily_cap_hit_date > existing.daily_cap_hit_date
                         || meta.cooldown_until_ms > existing.cooldown_until_ms
+                        || (meta.backfill_completed && !existing.backfill_completed)
                 }
             };
             if should_replace {
@@ -327,6 +334,9 @@ fn upsert_platform_meta_in(state: &mut SyncStateFile, mut meta: PlatformSyncMeta
         }
         if meta.cooldown_until_ms.is_none() {
             meta.cooldown_until_ms = existing.cooldown_until_ms;
+        }
+        if !meta.backfill_completed {
+            meta.backfill_completed = existing.backfill_completed;
         }
     }
     state.platforms.insert(meta.platform.clone(), meta);
@@ -939,11 +949,33 @@ mod tests {
                 last_error: None,
                 daily_cap_hit_date: None,
                 cooldown_until_ms: None,
+                backfill_completed: false,
             },
         );
         let preserved = state.platforms.get("boss").unwrap();
         assert!(is_daily_cap_hit_on(preserved, "2026-12-02"));
         assert_eq!(preserved.watermark_ms, 999);
+
+        // backfill_completed 一旦置为 true，后续局部元数据写回不会意外回退为 false
+        upsert_platform_meta_in(
+            &mut state,
+            PlatformSyncMeta {
+                platform: "liepin".into(),
+                watermark_ms: 500,
+                backfill_completed: true,
+                ..Default::default()
+            },
+        );
+        upsert_platform_meta_in(
+            &mut state,
+            PlatformSyncMeta {
+                platform: "liepin".into(),
+                watermark_ms: 600,
+                backfill_completed: false,
+                ..Default::default()
+            },
+        );
+        assert!(state.platforms.get("liepin").unwrap().backfill_completed);
     }
 
     #[test]
@@ -956,11 +988,12 @@ mod tests {
         assert_eq!(active_cooldown_from(meta, 10_000), None);
         assert_eq!(active_cooldown_from(meta, 15_000), None);
 
-        // 向后兼容反序列化：缺少新字段时默认均为 None
+        // 向后兼容反序列化：缺少新字段时默认均为 None / false
         let legacy: PlatformSyncMeta =
             serde_json::from_str(r#"{"platform":"boss","watermark_ms":42}"#).unwrap();
         assert_eq!(legacy.daily_cap_hit_date, None);
         assert_eq!(legacy.cooldown_until_ms, None);
+        assert!(!legacy.backfill_completed);
     }
 
     #[test]
@@ -1069,6 +1102,7 @@ mod tests {
                 last_error: None,
                 daily_cap_hit_date: Some("2026-12-02".into()),
                 cooldown_until_ms: Some(9_999_999_999_999),
+                backfill_completed: true,
             },
         );
         let store = SyncStateStore {

@@ -38,6 +38,7 @@ import {
 } from "../../types/audit";
 import { formatRelativeTime } from "../../types/manual-review";
 import type { PlatformKind } from "../../types/rpa";
+import "./style.css";
 
 export type AuditPlatformFilter = "all" | PlatformKind;
 export type AuditDrawerTab = "decisions" | "traces";
@@ -387,12 +388,15 @@ export default function DecisionAuditDrawer({
         : "AI 调用轨迹";
 
   return (
-    <Drawer
-      title={drawerTitle}
-      size={620}
-      open={open}
-      onClose={onClose}
-      extra={
+    <>
+      {contextHolder}
+      <Drawer
+        title={drawerTitle}
+        size={620}
+        open={open}
+        onClose={onClose}
+        destroyOnHidden
+        extra={
         activeTab === "decisions" ? (
           <Space size={6}>
             {onAdjustRule && (
@@ -463,10 +467,9 @@ export default function DecisionAuditDrawer({
             </Popconfirm>
           </Space>
         )
-      }
-    >
-      {contextHolder}
-      <div className="audit-drawer-body">
+        }
+      >
+        <div className="audit-drawer-body">
         <Segmented<AuditDrawerTab>
           size="small"
           block
@@ -788,7 +791,8 @@ export default function DecisionAuditDrawer({
             })}
           </div>
         )}
-      </div>
-    </Drawer>
+        </div>
+      </Drawer>
+    </>
   );
 }

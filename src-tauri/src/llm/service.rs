@@ -27,12 +27,31 @@ where
     CURRENT_LLM_TASK_KIND.scope(task_kind.into(), fut).await
 }
 
+/// 若外层作用域已绑定 `preview_*`（提示词演练场试跑），则沿用演练标签，
+/// 避免试跑调用在用量账本中污染正式的 `"greet"` / `"reply_decision"` 统计。
+pub async fn with_preserved_preview_task_kind<F, R>(
+    fallback_task_kind: impl Into<String>,
+    fut: F,
+) -> R
+where
+    F: Future<Output = R>,
+{
+    let effective = CURRENT_LLM_TASK_KIND
+        .try_with(|current| current.starts_with("preview_").then(|| current.clone()))
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| fallback_task_kind.into());
+    CURRENT_LLM_TASK_KIND.scope(effective, fut).await
+}
+
 /// 将 `AgentTask::name()` 规整为稳定的账本用途键，未识别的非空名原样保留，空值回落到 `"other"`。
 pub fn canonical_task_kind(task_name: &str) -> &str {
     match task_name.trim() {
         "岗位语义复核" | "job_match" => "job_match",
         "打招呼决策" | "greet" => "greet",
         "自动回复决策" | "reply_decision" => "reply_decision",
+        "打招呼演练" | "preview_greet" => "preview_greet",
+        "回复演练" | "preview_reply" => "preview_reply",
         "岗位面试分析" | "job_analysis" => "job_analysis",
         "面试准备包" | "interview_prep" => "interview_prep",
         "生成跟进草稿" | "followup_draft" => "followup_draft",
@@ -2159,6 +2178,8 @@ mod tests {
         assert_eq!(super::canonical_task_kind("筛选关键词提取"), "keyword_filter");
         assert_eq!(super::canonical_task_kind("resume_bootstrap"), "resume_bootstrap");
         assert_eq!(super::canonical_task_kind("简历生成方案"), "resume_bootstrap");
+        assert_eq!(super::canonical_task_kind("preview_greet"), "preview_greet");
+        assert_eq!(super::canonical_task_kind("preview_reply"), "preview_reply");
         assert_eq!(super::canonical_task_kind(""), "other");
 
         tauri::async_runtime::block_on(async {
@@ -2169,6 +2190,41 @@ mod tests {
             .await;
             assert_eq!(scoped, "job_match");
             assert_eq!(super::current_task_kind(), "other");
+
+            // Outer preview_* scope must be preserved across inner AgentRunner task kind binding
+            let preserved_greet = super::with_task_kind("preview_greet", async {
+                super::with_preserved_preview_task_kind("greet", async {
+                    super::current_task_kind()
+                })
+                .await
+            })
+            .await;
+            assert_eq!(preserved_greet, "preview_greet");
+
+            let preserved_reply = super::with_task_kind("preview_reply", async {
+                super::with_preserved_preview_task_kind("reply_decision", async {
+                    super::current_task_kind()
+                })
+                .await
+            })
+            .await;
+            assert_eq!(preserved_reply, "preview_reply");
+
+            // Non-preview outer scope or unset scope uses the inner task kind normally
+            let normal_inner = super::with_task_kind("job_match", async {
+                super::with_preserved_preview_task_kind("greet", async {
+                    super::current_task_kind()
+                })
+                .await
+            })
+            .await;
+            assert_eq!(normal_inner, "greet");
+
+            let unset_outer = super::with_preserved_preview_task_kind("reply_decision", async {
+                super::current_task_kind()
+            })
+            .await;
+            assert_eq!(unset_outer, "reply_decision");
         });
     }
 
