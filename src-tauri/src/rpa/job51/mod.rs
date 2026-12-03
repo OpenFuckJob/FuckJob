@@ -1405,7 +1405,7 @@ async fn process_detail(
                 return Ok(true);
             }
             "selection" => {
-                select_resume(page, config.resume_config.job51_resume_name.as_deref()).await?;
+                select_resume(page, preferred_resume_name_for_job(config, job)).await?;
             }
             "blocked" | "blocked_timeout" => {
                 if !resolve_slider(page).await? {
@@ -1434,6 +1434,13 @@ async fn process_detail(
         "51job 提交后刷新核验仍未确认结果，已保留待办防止重复投递，请人工核对投递状态",
     );
     bail!("51job提交后刷新核验仍未确认结果，已保留待办防止重复投递")
+}
+
+fn preferred_resume_name_for_job<'a>(config: &'a AppRuntimeConfig, job: &RpaJob) -> Option<&'a str> {
+    config
+        .resume_config
+        .resolve_routed_resume_name(PLATFORM, &job.title, &job.detail)
+        .or(config.resume_config.job51_resume_name.as_deref())
 }
 
 #[derive(Debug, Deserialize)]
@@ -2594,5 +2601,70 @@ mod tests {
         assert!(ui_js.contains("export function markMyJobNext51"));
         assert!(ui_js.contains("removeAttribute('data-fj-51-myjob-next')"));
         assert!(ui_js.contains("export function myJobSignature51"));
+    }
+
+    #[test]
+    fn preferred_resume_name_for_job_picks_routed_rule_over_default_and_falls_back() {
+        use crate::config::{ResumeRoutingRule, ResumeRoutingTarget};
+
+        let mut config = crate::config::default_app_config();
+        config.resume_config.job51_resume_name = Some("通用后端简历".to_string());
+        config.resume_config.attachment_routing_rules = vec![
+            ResumeRoutingRule {
+                id: "boss-only".to_string(),
+                name: "仅 BOSS".to_string(),
+                enabled: true,
+                keywords: vec!["Rust".to_string()],
+                match_target: ResumeRoutingTarget::Title,
+                platform: Some("boss".to_string()),
+                target_resume_name: "BOSS专用简历".to_string(),
+            },
+            ResumeRoutingRule {
+                id: "job51-ai".to_string(),
+                name: "51job AI".to_string(),
+                enabled: true,
+                keywords: vec!["Agent".to_string()],
+                match_target: ResumeRoutingTarget::All,
+                platform: Some("51job".to_string()),
+                target_resume_name: "AI方向简历".to_string(),
+            },
+        ];
+
+        let ai_job: RpaJob = serde_json::from_value(json!({
+            "platform": "51job",
+            "platform_job_id": "173804111",
+            "title": "Rust 工程师",
+            "company_name": "星辰科技",
+            "detail": "负责多 Agent 协同平台研发",
+            "salary": "30-45K",
+            "location": "上海",
+            "detail_url": "https://jobs.51job.com/shanghai/173804111.html"
+        }))
+        .unwrap();
+        assert_eq!(
+            preferred_resume_name_for_job(&config, &ai_job),
+            Some("AI方向简历")
+        );
+
+        // Unmatched job (boss-only rule ignored on 51job) falls back to `job51_resume_name`
+        let plain_rust_job: RpaJob = serde_json::from_value(json!({
+            "platform": "51job",
+            "platform_job_id": "173804112",
+            "title": "Rust 工程师",
+            "company_name": "星辰科技",
+            "detail": "负责核心存储引擎研发",
+            "salary": "30-45K",
+            "location": "上海",
+            "detail_url": "https://jobs.51job.com/shanghai/173804112.html"
+        }))
+        .unwrap();
+        assert_eq!(
+            preferred_resume_name_for_job(&config, &plain_rust_job),
+            Some("通用后端简历")
+        );
+
+        // When default is None and no rule matches, returns None
+        config.resume_config.job51_resume_name = None;
+        assert_eq!(preferred_resume_name_for_job(&config, &plain_rust_job), None);
     }
 }

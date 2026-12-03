@@ -11,6 +11,7 @@ pub mod processed_job_dao;
 pub mod profile_snapshot_dao;
 pub mod store;
 pub mod sync_state_dao;
+pub mod task_history_dao;
 
 use anyhow::Result;
 use std::path::Path;
@@ -96,6 +97,7 @@ pub fn init(data_dir: &Path) -> Result<()> {
     company_history_dao::init(data_dir)?;
     decision_audit_dao::init(data_dir)?;
     llm_usage_dao::init(data_dir)?;
+    task_history_dao::init(data_dir)?;
     Ok(())
 }
 

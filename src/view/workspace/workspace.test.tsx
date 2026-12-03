@@ -12,6 +12,7 @@ import {
   type FakeTauriBackend,
 } from "@/test/fakeTauriBackend";
 import * as safetyPresets from "../../lib/safety-presets";
+import { detectJobRiskSignals } from "../../lib/blacklist-presets";
 import WorkspacePage, {
   buildProgressSkipChips,
   describePendingReview,
@@ -1738,5 +1739,171 @@ describe("Layer B: Workspace readiness, modes, controls & log panel", () => {
     await waitFor(() =>
       expect(backend.commandCalls("get_readiness_report")).toHaveLength(2),
     );
+  });
+
+  it("renders failed task inline error banner, opens TaskHistoryDrawer, and fires morning quick-filter deep-links", async () => {
+    const staleDate = new Date(Date.now() - 72 * 3_600_000).toISOString();
+    const failedTask: JobTaskInfo = {
+      ...task("boss-fail-1", "boss", "failed", "2026-12-03T06:00:00Z"),
+      error: "浏览器页面超时，请检查网络连接",
+    };
+    const backend = setupBackend({
+      tasks: [failedTask],
+      jobs: [
+        sampleJob({ id: "boss:unread-1", unread_count: 2 }),
+        sampleJob({
+          id: "boss:silent-1",
+          unread_count: 0,
+          is_reply: false,
+          is_send_resume: true,
+          created_at: staleDate,
+          updated_at: staleDate,
+          communication_status: "no_reply",
+        }),
+        sampleJob({
+          id: "boss:interview-1",
+          pipeline_stage: "interview_scheduled",
+        }),
+      ],
+      taskHistory: [
+        {
+          id: "hist-1",
+          platform: "boss",
+          mode: "job_hunting",
+          status: "succeeded",
+          profile_id: "p1",
+          profile_name: "前端主力",
+          created_at: "2026-12-03T05:00:00Z",
+          started_at: "2026-12-03T05:00:01Z",
+          finished_at: "2026-12-03T05:01:20Z",
+          duration_ms: 79_000,
+          error: null,
+          progress: {
+            phase: "已完成",
+            scanned: 30,
+            greeted: 8,
+            round_budget: 20,
+            skip_salary: 0,
+            skip_keyword: 0,
+            skip_company: 0,
+            skip_outsourcing: 3,
+            skip_inactive: 0,
+            skip_headhunter: 0,
+            skip_ai: 0,
+            skip_existing: 0,
+          },
+        },
+      ],
+    });
+    const onOpenQuickFilter = vi.fn();
+
+    render(
+      <WorkspacePage
+        config={createWorkspaceConfig(false)}
+        pendingReviewCount={0}
+        onOpenQuickFilter={onOpenQuickFilter}
+      />,
+    );
+
+    // 1. Failed task inline error banner
+    const errorAlert = await screen.findByRole("alert");
+    expect(errorAlert).toHaveClass("ws-task-error-banner");
+    expect(errorAlert).toHaveTextContent("浏览器页面超时，请检查网络连接");
+
+    // 2. Morning deep-link pills & 约面与 Offer strip card
+    const unreadPill = await screen.findByRole("button", { name: "未读消息 · 1" });
+    const silentPill = screen.getByRole("button", { name: "沉默待跟进 · 1" });
+    fireEvent.click(unreadPill);
+    expect(onOpenQuickFilter).toHaveBeenCalledWith("unread");
+
+    fireEvent.click(silentPill);
+    expect(onOpenQuickFilter).toHaveBeenCalledWith("silent");
+
+    fireEvent.click(screen.getByText("约面与 Offer").closest("button")!);
+    expect(onOpenQuickFilter).toHaveBeenCalledWith("interview");
+
+    // 3. 运行历史 opens lazy TaskHistoryDrawer and loads list_task_history
+    fireEvent.click(screen.getByRole("button", { name: /运行历史/ }));
+    await waitFor(() =>
+      expect(backend.commandCalls("list_task_history")).toHaveLength(1),
+    );
+    expect(await screen.findByText("运行历史 · 1")).toBeInTheDocument();
+    expect(screen.getByText("外包 3")).toBeInTheDocument();
+  });
+
+  it("includes skip_outsourcing chip and targets guard tab for outsourcing", () => {
+    const chips = buildProgressSkipChips({
+      phase: "投递中",
+      scanned: 20,
+      greeted: 5,
+      round_budget: 20,
+      skip_salary: 0,
+      skip_keyword: 0,
+      skip_company: 0,
+      skip_outsourcing: 6,
+      skip_inactive: 0,
+      skip_headhunter: 0,
+      skip_ai: 0,
+      skip_existing: 0,
+    });
+    expect(chips).toEqual([
+      { key: "outsourcing", label: "外包", count: 6, actionable: true },
+    ]);
+    expect(resolveSkipChipTarget("outsourcing")).toEqual({
+      group: "job",
+      mode: "advanced",
+      jobFilterTab: "guard",
+    });
+  });
+
+  it("detectJobRiskSignals accurately flags outsourcing & training with negation immunity and ASCII OD boundaries", () => {
+    // Outsourcing company & phrases
+    expect(
+      detectJobRiskSignals({ title: "高级 Java", company_name: "软通动力", detail: "" }),
+    ).toEqual([{ kind: "outsourcing", label: "外包风险", matched: "软通动力" }]);
+
+    expect(
+      detectJobRiskSignals({ title: "华为OD Java 工程师", company_name: "德科", detail: "" }),
+    ).toEqual([{ kind: "outsourcing", label: "外包风险", matched: "OD" }]);
+
+    expect(
+      detectJobRiskSignals({ title: "Java (OD)", company_name: "科技公司", detail: "" }),
+    ).toEqual([{ kind: "outsourcing", label: "外包风险", matched: "OD" }]);
+
+    expect(
+      detectJobRiskSignals({ title: "OD岗 前端", company_name: "科技公司", detail: "" }),
+    ).toEqual([{ kind: "outsourcing", label: "外包风险", matched: "OD" }]);
+
+    expect(
+      detectJobRiskSignals({ title: "后端研发", company_name: "某科技", detail: "需甲方驻场支持" }),
+    ).toEqual([{ kind: "outsourcing", label: "外包风险", matched: "甲方驻场" }]);
+
+    // Training scam + combined outsourcing (capped at 1 per kind)
+    expect(
+      detectJobRiskSignals({
+        title: "零基础包教 驻场外包 学徒",
+        company_name: "某某科技",
+        detail: "带薪培训，第三方派遣",
+      }),
+    ).toHaveLength(2);
+
+    // ASCII word-boundary safety: Node / Model / Code / Method NEVER false-positive on OD
+    expect(
+      detectJobRiskSignals({
+        title: "Node.js / Model / Code / Method 平台架构师",
+        company_name: "CodeModel Cloud",
+        detail: "负责 Node.js 服务与 Model 调度框架，注重 Code Review 和 Method 抽象",
+      }),
+    ).toEqual([]);
+
+    // Negation immunity: 非外包 / 不外包 / 无外包 / 不是外包 / 非驻场 / 不驻场 / 非外派 / 非派遣 / 非劳务派遣 / 非OD / 非华为OD
+    expect(
+      detectJobRiskSignals({
+        title: "自研核心后端（非外包、非华为OD）",
+        company_name: "自研科技有限公司",
+        detail:
+          "纯自研正编岗位，不外包、无外包、不是外包，非驻场、不驻场、非外派、非派遣、非劳务派遣、非OD。",
+      }),
+    ).toEqual([]);
   });
 });

@@ -101,6 +101,7 @@ const BASE_CATEGORY_OPTIONS: Array<{ value: string; label: string }> = [
   { value: "company_cooldown", label: "同公司冷却" },
   { value: "cross_platform_dup", label: "跨平台去重" },
   { value: "blacklist", label: "黑名单" },
+  { value: "outsourcing", label: "外包过滤" },
   { value: "inactive", label: "不活跃" },
   { value: "headhunter", label: "猎头" },
   { value: "ai", label: "AI 语义" },

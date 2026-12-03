@@ -82,6 +82,7 @@ import {
   getSilentHours,
   isSilentFollowUpCandidate,
 } from "../../lib/follow-up";
+import { detectJobRiskSignals } from "../../lib/blacklist-presets";
 import "./style.css";
 
 /** 与 Rust 侧 BatchAnalysisResult 对应 */
@@ -661,6 +662,10 @@ const JobKanbanCard = memo(function JobKanbanCard({
   const silentHours = getSilentHours(job);
   const showSilentChip = silentHours !== null && silentHours >= silentThreshold;
   const time = useMemo(() => formatMonthDayTime(job.created_at), [job.created_at]);
+  const riskSignals = useMemo(
+    () => detectJobRiskSignals(job),
+    [job.title, job.company_name, job.detail],
+  );
 
   const moreMenu = useMemo<MenuProps>(
     () => ({
@@ -759,6 +764,16 @@ const JobKanbanCard = memo(function JobKanbanCard({
         )}
         <CrossPlatformSiblingPill siblings={job.cross_platform_siblings} />
         <CompanyLowReplyBadge stats={job.company_reply_stats} />
+        {riskSignals.map((signal) => (
+          <Tag
+            key={signal.kind}
+            color="volcano"
+            style={{ margin: 0 }}
+            title={`命中：${signal.matched}`}
+          >
+            {signal.label}
+          </Tag>
+        ))}
         {job.communication_status === "interview_invited" && (
           <span className="job-card-invite">收到约面</span>
         )}

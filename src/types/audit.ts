@@ -60,35 +60,32 @@ export interface LlmUsageSummary {
   by_model: LlmUsageModelBucket[];
 }
 
-export const AUDIT_CATEGORY_LABELS: Record<string, string> = {
-  keyword: "关键词",
-  salary: "薪资",
-  company_cap: "同公司上限",
-  company_cooldown: "同公司冷却",
-  cross_platform_dup: "跨平台去重",
-  blacklist: "黑名单",
-  inactive: "不活跃",
-  headhunter: "猎头",
-  ai: "AI 语义",
-  greet_skip: "打招呼跳过",
-  greeted: "已打招呼",
-  other: "其他",
+export const DECISION_AUDIT_CATEGORY_MAP: Record<
+  string,
+  { label: string; color: string }
+> = {
+  keyword: { label: "关键词", color: "default" },
+  salary: { label: "薪资", color: "gold" },
+  company_cap: { label: "同公司上限", color: "orange" },
+  company_cooldown: { label: "同公司冷却", color: "orange" },
+  cross_platform_dup: { label: "跨平台去重", color: "cyan" },
+  blacklist: { label: "黑名单", color: "red" },
+  outsourcing: { label: "外包过滤", color: "volcano" },
+  inactive: { label: "不活跃", color: "default" },
+  headhunter: { label: "猎头", color: "volcano" },
+  ai: { label: "AI 语义", color: "purple" },
+  greet_skip: { label: "打招呼跳过", color: "blue" },
+  greeted: { label: "已打招呼", color: "green" },
+  other: { label: "其他", color: "default" },
 };
 
-export const AUDIT_CATEGORY_COLORS: Record<string, string> = {
-  keyword: "default",
-  salary: "gold",
-  company_cap: "orange",
-  company_cooldown: "orange",
-  cross_platform_dup: "cyan",
-  blacklist: "red",
-  inactive: "default",
-  headhunter: "volcano",
-  ai: "purple",
-  greet_skip: "blue",
-  greeted: "green",
-  other: "default",
-};
+export const AUDIT_CATEGORY_LABELS: Record<string, string> = Object.fromEntries(
+  Object.entries(DECISION_AUDIT_CATEGORY_MAP).map(([key, meta]) => [key, meta.label]),
+);
+
+export const AUDIT_CATEGORY_COLORS: Record<string, string> = Object.fromEntries(
+  Object.entries(DECISION_AUDIT_CATEGORY_MAP).map(([key, meta]) => [key, meta.color]),
+);
 
 export function getAuditCategoryLabel(category: string, outcome?: string): string {
   if (outcome === "greeted") return "已打招呼";

@@ -55,6 +55,7 @@ import {
   stageOptions,
 } from "@/lib/constants";
 import { NumberField } from "@/components/NumberField";
+import { SettingGroup, SettingToggle } from "@/components/SettingField";
 import { GlobalBlacklistSection } from "./GlobalBlacklistSection";
 import Job51FilterSection from "./Job51FilterSection";
 
@@ -615,6 +616,32 @@ export function JobFilterConfigSection({
       </div>
 
       <div className={jobFilterTab === "guard" ? "space-y-4" : "hidden"}>
+        <SettingGroup>
+          <SettingToggle
+            title="排除外包与派遣岗位"
+            checked={Boolean(config.job_filter_config.exclude_outsourcing_jobs)}
+            onChange={(checked) =>
+              updateJobFilter({ exclude_outsourcing_jobs: checked })
+            }
+          >
+            {Boolean(config.job_filter_config.exclude_outsourcing_jobs) && (
+              <Form.Item label="补充外包识别词" className="mb-0!">
+                <Select
+                  mode="tags"
+                  aria-label="补充外包识别词"
+                  placeholder="输入补充词，回车添加"
+                  value={config.job_filter_config.outsourcing_keywords ?? []}
+                  onChange={(values: string[]) =>
+                    updateJobFilter({
+                      outsourcing_keywords: mergeUniqueKeywords([], values),
+                    })
+                  }
+                />
+              </Form.Item>
+            )}
+          </SettingToggle>
+        </SettingGroup>
+
         <div
           className="rounded-xl border border-slate-200/80 bg-slate-50/70 px-4 py-4"
           title="增量去重追加到排除词，不覆盖已填内容"

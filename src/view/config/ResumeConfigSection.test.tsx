@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { Form, Modal } from "antd";
@@ -287,5 +288,98 @@ describe("ResumeConfigSection AI bootstrap", () => {
 
     await waitFor(() => expect(updateFilterCollide).toHaveBeenCalledTimes(1));
     expect(onUpdateMetaCollide).not.toHaveBeenCalled();
+  });
+});
+
+describe("ResumeConfigSection attachment_routing_rules", () => {
+  beforeEach(() => {
+    setupBackend();
+  });
+
+  it("adds, edits, toggles, and deletes deterministic resume routing rules", async () => {
+    const onChangeSpy = vi.fn();
+
+    function StatefulResumeHarness() {
+      const [resume, setResume] = useState<ResumeConfig>(() =>
+        makeResumeConfig({ attachment_routing_rules: [] }),
+      );
+      return (
+        <Form initialValues={{ resume_config: resume }}>
+          <ResumeConfigSection
+            config={resume}
+            llmActive
+            llmConfigured
+            onOpenLlmConfig={vi.fn()}
+            onSelectResumePdf={vi.fn().mockResolvedValue(undefined)}
+            onChange={(patch) => {
+              onChangeSpy(patch);
+              setResume((prev) => ({ ...prev, ...patch }));
+            }}
+          />
+        </Form>
+      );
+    }
+
+    render(<StatefulResumeHarness />);
+    expect(screen.getByText("按岗位自动选简历")).toBeInTheDocument();
+
+    // 1. Add a new rule
+    fireEvent.click(screen.getByRole("button", { name: /新增规则/ }));
+    expect(screen.getByText("按岗位自动选简历 · 1")).toBeInTheDocument();
+    expect(onChangeSpy).toHaveBeenLastCalledWith({
+      attachment_routing_rules: [
+        expect.objectContaining({
+          name: "",
+          enabled: true,
+          keywords: [],
+          match_target: "all",
+          platform: null,
+          target_resume_name: "",
+        }),
+      ],
+    });
+
+    // 2. Edit rule name & target resume name
+    fireEvent.change(screen.getByRole("textbox", { name: "规则名称" }), {
+      target: { value: "前端方向" },
+    });
+    fireEvent.change(screen.getByRole("textbox", { name: "目标简历名称" }), {
+      target: { value: "张三_前端简历.pdf" },
+    });
+
+    // 3. Add keyword via tags Select
+    const kwCombo = screen.getByRole("combobox", { name: "匹配关键词" });
+    fireEvent.change(kwCombo, { target: { value: "React" } });
+    fireEvent.keyDown(kwCombo, { key: "Enter", code: "Enter", keyCode: 13 });
+
+    // 4. Switch match_target to 仅岗位标题 & platform to BOSS 直聘
+    fireEvent.mouseDown(screen.getByRole("combobox", { name: "匹配范围" }));
+    fireEvent.click(await screen.findByText("仅岗位标题"));
+
+    fireEvent.mouseDown(screen.getByRole("combobox", { name: "适用平台" }));
+    fireEvent.click(await screen.findByText("BOSS 直聘"));
+
+    // 5. Toggle enabled off
+    fireEvent.click(screen.getByRole("switch", { name: "启用路由规则" }));
+
+    expect(onChangeSpy).toHaveBeenLastCalledWith({
+      attachment_routing_rules: [
+        expect.objectContaining({
+          name: "前端方向",
+          enabled: false,
+          keywords: ["React"],
+          match_target: "title",
+          platform: "boss",
+          target_resume_name: "张三_前端简历.pdf",
+        }),
+      ],
+    });
+
+    // 6. Delete rule
+    fireEvent.click(screen.getByRole("button", { name: "删除路由规则" }));
+    expect(onChangeSpy).toHaveBeenLastCalledWith({
+      attachment_routing_rules: [],
+    });
+    expect(screen.getByText("暂未配置规则")).toBeInTheDocument();
   });
 });

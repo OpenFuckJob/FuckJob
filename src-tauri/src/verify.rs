@@ -375,6 +375,9 @@ pub fn classify_filter_reason(reason: &str) -> (&'static str, Option<String>) {
     if reason.contains("全局屏蔽名单") || reason.contains("公司名称命中排除关键词") {
         return ("blacklist", extract_quoted_rule(reason));
     }
+    if reason.contains("命中外包/派遣特征") {
+        return ("outsourcing", extract_quoted_rule(reason));
+    }
     if reason.contains("薪资")
         || reason.contains("面议")
         || reason.contains("月薪")
@@ -388,6 +391,9 @@ pub fn classify_filter_reason(reason: &str) -> (&'static str, Option<String>) {
     }
     if reason.contains("关键词") || reason.contains("拒绝规则") || reason.contains("接受规则") {
         return ("keyword", extract_quoted_rule(reason));
+    }
+    if reason.contains("外包") || reason.contains("派遣") {
+        return ("outsourcing", extract_quoted_rule(reason));
     }
     ("other", None)
 }
@@ -425,6 +431,258 @@ fn first_keyword_match(text: &str, keywords: &[String]) -> Option<String> {
     configured_keywords(keywords)
         .into_iter()
         .find(|keyword| text.contains(keyword))
+}
+
+const DEFAULT_OUTSOURCING_COMPANIES: &[&str] = &[
+    "软通动力",
+    "中软国际",
+    "博彦科技",
+    "法本信息",
+    "文思海辉",
+    "东软",
+    "润和软件",
+    "诚迈科技",
+    "外企德科",
+    "科锐国际",
+    "亿达信息",
+    "微创软件",
+    "易思博",
+    "信必优",
+    "神州信息",
+    "德科",
+];
+
+const DEFAULT_OUTSOURCING_PHRASES: &[&str] = &[
+    "劳务派遣",
+    "人力外包",
+    "项目外包",
+    "软件外包",
+    "技术外包",
+    "驻场开发",
+    "驻场工程师",
+    "驻场外包",
+    "外派驻场",
+    "华为od",
+    "od岗",
+    "od招聘",
+    "外包岗位",
+    "外包编",
+    "第三方派遣",
+    "甲方驻场",
+    "外包",
+    "驻场",
+    "外派",
+];
+
+const OUTSOURCING_NEGATION_PREFIXES: &[&str] = &[
+    "不接受", "不是", "并非", "绝非", "无需", "无须", "不用", "不要", "不做", "不招", "不含",
+    "没有", "非", "不", "无",
+];
+
+/// 按长度降序排列的可否定目标，保证「非华为od」先于「od」、「非劳务派遣」先于「派遣」被屏蔽。
+const OUTSOURCING_NEGATION_MASK_TARGETS: &[&str] = &[
+    "驻场工程师",
+    "第三方派遣",
+    "华为 od",
+    "劳务派遣",
+    "人力外包",
+    "项目外包",
+    "软件外包",
+    "技术外包",
+    "驻场开发",
+    "驻场外包",
+    "外派驻场",
+    "外包岗位",
+    "甲方驻场",
+    "华为od",
+    "od招聘",
+    "外包编",
+    "od岗",
+    "外包",
+    "驻场",
+    "外派",
+    "派遣",
+    "od",
+];
+
+fn normalize_outsourcing_text(value: &str) -> String {
+    let lower = to_halfwidth_lowercase(value);
+    let mut out = String::with_capacity(lower.len());
+    let mut prev_space = false;
+    for ch in lower.chars() {
+        if matches!(ch, ' ' | '\t') {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    out
+}
+
+fn outsourcing_term_boundaries_ok(haystack: &str, start: usize, end: usize, term: &str) -> bool {
+    let leading_ascii_alnum = term
+        .chars()
+        .take_while(|ch| ch.is_ascii_alphanumeric())
+        .count();
+    if leading_ascii_alnum > 0
+        && leading_ascii_alnum <= 3
+        && haystack[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|ch| ch.is_ascii_alphanumeric())
+    {
+        return false;
+    }
+
+    let trailing_ascii_alnum = term
+        .chars()
+        .rev()
+        .take_while(|ch| ch.is_ascii_alphanumeric())
+        .count();
+    if trailing_ascii_alnum > 0
+        && trailing_ascii_alnum <= 3
+        && haystack[end..]
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphanumeric())
+    {
+        return false;
+    }
+
+    true
+}
+
+fn has_negation_prefix(before: &str) -> bool {
+    let trimmed = before.trim_end_matches([' ', '\t']);
+    OUTSOURCING_NEGATION_PREFIXES
+        .iter()
+        .any(|prefix| trimmed.ends_with(prefix))
+}
+
+fn mask_negated_term(haystack: &str, term: &str) -> String {
+    let mut out = String::with_capacity(haystack.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = haystack[cursor..].find(term) {
+        let start = cursor + rel;
+        let end = start + term.len();
+        if outsourcing_term_boundaries_ok(haystack, start, end, term)
+            && has_negation_prefix(&haystack[..start])
+        {
+            out.push_str(&haystack[cursor..start]);
+            out.push(' ');
+        } else {
+            out.push_str(&haystack[cursor..end]);
+        }
+        cursor = end;
+    }
+    out.push_str(&haystack[cursor..]);
+    out
+}
+
+fn mask_negated_outsourcing_mentions(normalized_text: &str) -> String {
+    let mut masked = normalized_text.to_string();
+    for target in OUTSOURCING_NEGATION_MASK_TARGETS {
+        if masked.contains(target) {
+            masked = mask_negated_term(&masked, target);
+        }
+    }
+    masked
+}
+
+fn contains_outsourcing_term(haystack: &str, term: &str) -> bool {
+    if term.is_empty() {
+        return false;
+    }
+    let mut cursor = 0usize;
+    while let Some(rel) = haystack[cursor..].find(term) {
+        let start = cursor + rel;
+        let end = start + term.len();
+        if outsourcing_term_boundaries_ok(haystack, start, end, term)
+            && !has_negation_prefix(&haystack[..start])
+        {
+            return true;
+        }
+        cursor = end;
+    }
+    false
+}
+
+/// 零 LLM 确定性外包 / 劳务派遣 / OD / 驻场识别器。
+///
+/// 支持在列表卡片阶段（仅传 `title` / `company_name`）做零点击前置拦截，
+/// 也可在拉取详情后把清洗后的 JD 传入以捕获仅在正文披露的外包/OD 岗位。
+pub fn outsourcing_filter_reason(
+    title: &str,
+    company_name: &str,
+    detail: &str,
+    config: &JobFilterConfig,
+) -> Option<String> {
+    if !config.exclude_outsourcing_jobs {
+        return None;
+    }
+
+    let custom_terms: Vec<(&str, String)> = config
+        .outsourcing_keywords
+        .iter()
+        .map(|raw| raw.trim())
+        .filter(|trimmed| !trimmed.is_empty())
+        .map(|trimmed| (trimmed, normalize_outsourcing_text(trimmed)))
+        .filter(|(_, norm)| !norm.is_empty())
+        .collect();
+
+    let company_norm = normalize_outsourcing_text(company_name);
+    if !company_norm.is_empty() {
+        let company_masked = mask_negated_outsourcing_mentions(&company_norm);
+        for company in DEFAULT_OUTSOURCING_COMPANIES {
+            if contains_outsourcing_term(&company_masked, company) {
+                return Some(format!("命中外包/派遣特征“{company}”"));
+            }
+        }
+        for phrase in DEFAULT_OUTSOURCING_PHRASES {
+            if contains_outsourcing_term(&company_masked, phrase) {
+                return Some(format!("命中外包/派遣特征“{phrase}”"));
+            }
+        }
+        for (display, norm) in &custom_terms {
+            if contains_outsourcing_term(&company_masked, norm) {
+                return Some(format!("命中外包/派遣特征“{display}”"));
+            }
+        }
+    }
+
+    let match_text_field = |raw: &str| -> Option<String> {
+        if raw.trim().is_empty() {
+            return None;
+        }
+        let masked = mask_negated_outsourcing_mentions(&normalize_outsourcing_text(raw));
+        for phrase in DEFAULT_OUTSOURCING_PHRASES {
+            if contains_outsourcing_term(&masked, phrase) {
+                return Some(format!("命中外包/派遣特征“{phrase}”"));
+            }
+        }
+        if contains_outsourcing_term(&masked, "od") {
+            return Some("命中外包/派遣特征“OD”".to_string());
+        }
+        for (display, norm) in &custom_terms {
+            if contains_outsourcing_term(&masked, norm) {
+                return Some(format!("命中外包/派遣特征“{display}”"));
+            }
+        }
+        None
+    };
+
+    if let Some(reason) = match_text_field(title) {
+        return Some(reason);
+    }
+    if let Some(reason) = match_text_field(detail) {
+        return Some(reason);
+    }
+
+    None
 }
 
 /// 全局公司屏蔽名单检查（跨求职方案、跨平台强制生效，优先级高于单方案筛选规则）。
@@ -547,6 +805,10 @@ pub fn pre_filter_decision(
         return FilterDecision::reject("公司名称未命中任何包含公司关键词");
     }
 
+    if let Some(reason) = outsourcing_filter_reason(title, company_name, "", config) {
+        return FilterDecision::reject(reason);
+    }
+
     if let Some(reason) = salary_filter_reason(salary, config) {
         return FilterDecision::reject(reason);
     }
@@ -607,6 +869,12 @@ fn filter_decision_with_config(job: &RpaJob, config: &JobFilterConfig) -> Filter
     let pre = pre_filter_decision(&job.title, &job.company_name, &job.salary, config);
     if !pre.matched {
         return pre;
+    }
+
+    let detail = description_text(job);
+    if let Some(reason) = outsourcing_filter_reason(&job.title, &job.company_name, &detail, config)
+    {
+        return FilterDecision::reject(reason);
     }
 
     let mut accept_rule_count = 0usize;
@@ -966,6 +1234,190 @@ mod tests {
             classify_filter_reason("命中拒绝规则“排除驻场”"),
             ("keyword", Some("排除驻场".to_string()))
         );
+        assert_eq!(
+            classify_filter_reason("命中外包/派遣特征“软通动力”"),
+            ("outsourcing", Some("软通动力".to_string()))
+        );
+        assert_eq!(
+            classify_filter_reason("命中外包/派遣特征“某外包公司”"),
+            ("outsourcing", Some("某外包公司".to_string()))
+        );
+        assert_eq!(
+            classify_filter_reason("疑似劳务派遣岗位"),
+            ("outsourcing", None)
+        );
+    }
+
+    #[test]
+    fn outsourcing_detector_is_disabled_by_default() {
+        let config = default_app_config();
+        assert!(!config.job_filter_config.exclude_outsourcing_jobs);
+        assert!(outsourcing_filter_reason(
+            "华为OD开发工程师",
+            "软通动力信息技术",
+            "劳务派遣驻场开发",
+            &config.job_filter_config,
+        )
+        .is_none());
+        assert!(filter_verify(
+            &job("华为OD开发工程师", "软通动力信息技术", "劳务派遣驻场开发"),
+            &config,
+        ));
+    }
+
+    #[test]
+    fn outsourcing_detector_catches_company_title_and_hidden_jd_disclosures() {
+        let mut config = default_app_config();
+        config.job_filter_config.exclude_outsourcing_jobs = true;
+
+        // Zero-click pre-filter: known outsourcing company
+        let pre_company = pre_filter_decision(
+            "Rust 后端工程师",
+            "南京软通动力信息技术有限公司",
+            "25-35K",
+            &config.job_filter_config,
+        );
+        assert!(!pre_company.matched);
+        assert_eq!(pre_company.reason, "命中外包/派遣特征“软通动力”");
+        assert_eq!(
+            classify_filter_reason(&pre_company.reason),
+            ("outsourcing", Some("软通动力".to_string()))
+        );
+
+        // Zero-click pre-filter: title phrase & standalone OD
+        for (title, expected_term) in [
+            ("华为OD Rust 开发工程师", "华为od"),
+            ("高级前端驻场开发", "驻场开发"),
+            ("OD工程师", "OD"),
+            ("Java (OD)", "OD"),
+            ("Go/OD后端", "OD"),
+        ] {
+            let pre = pre_filter_decision(
+                title,
+                "星辰自研科技",
+                "25-35K",
+                &config.job_filter_config,
+            );
+            assert!(!pre.matched, "title `{title}` should be rejected");
+            assert_eq!(
+                pre.reason,
+                format!("命中外包/派遣特征“{expected_term}”"),
+                "unexpected reason for `{title}`"
+            );
+        }
+
+        // Hidden JD-only outsourcing/OD disclosure passes pre-filter and is caught post-JD
+        let hidden_jd = job(
+            "后端开发工程师",
+            "某互联网科技",
+            "负责核心微服务研发。注意：本岗位采用劳务派遣用工模式，与第三方签约。",
+        );
+        assert!(
+            pre_filter_decision(
+                &hidden_jd.title,
+                &hidden_jd.company_name,
+                &hidden_jd.salary,
+                &config.job_filter_config,
+            )
+            .matched
+        );
+        let post = filter_decision(&hidden_jd, &config);
+        assert!(!post.matched);
+        assert_eq!(post.reason, "命中外包/派遣特征“劳务派遣”");
+        assert_eq!(
+            classify_filter_reason(&post.reason),
+            ("outsourcing", Some("劳务派遣".to_string()))
+        );
+    }
+
+    #[test]
+    fn outsourcing_detector_respects_negations_and_ascii_word_boundaries() {
+        let mut config = default_app_config();
+        config.job_filter_config.exclude_outsourcing_jobs = true;
+
+        // Negated outsourcing mentions must pass
+        for safe_jd in [
+            "甲方直招，正式编制，非外包，五险一金全额缴纳",
+            "纯自研团队，不是外包，不外包，无外包",
+            "固定办公地点，非驻场，不驻场，非外派",
+            "本公司直签，非派遣，非劳务派遣",
+            "全职正编，非OD，非华为OD，不是华为 OD",
+        ] {
+            let candidate = job("高级后端工程师", "星辰自研科技", safe_jd);
+            let decision = filter_decision(&candidate, &config);
+            assert!(
+                decision.matched,
+                "negated JD `{safe_jd}` should NOT be rejected (got: {})",
+                decision.reason
+            );
+        }
+
+        // Common English words containing "od" must NOT false-positive
+        for safe_title in [
+            "Node.js 全栈工程师",
+            "AI Model 算法工程师",
+            "Low-Code 平台开发",
+            "Methodology & Product Architect",
+            "Good Architecture & ODM Engineer",
+            "Prod岗位研发工程师",
+        ] {
+            let candidate = job(
+                safe_title,
+                "星辰自研科技",
+                "熟悉 Node.js、Model 训练、Code Review、Good Practice 与 Method 优化",
+            );
+            let decision = filter_decision(&candidate, &config);
+            assert!(
+                decision.matched,
+                "word-boundary title `{safe_title}` should NOT be rejected (got: {})",
+                decision.reason
+            );
+        }
+
+        // Mixed negated mention + real positive mention in same JD MUST still reject
+        let mixed = job(
+            "后端工程师",
+            "星辰科技",
+            "非外包岗位，但需长期甲方驻场办公",
+        );
+        let mixed_decision = filter_decision(&mixed, &config);
+        assert!(!mixed_decision.matched);
+        assert_eq!(mixed_decision.reason, "命中外包/派遣特征“甲方驻场”");
+
+        // Newline after "无" must NOT negate outsourcing term on the next line
+        let newline_jd = job("后端工程师", "星辰科技", "经验要求：无\n外包岗位急招");
+        let newline_decision = filter_decision(&newline_jd, &config);
+        assert!(!newline_decision.matched);
+        assert_eq!(newline_decision.reason, "命中外包/派遣特征“外包岗位”");
+    }
+
+    #[test]
+    fn outsourcing_detector_supports_custom_keywords_with_boundary_and_negation_safety() {
+        let mut config = default_app_config();
+        config.job_filter_config.exclude_outsourcing_jobs = true;
+        config.job_filter_config.outsourcing_keywords = vec![
+            "BP".to_string(),
+            "某人力集团".to_string(),
+            "招转培".to_string(),
+        ];
+
+        // Custom company match
+        let custom_co = filter_decision(&job("后端开发", "上海某人力集团有限公司", "常规研发"), &config);
+        assert!(!custom_co.matched);
+        assert_eq!(custom_co.reason, "命中外包/派遣特征“某人力集团”");
+
+        // Short ASCII custom term "BP" enforces word boundaries and negation
+        assert!(filter_decision(&job("HRBP 专员", "星辰科技", "负责组织发展"), &config).matched);
+        assert!(filter_decision(&job("技术支持", "星辰科技", "非BP岗位，正式编制"), &config).matched);
+        let bp_hit = filter_decision(&job("研发 BP 工程师", "星辰科技", "负责交付"), &config);
+        assert!(!bp_hit.matched);
+        assert_eq!(bp_hit.reason, "命中外包/派遣特征“BP”");
+
+        // Custom Chinese keyword respects negation in JD
+        assert!(filter_decision(&job("Java 实习", "星辰科技", "校招直聘，非招转培"), &config).matched);
+        let train_hit = filter_decision(&job("Java 实习", "星辰科技", "入职前需参加招转培课程"), &config);
+        assert!(!train_hit.matched);
+        assert_eq!(train_hit.reason, "命中外包/派遣特征“招转培”");
     }
 
     #[test]

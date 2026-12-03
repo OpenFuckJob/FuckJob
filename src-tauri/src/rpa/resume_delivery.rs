@@ -245,9 +245,35 @@ async fn attempt(page: &Page, platform: &str, requested: Option<&str>, config: &
     }
 }
 
+fn resolve_deterministic_choice(
+    platform: &str,
+    requested: Option<&str>,
+    config: &AppRuntimeConfig,
+    context: &ConversationContext,
+    candidates: &[Candidate],
+) -> Result<Option<(Candidate, bool)>> {
+    if let Some(routed) = context.job.as_ref().and_then(|job| {
+        config
+            .resume_config
+            .resolve_routed_resume_name(platform, &job.title, &job.detail)
+    }) {
+        if let Some(candidate) = exact_choice(candidates, Some(routed))? {
+            return Ok(Some((candidate, true)));
+        }
+    }
+    Ok(exact_choice(candidates, requested)?.map(|candidate| (candidate, false)))
+}
+
 async fn choose(page: &Page, platform: &str, requested: Option<&str>, config: &AppRuntimeConfig,
     context: &ConversationContext, candidates: &[Candidate]) -> Result<Candidate> {
-    if let Some(candidate) = exact_choice(candidates, requested)? { return Ok(candidate); }
+    if let Some((candidate, from_rule)) =
+        resolve_deterministic_choice(platform, requested, config, context, candidates)?
+    {
+        if from_rule {
+            logger::info(format!("命中简历路由规则，选定附件「{}」", candidate.name))?;
+        }
+        return Ok(candidate);
+    }
     logger::info("指定附件名称未匹配或未填写，正在读取附件预览进行岗位匹配")?;
     let job = context.job.as_ref().filter(|job| !job.title.trim().is_empty() && !job.detail.trim().is_empty())
         .context("缺少可靠关联的岗位职责，预览匹配待人工核对")?;
@@ -414,5 +440,112 @@ mod tests {
         assert!(!confirmed(&before,&Proof{conversation:"B".into(),cards:vec![card]},"boss","测试.docx"));
         let receipt=Proof{conversation:"A".into(),cards:vec![json!({"text":"您的附件简历 测试... 已发送给Boss"})]};
         assert!(confirmed(&before,&receipt,"boss","测试.docx"));
+    }
+
+    #[test]
+    fn routing_rule_overrides_platform_default_and_falls_back_when_absent() {
+        use crate::{
+            config::{default_app_config, ResumeRoutingRule, ResumeRoutingTarget},
+            dao::model::JobDetail,
+            rpa::run_flow::PlatformKind,
+        };
+
+        let mut config = default_app_config();
+        config.resume_config.attachment_routing_rules = vec![
+            ResumeRoutingRule {
+                id: "route-ai".into(),
+                name: "AI Agent 专项".into(),
+                enabled: true,
+                keywords: vec!["agent".into(), "llm".into()],
+                match_target: ResumeRoutingTarget::Title,
+                platform: Some("boss".into()),
+                target_resume_name: "AI算法简历.pdf".into(),
+            },
+            ResumeRoutingRule {
+                id: "route-missing".into(),
+                name: "不存在的附件".into(),
+                enabled: true,
+                keywords: vec!["kubernetes".into()],
+                match_target: ResumeRoutingTarget::Jd,
+                platform: None,
+                target_resume_name: "未上传简历.pdf".into(),
+            },
+        ];
+
+        let candidates = vec![
+            Candidate { index: 0, name: "通用后端简历.pdf".into(), version: "v1".into() },
+            Candidate { index: 1, name: "AI算法简历.pdf".into(), version: "v2".into() },
+        ];
+
+        let make_context = |title: &str, detail: &str| ConversationContext {
+            platform: PlatformKind::Boss,
+            conversation_id: "conv-1".into(),
+            job: Some(
+                serde_json::from_value::<JobDetail>(json!({
+                    "id": "boss-1",
+                    "platform": "boss",
+                    "title": title,
+                    "company_name": "星辰科技",
+                    "detail": detail,
+                    "salary": "30-45K",
+                    "location": "上海",
+                    "is_reply": true,
+                    "is_send_resume": false,
+                    "created_at": "2026-12-03 10:00:00",
+                    "resume_sent_at": null,
+                    "updated_at": "2026-12-03 10:00:00"
+                }))
+                .unwrap(),
+            ),
+            messages: Vec::new(),
+            resume_state: ResumeState::RequestedByPeer,
+            auto_replies_in_window: 0,
+        };
+
+        // Routing rule overrides platform default `requested` without reading previews or calling LLM
+        let ctx_ai = make_context("AI Agent 开发工程师", "负责多智能体编排");
+        let picked = resolve_deterministic_choice(
+            "boss",
+            Some("通用后端简历.pdf"),
+            &config,
+            &ctx_ai,
+            &candidates,
+        )
+        .unwrap();
+        assert_eq!(picked, Some((candidates[1].clone(), true)));
+
+        // Platform mismatch skips boss-only rule and falls back to `requested`
+        let liepin_picked = resolve_deterministic_choice(
+            "liepin",
+            Some("通用后端简历.pdf"),
+            &config,
+            &ctx_ai,
+            &candidates,
+        )
+        .unwrap();
+        assert_eq!(liepin_picked, Some((candidates[0].clone(), false)));
+
+        // Routed target absent from candidates falls back cleanly to `requested`
+        let ctx_k8s = make_context("基础设施工程师", "熟悉 Kubernetes 集群运维");
+        let fallback = resolve_deterministic_choice(
+            "boss",
+            Some("通用后端简历.pdf"),
+            &config,
+            &ctx_k8s,
+            &candidates,
+        )
+        .unwrap();
+        assert_eq!(fallback, Some((candidates[0].clone(), false)));
+
+        // Neither routed nor requested matches among multiple candidates -> None (defer to preview/LLM)
+        let deferred = resolve_deterministic_choice(
+            "boss",
+            None,
+            &config,
+            &ctx_k8s,
+            &candidates,
+        )
+        .unwrap();
+        assert_eq!(deferred, None);
     }
 }

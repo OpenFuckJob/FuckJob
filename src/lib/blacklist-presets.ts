@@ -71,3 +71,101 @@ export function mergeUniqueKeywords(
   }
   return result;
 }
+
+export interface JobRiskSignal {
+  kind: "outsourcing" | "training";
+  label: string;
+  matched: string;
+}
+
+const EXTRA_OUTSOURCING_PHRASES = ["驻场开发", "第三方派遣", "甲方驻场"] as const;
+
+const OUTSOURCING_NEGATION_RE =
+  /非\s*华为\s*od|非劳务派遣|不是外包|非外包|不外包|无外包|非驻场|不驻场|非外派|非派遣|非\s*od/gi;
+
+function stripOutsourcingNegations(text: string): string {
+  return text.replace(OUTSOURCING_NEGATION_RE, " ");
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function matchesRiskKeyword(normalizedText: string, keyword: string): boolean {
+  const lower = keyword.trim().toLowerCase();
+  if (!lower) return false;
+  if (/^[a-z0-9]+$/.test(lower)) {
+    const boundaryRe = new RegExp(`(?<![a-z0-9])${escapeRegExp(lower)}(?![a-z0-9])`, "i");
+    return boundaryRe.test(normalizedText);
+  }
+  return normalizedText.includes(lower);
+}
+
+function getPresetKeywords(id: string): string[] {
+  return BLACKLIST_PRESETS.find((preset) => preset.id === id)?.keywords ?? [];
+}
+
+/**
+ * 零 LLM 岗位风险信号识别：复用内置外包与招转培词表，支持否定词免疫与 ASCII 词边界匹配。
+ * 最多返回一条「外包风险」和一条「招转培风险」。
+ */
+export function detectJobRiskSignals(job: {
+  title?: string | null;
+  company_name?: string | null;
+  detail?: string | null;
+}): JobRiskSignal[] {
+  const rawTitle = (job.title ?? "").trim();
+  const rawCompany = (job.company_name ?? "").trim();
+  const rawDetail = (job.detail ?? "").trim();
+  if (!rawTitle && !rawCompany && !rawDetail) return [];
+
+  const companyLower = stripOutsourcingNegations(rawCompany).toLowerCase();
+  const titleLower = stripOutsourcingNegations(rawTitle).toLowerCase();
+  const detailLower = stripOutsourcingNegations(rawDetail).toLowerCase();
+  const combinedLower = [titleLower, companyLower, detailLower].filter(Boolean).join(" ");
+
+  const signals: JobRiskSignal[] = [];
+
+  const outsourceCompanies = getPresetKeywords("outsource_companies");
+  const outsourceTitles = [
+    ...EXTRA_OUTSOURCING_PHRASES,
+    ...getPresetKeywords("outsource_titles"),
+  ];
+  const trainingKeywords = getPresetKeywords("training_scam");
+
+  let outsourcingMatched: string | null = null;
+  for (const company of outsourceCompanies) {
+    if (matchesRiskKeyword(companyLower, company) || matchesRiskKeyword(titleLower, company)) {
+      outsourcingMatched = company;
+      break;
+    }
+  }
+  if (!outsourcingMatched) {
+    for (const kw of outsourceTitles) {
+      if (matchesRiskKeyword(combinedLower, kw)) {
+        outsourcingMatched = kw;
+        break;
+      }
+    }
+  }
+  if (outsourcingMatched) {
+    signals.push({
+      kind: "outsourcing",
+      label: "外包风险",
+      matched: outsourcingMatched,
+    });
+  }
+
+  for (const kw of trainingKeywords) {
+    if (matchesRiskKeyword(combinedLower, kw)) {
+      signals.push({
+        kind: "training",
+        label: "招转培风险",
+        matched: kw,
+      });
+      break;
+    }
+  }
+
+  return signals;
+}

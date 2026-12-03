@@ -17,6 +17,7 @@ import {
 } from "antd";
 import {
   FileSearchOutlined,
+  HistoryOutlined,
   LoadingOutlined,
   SettingOutlined,
   UndoOutlined,
@@ -92,7 +93,9 @@ import {
   type ReplyPollingConfig,
 } from "../../types/app-config";
 import type { ConfigViewMode, JobFilterTab } from "../config";
+import type { QuickFilter } from "../job-data";
 import { useCityLabels } from "../../lib/city-catalog";
+import { isSilentFollowUpCandidate } from "../../lib/follow-up";
 import { findNextUpcomingInterview } from "../../lib/ics";
 import { describeSafetySummary } from "../../lib/safety-presets";
 import WorkspaceLogPanel, {
@@ -113,6 +116,7 @@ export {
 
 const LazyManualReviewDrawer = lazy(() => import("./manual-review-drawer"));
 const LazyDecisionAuditDrawer = lazy(() => import("./DecisionAuditDrawer"));
+const LazyTaskHistoryDrawer = lazy(() => import("./TaskHistoryDrawer"));
 const LazyPeriodicDeliverySection = lazy(() => import("../config/PeriodicDeliverySection"));
 
 type CheckPhase = EnvironmentCheckPhase;
@@ -537,6 +541,12 @@ export function buildProgressSkipChips(progress: TaskProgress): ProgressSkipChip
     { key: "salary", label: "薪资", count: progress.skip_salary, actionable: true },
     { key: "keyword", label: "排除词", count: progress.skip_keyword, actionable: true },
     { key: "company", label: "公司限制", count: progress.skip_company, actionable: true },
+    {
+      key: "outsourcing",
+      label: "外包",
+      count: progress.skip_outsourcing ?? 0,
+      actionable: true,
+    },
     { key: "inactive", label: "不活跃", count: progress.skip_inactive, actionable: true },
     { key: "headhunter", label: "猎头", count: progress.skip_headhunter, actionable: true },
     { key: "ai", label: "AI", count: progress.skip_ai, actionable: true },
@@ -555,6 +565,7 @@ export function resolveSkipChipTarget(
     case "company_cap":
     case "company_cooldown":
     case "cross_platform_dup":
+    case "outsourcing":
       return { group: "job", mode: "advanced", jobFilterTab: "guard" };
     case "keyword":
     case "blacklist":
@@ -617,6 +628,7 @@ export interface WorkspacePageProps {
   ) => void;
   onNavigate?: (tab: "job-data") => void;
   onOpenInsights?: () => void;
+  onOpenQuickFilter?: (filter: QuickFilter) => void;
   onOpenConfig?: (
     group: ConfigGroup,
     mode?: ConfigViewMode,
@@ -649,6 +661,7 @@ const WorkspacePage = ({
   onEnvironmentStateChange,
   onNavigate,
   onOpenInsights,
+  onOpenQuickFilter,
   onOpenConfig,
   onOpenConversation,
   pendingReviewCount: externalPendingReviewCount,
@@ -713,6 +726,8 @@ const WorkspacePage = ({
   const [reviewDrawerOpen, setReviewDrawerOpen] = useState(false);
   const [auditDrawerOpen, setAuditDrawerOpen] = useState(false);
   const [auditDrawerMounted, setAuditDrawerMounted] = useState(false);
+  const [historyDrawerOpen, setHistoryDrawerOpen] = useState(false);
+  const [historyDrawerMounted, setHistoryDrawerMounted] = useState(false);
   const [auditInitialPlatform, setAuditInitialPlatform] = useState<PlatformKind | "all">("all");
   const [auditInitialCategory, setAuditInitialCategory] = useState<string>("all");
   const [auditProfileId, setAuditProfileId] = useState<string | null>(null);
@@ -811,6 +826,11 @@ const WorkspacePage = ({
     },
     [],
   );
+
+  const openHistoryDrawer = useCallback(() => {
+    setHistoryDrawerMounted(true);
+    setHistoryDrawerOpen(true);
+  }, []);
 
   const handleAdjustAuditRule = useCallback(
     (category: string) => {
@@ -1341,13 +1361,29 @@ const WorkspacePage = ({
     : null;
 
   /* ── Derived metrics for top status strip ── */
-  const { totalJobs, repliedCount, replyRate, interviewCount, offerCount, nextInterviewHint } =
-    useMemo(() => {
+  const {
+    totalJobs,
+    repliedCount,
+    replyRate,
+    interviewCount,
+    offerCount,
+    unreadJobsCount,
+    silentJobsCount,
+    nextInterviewHint,
+  } = useMemo(() => {
       const total = jobs.length;
       let replied = 0;
       let interviews = 0;
       let offers = 0;
+      let unreadJobs = 0;
+      let silentJobs = 0;
       for (const job of jobs) {
+        if ((job.unread_count ?? 0) > 0) {
+          unreadJobs += 1;
+        }
+        if (isSilentFollowUpCandidate(job)) {
+          silentJobs += 1;
+        }
         const stage = resolveWorkspaceEffectiveStage(job);
         if (
           job.is_reply ||
@@ -1375,6 +1411,8 @@ const WorkspacePage = ({
         replyRate: total > 0 ? `${((replied / total) * 100).toFixed(0)}%` : "—",
         interviewCount: interviews,
         offerCount: offers,
+        unreadJobsCount: unreadJobs,
+        silentJobsCount: silentJobs,
         nextInterviewHint: formatNextInterviewHint(jobs),
       };
     }, [jobs]);
@@ -1626,8 +1664,10 @@ const WorkspacePage = ({
 
         <button
           type="button"
-          className={`ws-strip-card${onNavigate ? " is-clickable" : ""}`}
-          onClick={() => onNavigate?.("job-data")}
+          className={`ws-strip-card${onOpenQuickFilter || onNavigate ? " is-clickable" : ""}`}
+          onClick={() =>
+            onOpenQuickFilter ? onOpenQuickFilter("interview") : onNavigate?.("job-data")
+          }
         >
           <span
             className="ws-strip-icon"
@@ -1676,6 +1716,29 @@ const WorkspacePage = ({
           </span>
         </button>
       </section>
+
+      {onOpenQuickFilter && (unreadJobsCount > 0 || silentJobsCount > 0) && (
+        <div className="ws-morning-bar" aria-label="快捷筛选">
+          {unreadJobsCount > 0 && (
+            <button
+              type="button"
+              className="ws-morning-pill is-unread"
+              onClick={() => onOpenQuickFilter("unread")}
+            >
+              未读消息 · {unreadJobsCount}
+            </button>
+          )}
+          {silentJobsCount > 0 && (
+            <button
+              type="button"
+              className="ws-morning-pill is-silent"
+              onClick={() => onOpenQuickFilter("silent")}
+            >
+              沉默待跟进 · {silentJobsCount}
+            </button>
+          )}
+        </div>
+      )}
 
       {/* ── Main focus card + live queue ── */}
       <section className="ws-main-grid">
@@ -2037,14 +2100,24 @@ const WorkspacePage = ({
               </div>
 
               <div className="ws-utility-bar">
-                <Button
-                  size="small"
-                  type="text"
-                  icon={<FileSearchOutlined />}
-                  onClick={() => openAuditDrawer(platform, "all", activeProfile.id)}
-                >
-                  决策记录
-                </Button>
+                <Space size={4}>
+                  <Button
+                    size="small"
+                    type="text"
+                    icon={<FileSearchOutlined />}
+                    onClick={() => openAuditDrawer(platform, "all", activeProfile.id)}
+                  >
+                    决策记录
+                  </Button>
+                  <Button
+                    size="small"
+                    type="text"
+                    icon={<HistoryOutlined />}
+                    onClick={openHistoryDrawer}
+                  >
+                    运行历史
+                  </Button>
+                </Space>
                 {llmUsage && (llmUsage.today_cost_cny > 0 || llmUsage.budget_exceeded) && (
                   <button
                     type="button"
@@ -2265,6 +2338,12 @@ const WorkspacePage = ({
                         </div>
                       );
                     })()}
+                    {task.status === "failed" && task.error?.trim() && (
+                      <div className="ws-task-error-banner" role="alert">
+                        <WarningOutlined className="ws-task-error-icon" />
+                        <span className="ws-task-error-text">{task.error.trim()}</span>
+                      </div>
+                    )}
                     {isPausedAuth && (
                       <div
                         className="ws-auth-pause-bar"
@@ -2518,6 +2597,14 @@ const WorkspacePage = ({
             onBlacklistCompany={onBlacklistCompany}
             onAddExcludeKeyword={onAddExcludeKeyword}
             onAdjustRule={onOpenConfig ? handleAdjustAuditRule : undefined}
+          />
+        </Suspense>
+      )}
+      {historyDrawerMounted && (
+        <Suspense fallback={null}>
+          <LazyTaskHistoryDrawer
+            open={historyDrawerOpen}
+            onClose={() => setHistoryDrawerOpen(false)}
           />
         </Suspense>
       )}
