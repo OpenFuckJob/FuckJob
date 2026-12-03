@@ -1,19 +1,59 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { Modal, message as antdMessage } from "antd";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("@tauri-apps/api/core", async () => {
+  const { tauriCoreMock } = await import("@/test/fakeTauriBackend");
+  return {
+    invoke: vi.fn((cmd: string, args?: unknown) =>
+      tauriCoreMock.invoke(cmd, args as Record<string, unknown>),
+    ),
+    isTauri: () => tauriCoreMock.isTauri(),
+  };
+});
+
+vi.mock("@tauri-apps/plugin-dialog", async () => {
+  const { tauriDialogMock } = await import("@/test/fakeTauriBackend");
+  return tauriDialogMock;
+});
+
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { Modal } from "antd";
+import { invoke } from "@tauri-apps/api/core";
+import {
+  bindFakeTauriBackend,
+  createFakeTauriBackend,
+  tauriCoreMock,
+  type FakeBackendInit,
+  type FakeTauriBackend,
+} from "@/test/fakeTauriBackend";
 import type { InterviewJobAnalysis } from "../../types/analysis";
 import type { JobListItem } from "../../types/job-detail";
 import OfferComparisonDrawer, {
+  buildOfferComparisonFilename,
   buildOfferComparisonRows,
   calcAnnualPackageWan,
+  formatOfferComparisonMarkdown,
   getOfferDeadlineInfo,
   hasOfferPackage,
 } from "./OfferComparisonDrawer";
 
+let backend: FakeTauriBackend;
+
+function setupBackend(init: FakeBackendInit = {}): FakeTauriBackend {
+  backend = bindFakeTauriBackend(createFakeTauriBackend(init));
+  vi.mocked(invoke).mockImplementation((cmd, args) =>
+    tauriCoreMock.invoke(cmd, args as Record<string, unknown>),
+  );
+  return backend;
+}
+
+beforeEach(() => {
+  setupBackend();
+});
+
 afterEach(() => {
   Modal.destroyAll();
-  antdMessage.destroy();
   cleanup();
+  vi.restoreAllMocks();
 });
 
 function makeJob(overrides: Partial<JobListItem> = {}): JobListItem {
@@ -367,5 +407,87 @@ describe("OfferComparisonDrawer component", () => {
     expect(screen.getByText(`${longBonus}-5`)).toBeInTheDocument();
     const tableContent = document.querySelector(".ant-table-content");
     expect(tableContent).not.toBeNull();
+  });
+
+  it("exports and copies sorted Offer comparison Markdown table cleanly", async () => {
+    expect(buildOfferComparisonFilename(new Date(2026, 11, 3))).toBe(
+      "offerflow-offers-20261203.md",
+    );
+
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: writeTextMock },
+      configurable: true,
+    });
+
+    setupBackend({
+      isTauri: true,
+      nextSavePath: "/tmp/offerflow-offers-20261203.md",
+    });
+
+    const jobA = makeJob({
+      id: "offer-md-a",
+      company_name: "星辰智能",
+      title: "前端架构师",
+      offer_package: {
+        base_monthly_k: 32,
+        months: 15,
+        bonus_note: "2-4 个月绩效",
+        equity_note: "10 万 RSU",
+        sign_on_note: "3 万签字费",
+        commute_note: "地铁 25 分钟",
+        deadline: "2026-12-20",
+      },
+    });
+    const jobB = makeJob({
+      id: "offer-md-b",
+      company_name: "极光云",
+      title: "全栈专家",
+      offer_package: {
+        base_monthly_k: 40,
+        months: 16,
+        commute_note: "混合办公",
+        deadline: "2026-12-10",
+      },
+    });
+    const analyses = {
+      "offer-md-a": makeAnalysis("offer-md-a", 95),
+      "offer-md-b": makeAnalysis("offer-md-b", 82),
+    };
+
+    const directMd = formatOfferComparisonMarkdown(
+      buildOfferComparisonRows([jobA, jobB], analyses, "annual_desc", new Date(2026, 11, 2)),
+      "annual_desc",
+    );
+    expect(directMd).toContain("| 公司 | 岗位 | 月薪 × 月数 | 预估年包 | 年终奖 | 期权股票 | 签字费 | 通勤情况 | 截止日期 | 匹配度 |");
+    expect(directMd).toContain("| 极光云 | 全栈专家 | 40K × 16 | 64.0 万 |");
+    expect(directMd).toContain("| 星辰智能 | 前端架构师 | 32K × 15 | 48.0 万 | 2-4 个月绩效 | 10 万 RSU | 3 万签字费 | 地铁 25 分钟 |");
+
+    render(
+      <OfferComparisonDrawer
+        open
+        onClose={() => {}}
+        jobs={[jobA, jobB]}
+        analyses={analyses}
+        onInspectJob={() => {}}
+      />,
+    );
+
+    // Export Markdown (annual_desc: 极光云 before 星辰智能)
+    fireEvent.click(screen.getByRole("button", { name: /导出 Markdown/ }));
+    await waitFor(() =>
+      expect(backend.commandCalls("write_export_text_file")).toHaveLength(1),
+    );
+    const exported = backend.state.writtenFiles["/tmp/offerflow-offers-20261203.md"];
+    expect(exported).toContain("# Offer 对比 · 2 份");
+    expect(exported.indexOf("极光云")).toBeLessThan(exported.indexOf("星辰智能"));
+
+    // Switch to 匹配优先 then Copy Markdown (星辰智能 before 极光云)
+    fireEvent.click(screen.getByText("匹配优先"));
+    fireEvent.click(screen.getByRole("button", { name: /复制 Markdown/ }));
+    await waitFor(() => expect(writeTextMock).toHaveBeenCalledTimes(1));
+    const copied = writeTextMock.mock.calls[0]?.[0] as string;
+    expect(copied).toContain("排序方式：匹配优先");
+    expect(copied.indexOf("星辰智能")).toBeLessThan(copied.indexOf("极光云"));
   });
 });

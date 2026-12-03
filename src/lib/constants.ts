@@ -1,6 +1,13 @@
 import conditions from "@/assets/resource/conditions.json";
 import industry from "@/assets/resource/industry.simple.json";
 import site from "@/assets/resource/site.json";
+import {
+  hydrateCityCatalog,
+  NATIONWIDE_CITY_CODE,
+  resolveEffectiveCityCodes,
+  type CityTreeOption,
+  type RawSiteNode,
+} from "./city-catalog";
 
 export interface Option {
   code: number;
@@ -14,11 +21,7 @@ export const scaleOptions: Option[] = conditions.scaleList;
 export const degreeOptions: Option[] = conditions.degreeList;
 export const jobTypeOptions: Option[] = conditions.jobTypeList;
 
-export interface TreeOption {
-  value: number;
-  label: string;
-  children?: TreeOption[];
-}
+export type TreeOption = CityTreeOption;
 
 export const industryTreeOptions: TreeOption[] = industry.map((cat) => ({
   value: cat.code,
@@ -29,21 +32,10 @@ export const industryTreeOptions: TreeOption[] = industry.map((cat) => ({
   })),
 }));
 
-export const nationwideCityCode = 100010000;
+export const nationwideCityCode = NATIONWIDE_CITY_CODE;
 
-export const cityTreeOptions: TreeOption[] = [
-  { value: nationwideCityCode, label: "全国" },
-  ...site.map((prov) => ({
-    value: prov.code,
-    label: prov.name,
-    children: prov.subLevelModelList?.map((city) => ({
-      value: city.code,
-      label: city.name,
-      // Note: Some cities might have further sub-levels in a full site.json,
-      // but based on current read, we're handling 2 levels.
-    })),
-  })),
-];
+const cityCatalog = hydrateCityCatalog(site as RawSiteNode[]);
+export const cityTreeOptions: TreeOption[] = cityCatalog.treeOptions;
 
 export function findCityPath(code: number | null | undefined): number[] | undefined {
   if (!code) return undefined;
@@ -121,24 +113,14 @@ export function normalizeCityCascaderChange(
 export function getCityLabel(code: number | null | undefined): string {
   if (!code) return "全国";
   if (code === nationwideCityCode) return "全国";
-  for (const prov of cityTreeOptions) {
-    if (prov.value === code) return prov.label;
-    const city = prov.children?.find((item) => item.value === code);
-    if (city) return city.label;
-  }
-  return "已选城市";
+  return cityCatalog.labelsByCode.get(code) ?? "已选城市";
 }
 
 export function getCitiesLabel(
   cities: number[] | null | undefined,
   fallbackCity?: number | null,
 ): string {
-  const effective =
-    cities && cities.length > 0
-      ? cities
-      : fallbackCity && fallbackCity > 0
-        ? [fallbackCity]
-        : [];
+  const effective = resolveEffectiveCityCodes(cities, fallbackCity);
   if (effective.length === 0 || (effective.length === 1 && effective[0] === nationwideCityCode)) {
     return "全国";
   }

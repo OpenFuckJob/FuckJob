@@ -91,6 +91,7 @@ import {
   getPeriodicDeliveryConfig,
   getReplyPollingConfig,
   isLlmActive,
+  isSamePeriodicDelivery,
   type AppRuntimeConfig,
   type ConfigGroup,
   type GreetConfig,
@@ -98,16 +99,14 @@ import {
   type ReplyPollingConfig,
 } from "../../types/app-config";
 import type { ConfigViewMode, JobFilterTab } from "../config";
-import { getCitiesLabel } from "../../lib/constants";
+import { useCityLabels } from "../../lib/city-catalog";
 import { findNextUpcomingInterview } from "../../lib/ics";
 import { describeSafetySummary } from "../../lib/safety-presets";
-import PeriodicDeliverySection, {
-  canResetPeriodicDelivery,
-} from "../config/PeriodicDeliverySection";
 import "./style.css";
 
 const LazyManualReviewDrawer = lazy(() => import("./manual-review-drawer"));
 const LazyDecisionAuditDrawer = lazy(() => import("./DecisionAuditDrawer"));
+const LazyPeriodicDeliverySection = lazy(() => import("../config/PeriodicDeliverySection"));
 
 type CheckPhase = EnvironmentCheckPhase;
 
@@ -734,6 +733,7 @@ const WorkspacePage = ({
     getPeriodicDeliveryConfig(config),
   );
   const [paramsDrawerOpen, setParamsDrawerOpen] = useState(false);
+  const [paramsDrawerMounted, setParamsDrawerMounted] = useState(false);
   const [localSelectedProfileId, setLocalSelectedProfileId] = useState<string>(
     () => getDefaultJobProfile(config).id,
   );
@@ -1484,7 +1484,7 @@ const WorkspacePage = ({
 
   /* ── Readiness lamps for the active profile ── */
   const filter = activeProfile.job_filter_config;
-  const citySummary = getCitiesLabel(filter.cities, filter.city);
+  const citySummary = useCityLabels(filter.cities, filter.city);
   const queryText = (filter.query ?? "").trim();
   const hasIntent = Boolean(queryText);
   const hasResume = Boolean((activeProfile.resume_config.resume_content ?? "").trim());
@@ -1579,7 +1579,10 @@ const WorkspacePage = ({
                   <Button
                     size="small"
                     icon={<IconSliders size={13} />}
-                    onClick={() => setParamsDrawerOpen(true)}
+                    onClick={() => {
+                      setParamsDrawerMounted(true);
+                      setParamsDrawerOpen(true);
+                    }}
                   >
                     微调本次参数
                   </Button>
@@ -2588,7 +2591,7 @@ const WorkspacePage = ({
           <Space>
             <Button
               icon={<UndoOutlined />}
-              disabled={!canResetPeriodicDelivery(periodicDraft, getPeriodicDeliveryConfig(config))}
+              disabled={isSamePeriodicDelivery(periodicDraft, getPeriodicDeliveryConfig(config))}
               onClick={() => setPeriodicDraft(getPeriodicDeliveryConfig(config))}
             >
               恢复默认
@@ -2606,11 +2609,15 @@ const WorkspacePage = ({
           title="这里的改动仅作用于本次任务"
           description="如需永久修改默认防封档位或每日上限，请前往「求职设置」。"
         />
-        <PeriodicDeliverySection
-          variant="plain"
-          config={periodicDraft}
-          onChange={(next) => setPeriodicDraft((current) => ({ ...current, ...next }))}
-        />
+        {paramsDrawerMounted && (
+          <Suspense fallback={null}>
+            <LazyPeriodicDeliverySection
+              variant="plain"
+              config={periodicDraft}
+              onChange={(next) => setPeriodicDraft((current) => ({ ...current, ...next }))}
+            />
+          </Suspense>
+        )}
       </Drawer>
 
       {!usesExternalReview && reviewDrawerOpen && (

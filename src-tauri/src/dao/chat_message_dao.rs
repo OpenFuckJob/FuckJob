@@ -5,7 +5,7 @@ use anyhow::Result;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 static STORE: OnceLock<JsonStore<ChatMessageRecord>> = OnceLock::new();
 
@@ -78,6 +78,14 @@ pub fn find_by_conversation(platform: &str, conversation_id: &str) -> Result<Vec
 
 pub fn list() -> Result<Vec<ChatMessageRecord>> {
     store().load_all()
+}
+
+/// 在初始化前也能安全调用的零拷贝只读列表（供工作台全文检索等只读扫描使用）。
+pub fn try_list_shared() -> Arc<Vec<ChatMessageRecord>> {
+    STORE
+        .get()
+        .and_then(|store| store.load_all_shared().ok())
+        .unwrap_or_else(|| Arc::new(Vec::new()))
 }
 
 pub fn create(record: ChatMessageRecord) -> Result<()> {

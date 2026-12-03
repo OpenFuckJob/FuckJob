@@ -16,7 +16,7 @@ vi.mock("@tauri-apps/plugin-dialog", async () => {
 });
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { Modal, message as antdMessage } from "antd";
+import { Modal } from "antd";
 import { invoke } from "@tauri-apps/api/core";
 import {
   bindFakeTauriBackend,
@@ -25,7 +25,7 @@ import {
   type FakeBackendInit,
   type FakeTauriBackend,
 } from "@/test/fakeTauriBackend";
-import JobBrief from "./JobBrief";
+import JobBrief, { buildInterviewCheatSheetFilename } from "./JobBrief";
 import type { JobDetail, JobListItem, ParsedJobDescription } from "../../types/job-detail";
 
 let backend: FakeTauriBackend;
@@ -48,7 +48,6 @@ afterEach(() => {
   vi.clearAllTimers();
   vi.useRealTimers();
   Modal.destroyAll();
-  antdMessage.destroy();
   cleanup();
   vi.restoreAllMocks();
 });
@@ -1061,5 +1060,47 @@ describe("JobBrief", () => {
     expect(screen.getByText("Rust 后端工程师")).toBeInTheDocument();
     expect(screen.getByText("开场白变体")).toBeInTheDocument();
     expect(screen.getByText("技术栈直入")).toBeInTheDocument();
+  });
+
+  it("exports interview cheat sheet via export_job_interview_cheat_sheet + write_export_text_file", async () => {
+    expect(
+      buildInterviewCheatSheetFilename({
+        company_name: "星辰/科技",
+        title: "AI 架构师:核心",
+      }),
+    ).toBe("offerflow-interview-星辰-科技-AI-架构师-核心.md");
+
+    const cheatJob: JobListItem = {
+      ...baseJob,
+      id: "boss:cheat-1",
+      company_name: "星辰科技",
+      title: "Rust 架构师",
+      notes: "准备高并发调度案例",
+      communication_status: "interview_invited",
+      effective_stage: "interview_scheduled",
+    };
+    setupBackend({
+      isTauri: true,
+      nextSavePath: "/tmp/offerflow-interview-星辰科技-Rust-架构师.md",
+      jobs: [cheatJob],
+    });
+
+    render(<JobBrief job={cheatJob} />);
+
+    fireEvent.click(screen.getByRole("button", { name: /导出速查表/ }));
+
+    await waitFor(() =>
+      expect(backend.commandCalls("export_job_interview_cheat_sheet")).toHaveLength(1),
+    );
+    expect(backend.commandCalls("export_job_interview_cheat_sheet")[0]?.args).toEqual({
+      jobId: "boss:cheat-1",
+    });
+    await waitFor(() =>
+      expect(backend.commandCalls("write_export_text_file")).toHaveLength(1),
+    );
+    const written =
+      backend.state.writtenFiles["/tmp/offerflow-interview-星辰科技-Rust-架构师.md"];
+    expect(written).toContain("星辰科技 · Rust 架构师 面试速查表");
+    expect(written).toContain("准备高并发调度案例");
   });
 });

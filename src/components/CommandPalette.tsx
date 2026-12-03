@@ -1,5 +1,8 @@
-import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { App as AntdApp } from "antd";
+import { invoke } from "@tauri-apps/api/core";
 import {
+  DownloadOutlined,
   FileSearchOutlined,
   SearchOutlined,
   SendOutlined,
@@ -18,8 +21,14 @@ import {
   IconSun,
   PlatformBadgeIcon,
 } from "@/components/icons";
+import { exportTextFile } from "@/lib/export-file";
 import type { JobProfile } from "@/types/app-config";
-import type { JobListItem } from "@/types/job-detail";
+import { commandErrorMessage, type CommandResult } from "@/types/command";
+import {
+  formatWorkspaceSearchField,
+  type JobListItem,
+  type WorkspaceSearchHit,
+} from "@/types/job-detail";
 import type { PlatformKind } from "@/types/rpa";
 
 export type CommandGroupId = "actions" | "profiles" | "jobs";
@@ -29,6 +38,8 @@ interface PaletteItem {
   group: CommandGroupId;
   title: string;
   meta?: string;
+  matchFieldLabel?: string;
+  snippet?: string;
   shortcut?: string;
   keywords: string;
   icon: ReactNode;
@@ -48,6 +59,7 @@ export interface CommandPaletteProps {
   onOpenOfferComparison: () => void;
   onOpenDecisionAudit: () => void;
   onSendDailyDigest: () => void;
+  onExportWeeklyReview?: () => void;
   onStopAllTasks: () => void;
   onCycleTheme: () => void;
   onNavigateTab: (tab: "workspace" | "job-data" | "config") => void;
@@ -106,11 +118,30 @@ export function fuzzyScore(query: string, candidate: string): number {
   return total;
 }
 
-function resolveJobPlatform(job: JobListItem): PlatformKind {
-  if (job.platform === "51job" || job.id.startsWith("51job:")) return "51job";
-  if (job.platform === "liepin" || job.id.startsWith("liepin:")) return "liepin";
+function resolvePlatformKind(platform?: string, id = ""): PlatformKind {
+  if (platform === "51job" || platform === "job51" || id.startsWith("51job:")) return "51job";
+  if (platform === "liepin" || id.startsWith("liepin:")) return "liepin";
   return "boss";
 }
+
+function buildWeeklyReviewFilename(now: Date = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `offerflow-weekly-review-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}.md`;
+}
+
+function extractLocalSnippet(text: string, query: string): string {
+  const compact = text.replace(/\s+/g, " ").trim();
+  if (compact.length <= 80) return compact;
+  const firstToken = query.trim().toLowerCase().split(/\s+/).filter(Boolean)[0] ?? "";
+  if (!firstToken) return `${compact.slice(0, 78)}…`;
+  const idx = compact.toLowerCase().indexOf(firstToken);
+  if (idx < 0) return `${compact.slice(0, 78)}…`;
+  const start = Math.max(0, idx - 20);
+  const end = Math.min(compact.length, idx + firstToken.length + 50);
+  return `${start > 0 ? "…" : ""}${compact.slice(start, end)}${end < compact.length ? "…" : ""}`;
+}
+
+const REMOTE_SEARCH_DEBOUNCE_MS = 180;
 
 export default function CommandPalette({
   open,
@@ -125,6 +156,7 @@ export default function CommandPalette({
   onOpenOfferComparison,
   onOpenDecisionAudit,
   onSendDailyDigest,
+  onExportWeeklyReview,
   onStopAllTasks,
   onCycleTheme,
   onNavigateTab,
@@ -133,6 +165,7 @@ export default function CommandPalette({
 }: CommandPaletteProps) {
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
+  const [remoteHits, setRemoteHits] = useState<WorkspaceSearchHit[]>([]);
   const listboxId = useId();
   const dialogRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -140,6 +173,74 @@ export default function CommandPalette({
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const searchRequestIdRef = useRef(0);
+  const { message: appMessage } = AntdApp.useApp();
+  const appMessageRef = useRef(appMessage);
+  appMessageRef.current = appMessage;
+
+  const handleExportWeeklyReview = useCallback(async () => {
+    if (onExportWeeklyReview) {
+      onExportWeeklyReview();
+      return;
+    }
+    try {
+      const result = await invoke<CommandResult<string>>("export_weekly_review_markdown", {
+        days: 7,
+      });
+      if (!result?.success || !result.data) {
+        appMessageRef.current?.error?.(
+          commandErrorMessage(result?.error, "导出求职周报失败"),
+        );
+        return;
+      }
+      const status = await exportTextFile({
+        defaultFilename: buildWeeklyReviewFilename(),
+        content: result.data,
+        mimeType: "text/markdown;charset=utf-8",
+        filters: [{ name: "Markdown 文件", extensions: ["md"] }],
+      });
+      if (status === "saved") {
+        appMessageRef.current?.success?.("已导出求职周报");
+      }
+    } catch (error: unknown) {
+      appMessageRef.current?.error?.(
+        error instanceof Error ? error.message : "导出求职周报失败",
+      );
+    }
+  }, [onExportWeeklyReview]);
+
+  useEffect(() => {
+    const trimmed = query.trim();
+    const requestId = ++searchRequestIdRef.current;
+    if (!open || trimmed.length < 2) {
+      setRemoteHits([]);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const result = await invoke<CommandResult<WorkspaceSearchHit[]>>(
+            "search_job_workspace",
+            { query: trimmed, limit: 18 },
+          );
+          if (searchRequestIdRef.current !== requestId) return;
+          if (result?.success && Array.isArray(result.data)) {
+            setRemoteHits(result.data);
+          } else {
+            setRemoteHits([]);
+          }
+        } catch {
+          if (searchRequestIdRef.current === requestId) {
+            setRemoteHits([]);
+          }
+        }
+      })();
+    }, REMOTE_SEARCH_DEBOUNCE_MS);
+    return () => {
+      window.clearTimeout(timer);
+      searchRequestIdRef.current += 1;
+    };
+  }, [open, query]);
 
   useEffect(() => {
     if (!open) return;
@@ -245,6 +346,16 @@ export default function CommandPalette({
         onSelect: onSendDailyDigest,
       },
       {
+        id: "action:export-weekly-review",
+        group: "actions",
+        title: "导出求职周报",
+        keywords: "导出 求职 周报 复盘 markdown weekly review",
+        icon: <DownloadOutlined style={{ fontSize: 14 }} />,
+        onSelect: () => {
+          void handleExportWeeklyReview();
+        },
+      },
+      {
         id: "action:stop-all",
         group: "actions",
         title: "停止全部运行任务",
@@ -324,40 +435,123 @@ export default function CommandPalette({
       }));
 
     const hasQuery = query.trim().length > 0;
-    const matchedJobs: PaletteItem[] = jobs
-      .map((job) => {
-        const titleScore = fuzzyScore(query, job.title);
-        const companyScore = fuzzyScore(query, job.company_name);
-        const combinedScore = fuzzyScore(query, `${job.company_name} ${job.title}`);
-        const score = hasQuery
-          ? Math.max(titleScore, companyScore, combinedScore)
-          : 1;
-        return { job, score };
-      })
-      .filter((entry) => entry.score > 0)
+    const jobsById = new Map<string, JobListItem>(jobs.map((job) => [job.id, job]));
+
+    interface MergedJobCandidate {
+      jobId: string;
+      title: string;
+      companyName: string;
+      platform: PlatformKind;
+      salary?: string;
+      unreadCount: number;
+      updatedAt: string;
+      score: number;
+      matchFieldLabel?: string;
+      snippet?: string;
+    }
+
+    const mergedJobs = new Map<string, MergedJobCandidate>();
+
+    for (const job of jobs) {
+      const titleScore = hasQuery ? fuzzyScore(query, job.title) : 1;
+      const companyScore = hasQuery ? fuzzyScore(query, job.company_name) : 1;
+      const combinedScore = hasQuery ? fuzzyScore(query, `${job.company_name} ${job.title}`) : 1;
+      const primaryScore = hasQuery ? Math.max(titleScore, companyScore, combinedScore) : 1;
+
+      const notesText = job.notes?.trim() ?? "";
+      const latestMsgText = job.latest_message?.trim() ?? "";
+      const notesScore = hasQuery && notesText ? fuzzyScore(query, notesText) : 0;
+      const latestMsgScore = hasQuery && latestMsgText ? fuzzyScore(query, latestMsgText) : 0;
+
+      let score = primaryScore;
+      let matchFieldLabel: string | undefined;
+      let snippet: string | undefined;
+
+      if (hasQuery && primaryScore <= 0) {
+        if (notesScore >= latestMsgScore && notesScore > 0) {
+          score = Math.max(1, Math.round(notesScore * 0.85));
+          matchFieldLabel = formatWorkspaceSearchField("notes");
+          snippet = extractLocalSnippet(notesText, query);
+        } else if (latestMsgScore > 0) {
+          score = Math.max(1, Math.round(latestMsgScore * 0.8));
+          matchFieldLabel = formatWorkspaceSearchField("chat");
+          snippet = extractLocalSnippet(latestMsgText, query);
+        }
+      }
+
+      if (score <= 0) continue;
+      mergedJobs.set(job.id, {
+        jobId: job.id,
+        title: job.title,
+        companyName: job.company_name,
+        platform: resolvePlatformKind(job.platform, job.id),
+        salary: job.salary?.trim() || undefined,
+        unreadCount: job.unread_count ?? 0,
+        updatedAt: job.updated_at || job.created_at,
+        score,
+        matchFieldLabel,
+        snippet,
+      });
+    }
+
+    if (hasQuery && remoteHits.length > 0) {
+      for (const hit of remoteHits) {
+        const existing = mergedJobs.get(hit.job_id);
+        const remoteSnippet = hit.snippet?.trim() || undefined;
+        const isDeepField = hit.match_field !== "title" && hit.match_field !== "company";
+        const remoteFieldLabel = isDeepField
+          ? formatWorkspaceSearchField(hit.match_field)
+          : undefined;
+
+        if (existing) {
+          existing.score = Math.max(existing.score, hit.score);
+          if (remoteSnippet && isDeepField) {
+            existing.snippet = remoteSnippet;
+            existing.matchFieldLabel = remoteFieldLabel;
+          }
+        } else {
+          const localJob = jobsById.get(hit.job_id);
+          mergedJobs.set(hit.job_id, {
+            jobId: hit.job_id,
+            title: localJob?.title || hit.title,
+            companyName: localJob?.company_name || hit.company_name,
+            platform: resolvePlatformKind(localJob?.platform || hit.platform, hit.job_id),
+            salary: localJob?.salary?.trim() || undefined,
+            unreadCount: localJob?.unread_count ?? 0,
+            updatedAt: localJob?.updated_at || localJob?.created_at || hit.updated_at,
+            score: hit.score,
+            matchFieldLabel: remoteSnippet && isDeepField ? remoteFieldLabel : undefined,
+            snippet: remoteSnippet && isDeepField ? remoteSnippet : undefined,
+          });
+        }
+      }
+    }
+
+    const jobResultLimit = hasQuery && remoteHits.length > 0 ? 12 : 8;
+    const matchedJobs: PaletteItem[] = Array.from(mergedJobs.values())
       .sort((a, b) => {
         if (hasQuery && b.score !== a.score) return b.score - a.score;
-        const unreadDiff = (b.job.unread_count ?? 0) - (a.job.unread_count ?? 0);
+        const unreadDiff = b.unreadCount - a.unreadCount;
         if (unreadDiff !== 0) return unreadDiff;
-        return (b.job.updated_at || b.job.created_at).localeCompare(
-          a.job.updated_at || a.job.created_at,
-        );
+        return b.updatedAt.localeCompare(a.updatedAt);
       })
-      .slice(0, 8)
-      .map(({ job }) => {
+      .slice(0, jobResultLimit)
+      .map((entry) => {
         const metaParts = [
-          job.company_name,
-          job.salary?.trim() || null,
-          (job.unread_count ?? 0) > 0 ? `${job.unread_count} 未读` : null,
+          entry.companyName,
+          entry.salary || null,
+          entry.unreadCount > 0 ? `${entry.unreadCount} 未读` : null,
         ].filter(Boolean);
         return {
-          id: `job:${job.id}`,
+          id: `job:${entry.jobId}`,
           group: "jobs" as const,
-          title: job.title,
+          title: entry.title,
           meta: metaParts.join(" · "),
-          keywords: `${job.company_name} ${job.title}`,
-          icon: <PlatformBadgeIcon platform={resolveJobPlatform(job)} size={16} />,
-          onSelect: () => onInspectJob(job.id),
+          matchFieldLabel: entry.matchFieldLabel,
+          snippet: entry.snippet,
+          keywords: `${entry.companyName} ${entry.title}`,
+          icon: <PlatformBadgeIcon platform={entry.platform} size={16} />,
+          onSelect: () => onInspectJob(entry.jobId),
         };
       });
 
@@ -374,6 +568,7 @@ export default function CommandPalette({
     }));
   }, [
     activeProfileId,
+    handleExportWeeklyReview,
     jobs,
     onCycleTheme,
     onInspectJob,
@@ -389,6 +584,7 @@ export default function CommandPalette({
     onSyncPlatform,
     profiles,
     query,
+    remoteHits,
   ]);
 
   const flatItems = useMemo(
@@ -489,7 +685,7 @@ export default function CommandPalette({
             ref={inputRef}
             type="text"
             className="of-cmdk-input"
-            placeholder="搜索操作、方案或岗位…"
+            placeholder="搜索操作、方案、岗位或沟通记录…"
             aria-label="搜索命令或岗位"
             aria-controls={listboxId}
             aria-activedescendant={activeOptionId}
@@ -526,12 +722,73 @@ export default function CommandPalette({
                       onClick={() => executeItem(item)}
                     >
                       <span className="of-cmdk-item-icon">{item.icon}</span>
-                      <span className="of-cmdk-item-main">
-                        <span className="of-cmdk-item-title">{item.title}</span>
-                        {item.meta && (
-                          <span className="of-cmdk-item-meta">{item.meta}</span>
-                        )}
-                      </span>
+                      {item.snippet ? (
+                        <span
+                          className="of-cmdk-item-main"
+                          style={{ flexDirection: "column", alignItems: "stretch", gap: 3 }}
+                        >
+                          <span
+                            style={{
+                              display: "flex",
+                              alignItems: "baseline",
+                              justifyContent: "space-between",
+                              gap: 10,
+                              minWidth: 0,
+                            }}
+                          >
+                            <span className="of-cmdk-item-title">{item.title}</span>
+                            {item.meta && <span className="of-cmdk-item-meta">{item.meta}</span>}
+                          </span>
+                          <span
+                            className="of-cmdk-item-snippet"
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              gap: 6,
+                              minWidth: 0,
+                              fontSize: 11.5,
+                              color: "var(--of-text-muted)",
+                            }}
+                          >
+                            {item.matchFieldLabel && (
+                              <span
+                                className="of-cmdk-match-tag"
+                                style={{
+                                  flexShrink: 0,
+                                  padding: "0 6px",
+                                  borderRadius: 4,
+                                  background: "var(--of-accent-soft)",
+                                  color: "var(--of-accent)",
+                                  fontSize: 10.5,
+                                  fontWeight: 600,
+                                  lineHeight: "17px",
+                                }}
+                              >
+                                {item.matchFieldLabel}
+                              </span>
+                            )}
+                            <span
+                              style={{
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                                minWidth: 0,
+                                flex: 1,
+                              }}
+                              title={item.snippet}
+                            >
+                              {item.snippet}
+                            </span>
+                          </span>
+                        </span>
+                      ) : (
+                        <span className="of-cmdk-item-main">
+                          <span className="of-cmdk-item-title">{item.title}</span>
+                          {item.meta && (
+                            <span className="of-cmdk-item-meta">{item.meta}</span>
+                          )}
+                        </span>
+                      )}
                       {item.shortcut && (
                         <kbd className="of-cmdk-shortcut">{item.shortcut}</kbd>
                       )}

@@ -10,8 +10,13 @@ vi.mock("@tauri-apps/api/core", async () => {
   };
 });
 
+vi.mock("@tauri-apps/plugin-dialog", async () => {
+  const { tauriDialogMock } = await import("@/test/fakeTauriBackend");
+  return tauriDialogMock;
+});
+
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { Modal, message as antdMessage } from "antd";
+import { Modal } from "antd";
 import { invoke } from "@tauri-apps/api/core";
 import {
   bindFakeTauriBackend,
@@ -20,7 +25,9 @@ import {
   type FakeBackendInit,
   type FakeTauriBackend,
 } from "@/test/fakeTauriBackend";
-import ConversionInsightsDrawer from "./ConversionInsightsDrawer";
+import ConversionInsightsDrawer, {
+  buildWeeklyReviewFilename,
+} from "./ConversionInsightsDrawer";
 import type { JobSearchOverview } from "../../types/job-detail";
 
 let backend: FakeTauriBackend;
@@ -35,7 +42,6 @@ function setupBackend(init: FakeBackendInit = {}): FakeTauriBackend {
 
 afterEach(() => {
   Modal.destroyAll();
-  antdMessage.destroy();
   cleanup();
   vi.restoreAllMocks();
 });
@@ -327,5 +333,52 @@ describe("ConversionInsightsDrawer", () => {
       ),
     );
     expect(await screen.findByRole("button", { name: /已应用/ })).toBeDisabled();
+  });
+
+  it("exports weekly review Markdown via export_weekly_review_markdown + write_export_text_file and copies via clipboard", async () => {
+    expect(buildWeeklyReviewFilename(new Date(2026, 11, 3))).toBe(
+      "offerflow-weekly-review-20261203.md",
+    );
+
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: writeTextMock },
+      configurable: true,
+    });
+
+    setupBackend({
+      isTauri: true,
+      nextSavePath: "/tmp/offerflow-weekly-review-20261203.md",
+    });
+
+    render(<ConversionInsightsDrawer open onClose={() => {}} />);
+    await waitFor(() =>
+      expect(backend.commandCalls("job_search_overview")).toHaveLength(1),
+    );
+
+    // Switch to 近 7 天 then export weekly review
+    fireEvent.click(screen.getByText("近 7 天"));
+    await waitFor(() =>
+      expect(backend.commandCalls("job_search_overview")).toHaveLength(2),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /导出周报/ }));
+    await waitFor(() =>
+      expect(backend.commandCalls("export_weekly_review_markdown")).toHaveLength(1),
+    );
+    expect(backend.commandCalls("export_weekly_review_markdown")[0]?.args).toEqual({
+      days: 7,
+    });
+    await waitFor(() =>
+      expect(backend.commandCalls("write_export_text_file")).toHaveLength(1),
+    );
+    expect(
+      backend.state.writtenFiles["/tmp/offerflow-weekly-review-20261203.md"],
+    ).toContain("# 求职转化复盘周报 · 近 7 天");
+
+    // Copy weekly review to clipboard
+    fireEvent.click(screen.getByRole("button", { name: /复制周报/ }));
+    await waitFor(() => expect(writeTextMock).toHaveBeenCalledTimes(1));
+    expect(writeTextMock.mock.calls[0]?.[0]).toContain("# 求职转化复盘周报 · 近 7 天");
   });
 });

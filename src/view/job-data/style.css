@@ -2119,3 +2119,73 @@
 [data-theme="dark"] .prep-diff-block.is-after {
   background: rgba(16, 185, 129, 0.12);
 }
+
+/* ── Keyboard triage focus & deep-search match snippet ── */
+.job-card--focused {
+  border-color: var(--of-accent, #4f46e5);
+  box-shadow: 0 0 0 2px var(--of-accent-ring, rgba(79, 70, 229, 0.24));
+  outline: 2px solid var(--of-accent, #4f46e5);
+  outline-offset: 1px;
+}
+
+.job-card--focused .job-card-actions {
+  opacity: 1;
+}
+
+.job-row--focused > td {
+  background: var(--of-accent-soft, rgba(79, 70, 229, 0.08)) !important;
+}
+
+.job-card-search-hit {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 4px 7px;
+  border-radius: 7px;
+  border: 1px solid var(--of-accent-ring, rgba(79, 70, 229, 0.22));
+  background: var(--of-accent-soft, rgba(79, 70, 229, 0.07));
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.job-card-search-hit-field {
+  flex-shrink: 0;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--of-accent, #4f46e5);
+  color: #ffffff;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 17px;
+}
+
+.job-card-search-hit-text {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--jd-ink);
+}
+
+.job-table-title-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.inspector-nav-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.inspector-nav-counter {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--of-text-muted, #64748b);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}

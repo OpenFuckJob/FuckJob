@@ -30,6 +30,7 @@ import {
   UserOutlined,
 } from "@ant-design/icons";
 import { fetchJobDescription } from "../../lib/job-description";
+import { exportTextFile } from "../../lib/export-file";
 import { isSafeExternalUrl, openExternalUrl } from "../../lib/external-link";
 import {
   combineInterviewAt,
@@ -328,6 +329,23 @@ const NOTE_TEMPLATES: ReadonlyArray<{ key: string; label: string; body: string }
   },
 ];
 
+function sanitizeFilenamePart(value: string, fallback: string): string {
+  const cleaned = value
+    .trim()
+    .replace(/[/\\:*?"<>|\s]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "");
+  return cleaned.slice(0, 32) || fallback;
+}
+
+export function buildInterviewCheatSheetFilename(
+  job: Pick<JobDetail, "company_name" | "title">,
+): string {
+  const company = sanitizeFilenamePart(job.company_name || "", "company");
+  const title = sanitizeFilenamePart(job.title || "", "job");
+  return `offerflow-interview-${company}-${title}.md`;
+}
+
 function createRoundId(): string {
   return `round-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 }
@@ -469,6 +487,7 @@ const JobBrief = ({
   const [roundsExpanded, setRoundsExpanded] = useState(false);
   const [offerDraft, setOfferDraft] = useState<OfferPackage>(() => job.offer_package ?? {});
   const [saveState, setSaveState] = useState<"idle" | "saving" | "saved">("idle");
+  const [exportingCheatSheet, setExportingCheatSheet] = useState(false);
   const [messageApi, messageContextHolder] = message.useMessage();
   const messageApiRef = useRef(messageApi);
   messageApiRef.current = messageApi;
@@ -1018,6 +1037,33 @@ const JobBrief = ({
     }
   };
 
+  const handleExportCheatSheet = async () => {
+    setExportingCheatSheet(true);
+    try {
+      const result = await invoke<CommandResult<string>>(
+        "export_job_interview_cheat_sheet",
+        { jobId: job.id },
+      );
+      if (!result?.success || !result.data) {
+        messageApi.error(commandErrorMessage(result?.error, "生成面试速查表失败"));
+        return;
+      }
+      const status = await exportTextFile({
+        defaultFilename: buildInterviewCheatSheetFilename(job),
+        content: result.data,
+        mimeType: "text/markdown;charset=utf-8",
+        filters: [{ name: "Markdown 文件", extensions: ["md"] }],
+      });
+      if (status === "saved") {
+        messageApi.success("已导出面试速查表");
+      }
+    } catch (error: unknown) {
+      messageApi.error(error instanceof Error ? error.message : "导出面试速查表失败");
+    } finally {
+      setExportingCheatSheet(false);
+    }
+  };
+
   const resolveDelivery = async (delivered: boolean) => {
     try {
       const result = await invoke<CommandResult<JobDetail>>("job51_resolve_delivery", {
@@ -1250,6 +1296,16 @@ const JobBrief = ({
               ) : null}
             </span>
             <div className="brief-crm-status-actions">
+              <Button
+                size="small"
+                type="link"
+                icon={<DownloadOutlined />}
+                loading={exportingCheatSheet}
+                onClick={() => void handleExportCheatSheet()}
+                style={{ padding: "0 4px", height: 20, fontSize: 12 }}
+              >
+                导出速查表
+              </Button>
               {!shouldShowRounds && (
                 <Button
                   size="small"
