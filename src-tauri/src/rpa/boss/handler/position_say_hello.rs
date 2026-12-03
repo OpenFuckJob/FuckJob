@@ -297,6 +297,10 @@ pub async fn position_say_hello_on_page(
                         if browser::is_browser_disconnected_error(&error) {
                             return Err(error.context("BOSS 浏览器连接已断开，本轮结束；下一次操作重新连接"));
                         }
+                        if let Some(guard_err) = detect_boss_guard_url_on_page(page, "岗位列表页") {
+                            let _ = browser::retain_task_tab(page);
+                            return Err(guard_err);
+                        }
                         stats.read_failed += 1;
                         logger::warning(card_failure_message(&error))?;
                         continue;
@@ -464,6 +468,9 @@ pub async fn position_say_hello_on_page(
                         }
                         if error.to_string().contains(PLATFORM_DAILY_CAP_PREFIX) {
                             break 'outer StopReason::PlatformDailyCap;
+                        }
+                        if crate::rpa::run_flow::is_auth_expired_error(&error.to_string()) {
+                            return Err(error);
                         }
                         stats.greet_failed += 1;
                         consecutive_greet_failures += 1;
@@ -867,6 +874,86 @@ fn budget_stop_reason(
 /// 跳过计数达到步长时才打进度日志，避免刷屏
 fn should_log_skip_progress(skipped_in_round: u32) -> bool {
     skipped_in_round > 0 && skipped_in_round.is_multiple_of(SKIP_PROGRESS_STEP)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BossGuardKind {
+    LoginExpired,
+    SecurityCheck,
+}
+
+fn classify_boss_guard_url(url: &str) -> Option<BossGuardKind> {
+    let lower_url = url.to_ascii_lowercase();
+    const LOGIN_URL_HINTS: &[&str] = &["login.zhipin.com", "/web/user/", "/login", "sign-in"];
+    const SECURITY_URL_HINTS: &[&str] = &["security-check", "/safe/", "verify", "captcha"];
+    if LOGIN_URL_HINTS.iter().any(|hint| lower_url.contains(hint)) {
+        return Some(BossGuardKind::LoginExpired);
+    }
+    if SECURITY_URL_HINTS
+        .iter()
+        .any(|hint| lower_url.contains(hint))
+    {
+        return Some(BossGuardKind::SecurityCheck);
+    }
+    None
+}
+
+fn classify_boss_guard(url: &str, page_text: &str) -> Option<BossGuardKind> {
+    if let Some(kind) = classify_boss_guard_url(url) {
+        return Some(kind);
+    }
+    const SECURITY_TEXT_HINTS: &[&str] = &[
+        "安全问题",
+        "安全验证",
+        "验证码",
+        "请完成验证",
+        "滑块",
+        "人机验证",
+        "访问异常",
+    ];
+    const LOGIN_TEXT_HINTS: &[&str] = &[
+        "请登录",
+        "登录后查看",
+        "登录已失效",
+        "重新登录",
+        "扫码登录",
+        "验证码登录",
+        "立即登录",
+    ];
+    if SECURITY_TEXT_HINTS
+        .iter()
+        .any(|hint| page_text.contains(hint))
+    {
+        return Some(BossGuardKind::SecurityCheck);
+    }
+    if LOGIN_TEXT_HINTS.iter().any(|hint| page_text.contains(hint)) {
+        return Some(BossGuardKind::LoginExpired);
+    }
+    None
+}
+
+fn format_boss_guard_error(stage: &str, kind: BossGuardKind, url: &str) -> anyhow::Error {
+    match kind {
+        BossGuardKind::LoginExpired => anyhow::anyhow!(
+            "BOSS {stage}检测到登录态已失效，需要重新登录（当前页面：{url}），已保留页面"
+        ),
+        BossGuardKind::SecurityCheck => anyhow::anyhow!(
+            "BOSS {stage}触发安全验证，需要重新登录或完成安全验证（当前页面：{url}），已保留页面"
+        ),
+    }
+}
+
+fn detect_boss_guard_url_on_page(page: &Page, stage: &str) -> Option<anyhow::Error> {
+    let current_url = page.url().unwrap_or_default();
+    let kind = classify_boss_guard_url(&current_url)?;
+    Some(format_boss_guard_error(stage, kind, &current_url))
+}
+
+fn detect_boss_guard_on_page(page: &Page, stage: &str) -> Option<anyhow::Error> {
+    let current_url = page.url().unwrap_or_default();
+    let page_text = page_text_snippet(page);
+    let kind = classify_boss_guard(&current_url, &page_text)?;
+    Some(format_boss_guard_error(stage, kind, &current_url))
 }
 
 /// 判断岗位列表加载超时是否疑似由 BOSS 安全验证 / 登录失效引起
@@ -1450,12 +1537,32 @@ fn active_threshold_rank(threshold: BossRecruiterActiveThreshold) -> Option<Recr
 }
 
 fn classify_recruiter_active_text(text: &str) -> RecruiterActiveRank {
-    if text.contains("在线") {
-        return RecruiterActiveRank::Online;
-    }
-    if text.contains("刚刚活跃") || text.contains("今日活跃") || text.contains("今天活跃")
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join("");
+    if text.contains("刚刚活跃")
+        || text.contains("刚刚在线")
+        || text.contains("今日活跃")
+        || text.contains("今天活跃")
+        || text.contains("今日在线")
+        || text.contains("今天在线")
     {
         return RecruiterActiveRank::JustActive;
+    }
+    if matches!(normalized.as_str(), "在线" | "当前在线" | "实时在线")
+        || (text.contains("在线")
+            && !normalized.contains("分钟前")
+            && !normalized.contains("小时前")
+            && !normalized.contains("天前")
+            && !normalized.contains("日前")
+            && !normalized.contains("周前")
+            && !normalized.contains("星期前")
+            && !normalized.contains("月前")
+            && !normalized.contains("年前")
+            && !normalized.contains('内')
+            && !normalized.contains("本周")
+            && !normalized.contains("本月")
+            && !normalized.contains("半年"))
+    {
+        return RecruiterActiveRank::Online;
     }
     if text.contains("3日内") || text.contains("三日内") {
         return RecruiterActiveRank::ThreeDays;
@@ -1504,7 +1611,6 @@ fn classify_recruiter_active_text(text: &str) -> RecruiterActiveRank {
         return RecruiterActiveRank::HalfYear;
     }
 
-    let normalized = text.split_whitespace().collect::<Vec<_>>().join("");
     if normalized.contains("分钟前") || normalized.contains("小时前") {
         return RecruiterActiveRank::JustActive;
     }
@@ -1538,7 +1644,7 @@ fn classify_recruiter_active_text(text: &str) -> RecruiterActiveRank {
 
 fn classify_relative_active_text(text: &str) -> Option<RecruiterActiveRank> {
     let regex = regex::Regex::new(
-        r"([0-9一二两三四五六七八九十半个]+)(分钟|小时|天|日|周|星期|个月|月|年)(前|内)活跃",
+        r"([0-9一二两三四五六七八九十半个]+)(分钟|小时|天|日|周|星期|个月|月|年)(前|内)(?:活跃|在线)",
     )
     .ok()?;
     let captures = regex.captures(text)?;
@@ -1654,14 +1760,15 @@ fn parse_simple_chinese_number(value: &str) -> Option<u32> {
     }
 }
 
-fn inactive_recruiter_skip_reason(
+pub(crate) fn evaluate_recruiter_active_skip_reason(
     active_text: &Option<String>,
-    config: &BossFilterConfig,
+    enabled: bool,
+    threshold_setting: BossRecruiterActiveThreshold,
 ) -> Option<String> {
-    if !config.active_filter_enabled {
+    if !enabled {
         return None;
     }
-    let threshold = active_threshold_rank(config.active_threshold)?;
+    let threshold = active_threshold_rank(threshold_setting)?;
     let Some(active_text) = active_text
         .as_ref()
         .map(|value| value.trim())
@@ -1675,9 +1782,20 @@ fn inactive_recruiter_skip_reason(
         format!(
             "招聘者活跃度「{}」低于阈值「{}」",
             active_text,
-            describe_active_threshold(config.active_threshold)
+            describe_active_threshold(threshold_setting)
         )
     })
+}
+
+fn inactive_recruiter_skip_reason(
+    active_text: &Option<String>,
+    config: &BossFilterConfig,
+) -> Option<String> {
+    evaluate_recruiter_active_skip_reason(
+        active_text,
+        config.active_filter_enabled,
+        config.active_threshold,
+    )
 }
 
 fn describe_active_threshold(threshold: BossRecruiterActiveThreshold) -> &'static str {
@@ -2160,6 +2278,10 @@ fn chat_wait_error(page: &Page, source: impl std::fmt::Display) -> anyhow::Error
             PLATFORM_DAILY_CAP_PREFIX
         );
     }
+    let combined_text = format!("{dialog_text} {}", page_text_snippet(page));
+    if let Some(kind) = classify_boss_guard(&current_url, &combined_text) {
+        return format_boss_guard_error("沟通页", kind, &current_url);
+    }
     anyhow::anyhow!(
         "聊天输入区未就绪，当前页面: {current_url}，页面提示: {dialog_text}，原始错误: {source}"
     )
@@ -2173,20 +2295,38 @@ async fn handle_greet(
     pre_match: Option<JobSemanticMatch>,
 ) -> Result<bool, anyhow::Error> {
     // 工作标签直接打开已知岗位详情，避免重新定位列表中的分页卡片；ScopedTab 保证异常退出不泄漏标签。
-    let work_tab = browser::ScopedTab::new(browser::new_stealth_tab(browser_page)?);
-    let work_page = work_tab.page();
-    work_page.goto(work_tab_navigation_url(&greet_job))?;
-    work_page.wait(GREET_BUTTON_SELECTOR, Duration::from_secs(30))?;
-    sleep_random_ms(500, 800);
-    handle_greet_on_work_tab(
-        browser_page,
-        work_page,
-        greet_job,
-        config,
-        active_query,
-        pre_match,
-    )
-    .await
+    let mut work_tab = browser::ScopedTab::new(browser::new_stealth_tab(browser_page)?);
+    let result = {
+        let work_page = work_tab.page();
+        work_page.goto(work_tab_navigation_url(&greet_job))?;
+        if let Some(guard_err) = detect_boss_guard_url_on_page(work_page, "岗位详情页") {
+            Err(guard_err)
+        } else if let Err(wait_err) = work_page.wait(GREET_BUTTON_SELECTOR, Duration::from_secs(30))
+        {
+            if let Some(guard_err) = detect_boss_guard_on_page(work_page, "岗位详情页") {
+                Err(guard_err)
+            } else {
+                Err(wait_err.into())
+            }
+        } else {
+            sleep_random_ms(500, 800);
+            handle_greet_on_work_tab(
+                browser_page,
+                work_page,
+                greet_job,
+                config,
+                active_query,
+                pre_match,
+            )
+            .await
+        }
+    };
+    if let Err(ref err) = result {
+        if crate::rpa::run_flow::is_auth_expired_error(&err.to_string()) {
+            work_tab.retain();
+        }
+    }
+    result
 }
 
 fn work_tab_navigation_url(greet_job: &GreetJob) -> &str {
@@ -2220,6 +2360,9 @@ async fn handle_greet_on_work_tab(
     }
 
     if !current_job_ready {
+        if let Some(guard_err) = detect_boss_guard_on_page(work_page, "岗位详情页") {
+            return Err(guard_err);
+        }
         return Err(anyhow::anyhow!(
             "工作标签岗位详情页未找到当前岗位的立即沟通按钮: {}",
             greet_job.platform_job_id
@@ -2258,7 +2401,8 @@ async fn handle_greet_on_work_tab(
 
         // BOSS 可能直接将当前工作标签导航到聊天页，并不会给出二次确认
         // 弹窗或带岗位 ID 的 URL。这是可用的建联成功信号。
-        if is_chat_page_url(&work_page.url()?) {
+        let current_url = work_page.url()?;
+        if is_chat_page_url(&current_url) {
             logger::info("工作标签已进入聊天页，正在发送招呼")?;
             return handle_send_message_on_chat_page(
                 work_page,
@@ -2268,6 +2412,9 @@ async fn handle_greet_on_work_tab(
                 pre_match,
             )
             .await;
+        }
+        if let Some(kind) = classify_boss_guard_url(&current_url) {
+            return Err(format_boss_guard_error("沟通跳转页", kind, &current_url));
         }
 
         if let Ok(Some(dialog_title)) = work_page.ele(".greet-boss-dialog h3") {
@@ -2391,10 +2538,23 @@ async fn handle_greet_on_work_tab(
         }
     };
 
-    let chat_tab = browser::ScopedTab::new(browser::new_stealth_tab(browser_page)?);
-    let page = chat_tab.page();
-    page.goto(&chat_url)?;
-    handle_send_message_on_chat_page(page, greet_job, config, active_query, pre_match).await
+    let mut chat_tab = browser::ScopedTab::new(browser::new_stealth_tab(browser_page)?);
+    let chat_result = {
+        let page = chat_tab.page();
+        page.goto(&chat_url)?;
+        if let Some(guard_err) = detect_boss_guard_url_on_page(page, "沟通页") {
+            Err(guard_err)
+        } else {
+            handle_send_message_on_chat_page(page, greet_job, config, active_query, pre_match)
+                .await
+        }
+    };
+    if let Err(ref err) = chat_result {
+        if crate::rpa::run_flow::is_auth_expired_error(&err.to_string()) {
+            chat_tab.retain();
+        }
+    }
+    chat_result
 }
 
 async fn handle_send_message_on_chat_page(
@@ -3358,5 +3518,91 @@ mod tests {
 
         config.greet_config.reply_prompt = Some("   ".to_string());
         assert_eq!(greet_mode_label(&config), "static");
+    }
+
+    #[test]
+    fn boss_detail_and_chat_guard_redirects_classify_as_auth_expired_for_pause() {
+        assert_eq!(
+            classify_boss_guard_url("https://login.zhipin.com/?ka=header-login"),
+            Some(BossGuardKind::LoginExpired)
+        );
+        assert_eq!(
+            classify_boss_guard_url("https://www.zhipin.com/web/user/?ka=header-login"),
+            Some(BossGuardKind::LoginExpired)
+        );
+        assert_eq!(
+            classify_boss_guard_url("https://www.zhipin.com/web/common/security-check.html?seed=1"),
+            Some(BossGuardKind::SecurityCheck)
+        );
+        assert_eq!(
+            classify_boss_guard_url("https://www.zhipin.com/job_detail/abc123.html"),
+            None
+        );
+
+        assert_eq!(
+            classify_boss_guard("https://www.zhipin.com/web/geek/chat", "登录已失效，请重新登录"),
+            Some(BossGuardKind::LoginExpired)
+        );
+        assert_eq!(
+            classify_boss_guard("https://www.zhipin.com/web/geek/chat", "请完成安全验证后继续"),
+            Some(BossGuardKind::SecurityCheck)
+        );
+
+        let login_err = format_boss_guard_error(
+            "岗位详情页",
+            BossGuardKind::LoginExpired,
+            "https://login.zhipin.com/",
+        );
+        let verify_err = format_boss_guard_error(
+            "沟通页",
+            BossGuardKind::SecurityCheck,
+            "https://www.zhipin.com/web/common/security-check.html",
+        );
+        assert!(crate::rpa::run_flow::is_auth_expired_error(
+            &login_err.to_string()
+        ));
+        assert!(crate::rpa::run_flow::is_auth_expired_error(
+            &verify_err.to_string()
+        ));
+    }
+
+    #[test]
+    fn shared_recruiter_active_evaluator_handles_liepin_online_phrases() {
+        assert!(evaluate_recruiter_active_skip_reason(
+            &Some("当前在线".to_string()),
+            true,
+            BossRecruiterActiveThreshold::Online
+        )
+        .is_none());
+        assert!(evaluate_recruiter_active_skip_reason(
+            &Some("2天前在线".to_string()),
+            true,
+            BossRecruiterActiveThreshold::Online
+        )
+        .is_some());
+        assert!(evaluate_recruiter_active_skip_reason(
+            &Some("2天前在线".to_string()),
+            true,
+            BossRecruiterActiveThreshold::ThreeDays
+        )
+        .is_none());
+        assert!(evaluate_recruiter_active_skip_reason(
+            &Some("10天前在线".to_string()),
+            true,
+            BossRecruiterActiveThreshold::ThisWeek
+        )
+        .is_some());
+        assert!(evaluate_recruiter_active_skip_reason(
+            &Some("1个月前在线".to_string()),
+            true,
+            BossRecruiterActiveThreshold::ThisWeek
+        )
+        .is_some());
+        assert!(evaluate_recruiter_active_skip_reason(
+            &Some("1个月前在线".to_string()),
+            true,
+            BossRecruiterActiveThreshold::ThisMonth
+        )
+        .is_none());
     }
 }

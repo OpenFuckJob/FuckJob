@@ -469,6 +469,9 @@ const JobBrief = ({
   const [roundsExpanded, setRoundsExpanded] = useState(false);
   const [offerDraft, setOfferDraft] = useState<OfferPackage>(() => job.offer_package ?? {});
   const [saveState, setSaveState] = useState<"idle" | "saving" | "saved">("idle");
+  const [messageApi, messageContextHolder] = message.useMessage();
+  const messageApiRef = useRef(messageApi);
+  messageApiRef.current = messageApi;
 
   const savedSnapshotRef = useRef<SavedCrmSnapshot>({
     jobId: job.id,
@@ -659,7 +662,7 @@ const JobBrief = ({
             setSaveState("idle");
           }
           if (!silent) {
-            message.error(commandErrorMessage(result.error, "保存面试进度失败"));
+            messageApiRef.current.error(commandErrorMessage(result.error, "保存面试进度失败"));
           }
           return;
         }
@@ -681,7 +684,7 @@ const JobBrief = ({
           setSaveState("idle");
         }
         if (!silent) {
-          message.error(String(error));
+          messageApiRef.current.error(String(error));
         }
       }
     },
@@ -951,7 +954,7 @@ const JobBrief = ({
   const handleOpenMeetingLink = async (url: string) => {
     const ok = await openExternalUrl(url);
     if (!ok) {
-      message.warning("无法打开会议链接");
+      messageApi.warning("无法打开会议链接");
     }
   };
 
@@ -990,10 +993,10 @@ const JobBrief = ({
     try {
       const status = await exportInterviewIcsFile(job, resolvedInterview.date, resolvedInterview.note);
       if (status === "saved") {
-        message.success("已导出日程文件");
+        messageApi.success("已导出日程文件");
       }
     } catch (error: unknown) {
-      message.error(error instanceof Error ? error.message : "导出日程文件失败");
+      messageApi.error(error instanceof Error ? error.message : "导出日程文件失败");
     }
   };
 
@@ -1008,10 +1011,10 @@ const JobBrief = ({
         { round },
       );
       if (status === "saved") {
-        message.success("已导出日程文件");
+        messageApi.success("已导出日程文件");
       }
     } catch (error: unknown) {
-      message.error(error instanceof Error ? error.message : "导出日程文件失败");
+      messageApi.error(error instanceof Error ? error.message : "导出日程文件失败");
     }
   };
 
@@ -1022,12 +1025,12 @@ const JobBrief = ({
         delivered,
       });
       if (!result.success || !result.data) {
-        message.error(commandErrorMessage(result.error, "更新投递状态失败"));
+        messageApi.error(commandErrorMessage(result.error, "更新投递状态失败"));
         return;
       }
       onDeliveryResolved?.(result.data);
     } catch (error) {
-      message.error(String(error));
+      messageApi.error(String(error));
     }
   };
 
@@ -1044,6 +1047,7 @@ const JobBrief = ({
 
   return (
     <div className="job-brief">
+      {messageContextHolder}
       {/* ── 头部：独立视图展示完整头部，抽屉内仅保留状态标签行 ── */}
       {!hideHeader ? (
         <div className="brief-head">
@@ -1092,13 +1096,13 @@ const JobBrief = ({
                   onConfirm={() => {
                     const result = onBlacklistCompany(job.company_name);
                     if (result === false) {
-                      message.warning(
+                      messageApi.warning(
                         "当前配置存在错误，暂无法自动保存公司黑名单，请先前往「求职设置」修正",
                       );
                     } else if (result && typeof result === "object" && !result.ok) {
-                      if (result.warning) message.warning(result.warning);
+                      if (result.warning) messageApi.warning(result.warning);
                     } else {
-                      message.success(`已将「${job.company_name}」加入全局屏蔽公司`);
+                      messageApi.success(`已将「${job.company_name}」加入全局屏蔽公司`);
                     }
                   }}
                 >

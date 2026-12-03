@@ -1510,4 +1510,106 @@ describe("Layer B: Workspace readiness, modes, controls & log panel", () => {
     await waitFor(() => expect(backend3.commandCalls("start_job_task")).toHaveLength(1));
     await waitFor(() => expect(screen.getByText("排队中 · #1")).toBeInTheDocument());
   });
+
+  it("invokes get_readiness_report exactly once per start modal open/mode change (no infinite IPC loop)", async () => {
+    const backend = setupBackend({
+      readinessByPlatform: {
+        boss: { ready: true, platform: "boss", mode: "job_hunting", items: [], summary: [] },
+      },
+    });
+
+    render(<WorkspacePage config={createWorkspaceConfig(true)} pendingReviewCount={0} />);
+
+    // Wait for initial proactive readiness call to settle
+    await waitFor(() =>
+      expect(backend.commandCalls("get_readiness_report")).toHaveLength(1),
+    );
+    const baselineCalls = backend.commandCalls("get_readiness_report").length;
+
+    // Open start modal via "更多模式" button
+    fireEvent.click(screen.getByRole("button", { name: "更多模式" }));
+    expect(await screen.findByText("启动 BOSS 直聘 任务")).toBeInTheDocument();
+
+    // Modal open triggers exactly 1 readiness check, NOT an infinite loop
+    await waitFor(() =>
+      expect(backend.commandCalls("get_readiness_report")).toHaveLength(baselineCalls + 1),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    expect(backend.commandCalls("get_readiness_report")).toHaveLength(baselineCalls + 1);
+
+    // Switching mode inside the open modal triggers exactly 1 additional check
+    fireEvent.click(screen.getByText("周期自动投递"));
+    await waitFor(() =>
+      expect(backend.commandCalls("get_readiness_report")).toHaveLength(baselineCalls + 2),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    expect(backend.commandCalls("get_readiness_report")).toHaveLength(baselineCalls + 2);
+  });
+
+  it("enables 51job delivery-status sync action in Workspace and start modal", async () => {
+    const backend = setupBackend({
+      readinessByPlatform: {
+        "51job": { ready: true, platform: "51job", mode: "sync_chat_history", items: [], summary: [] },
+      },
+    });
+
+    render(<WorkspacePage config={createWorkspaceConfig(false)} pendingReviewCount={0} />);
+
+    // Switch to 前程无忧 tab
+    fireEvent.click(await screen.findByRole("tab", { name: /前程无忧/ }));
+
+    // Secondary CTA exposes 同步投递状态 alongside 周期定时投递
+    const syncBtn = await screen.findByRole("button", { name: /同步投递状态/ });
+    expect(screen.getByRole("button", { name: /周期定时投递/ })).toBeInTheDocument();
+
+    fireEvent.click(syncBtn);
+    expect(await screen.findByText("启动 前程无忧 任务")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "立即开始" }));
+
+    await waitFor(() =>
+      expect(
+        backend
+          .commandCalls("start_job_task")
+          .some(
+            (c) =>
+              (c.args as { platform?: string; mode?: string }).platform === "51job" &&
+              (c.args as { platform?: string; mode?: string }).mode === "sync_chat_history",
+          ),
+      ).toBe(true),
+    );
+  });
+
+  it("preserves user scroll position in log terminal when scrolled up instead of hijacking scrollTop", async () => {
+    const backend = setupBackend({
+      logLines: ["line 1", "line 2", "line 3"],
+    });
+
+    render(<WorkspacePage config={createWorkspaceConfig(false)} pendingReviewCount={0} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: /展开日志/ }));
+    await waitFor(() => expect(screen.getByText(/line 3/)).toBeInTheDocument());
+
+    const pre = document.querySelector("pre.ws-log-terminal") as HTMLPreElement;
+    expect(pre).toBeTruthy();
+
+    // Simulate scrollable container where user scrolls up far from bottom
+    Object.defineProperty(pre, "scrollHeight", { configurable: true, value: 1000 });
+    Object.defineProperty(pre, "clientHeight", { configurable: true, value: 200 });
+    pre.scrollTop = 100;
+    fireEvent.scroll(pre);
+
+    // Append new logs and trigger re-filter so filteredLogLines updates
+    backend.state.logLines.push("line 4", "line 5");
+    const searchInput = screen.getByPlaceholderText("过滤日志关键字");
+    fireEvent.change(searchInput, { target: { value: "line" } });
+
+    await waitFor(() => expect(pre.scrollTop).toBe(100));
+
+    // When user scrolls back within 24px of bottom, subsequent updates auto-scroll again
+    pre.scrollTop = 790;
+    fireEvent.scroll(pre);
+    fireEvent.change(searchInput, { target: { value: "" } });
+
+    await waitFor(() => expect(pre.scrollTop).toBe(1000));
+  });
 });

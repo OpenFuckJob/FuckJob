@@ -90,6 +90,7 @@ fn default_resume_config() -> ResumeConfig {
         resume_content: None,
         liepin_attachment_resume_name: None,
         boss_attachment_resume_name: None,
+        job51_resume_name: None,
     }
 }
 
@@ -1202,6 +1203,8 @@ pub struct Job51FilterConfig {
     pub functions: Vec<String>,
     #[serde(default)]
     pub company_size: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuedate: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -1266,6 +1269,12 @@ pub struct LiepinFilterConfig {
     pub work_year_code: Option<String>,
     #[serde(default)]
     pub comp_tag: Vec<String>,
+    #[serde(default)]
+    pub active_filter_enabled: bool,
+    #[serde(default)]
+    pub active_threshold: BossRecruiterActiveThreshold,
+    #[serde(default)]
+    pub exclude_headhunter_jobs: bool,
 }
 
 // ================================
@@ -2304,6 +2313,10 @@ pub struct ResumeConfig {
     /// BOSS 聊天中优先投递的附件简历名称。
     #[serde(default)]
     pub boss_attachment_resume_name: Option<String>,
+
+    /// 51job 投递时优先选择的简历名称（留空则沿用站点默认或唯一简历）。
+    #[serde(default)]
+    pub job51_resume_name: Option<String>,
 }
 
 #[cfg(test)]
@@ -2356,6 +2369,12 @@ mod tests {
         config.job_profiles[0].job_filter_config.rejected_company_cooldown_days = 30;
         config.job_profiles[0].job_filter_config.enable_cross_platform_dedup = false;
         config.job_profiles[0].job_filter_config.semantic_match_threshold = 82;
+        config.job_profiles[0].platform_filter_config.liepin.active_filter_enabled = true;
+        config.job_profiles[0].platform_filter_config.liepin.active_threshold =
+            BossRecruiterActiveThreshold::ThreeDays;
+        config.job_profiles[0].platform_filter_config.liepin.exclude_headhunter_jobs = true;
+        config.job_profiles[0].platform_filter_config.job51.issuedate = Some("2".to_string());
+        config.job_profiles[0].resume_config.job51_resume_name = Some("Rust主简历".to_string());
         config.job_filter_config.query = Some("Rust 后端".to_string());
         config.greet_config.enable_llm = true;
         config.greet_config.reply_prompt = Some("打招呼提示词".to_string());
@@ -3942,5 +3961,77 @@ notification_config:
 
         assert!(parse_config_content("llm_config: [:::").is_err());
         assert_eq!(fs::read_to_string(&existing_path).unwrap(), valid_yaml);
+    }
+
+    #[test]
+    fn legacy_yaml_and_json_default_new_liepin_job51_and_resume_fields() {
+        let legacy_yaml = r#"
+schema_version: 3
+default_job_profile_id: default
+job_profiles:
+  - id: default
+    name: 默认求职方案
+    job_filter_config:
+      query: Rust
+      city: null
+      job_type: 0
+      salary: 0
+      experience: []
+      dgree: []
+      industry: []
+      scale: []
+      stage: []
+      keywords: []
+      exclude_keywords: []
+      company_keywords: []
+      company_exclude_keywords: []
+      regex_rules: []
+    platform_filter_config:
+      liepin:
+        dq: "020"
+        pub_time: "7"
+      job51:
+        salary: ["07"]
+        functions: ["0121"]
+        company_size: ["02"]
+    resume_config:
+      inject_llm_context: false
+      resume_path: null
+      resume_content: null
+    greet_config:
+      enable_llm: false
+      reply_prompt: null
+      default_template: []
+    replay_config:
+      enable_template_reply: false
+      templates: []
+      enable_llm: false
+      reply_prompt: null
+"#;
+        let parsed = parse_config_content(legacy_yaml)
+            .expect("缺少新增字段的旧 YAML 配置必须兼容反序列化");
+        let liepin = &parsed.platform_filter_config.liepin;
+        assert!(!liepin.active_filter_enabled);
+        assert_eq!(liepin.active_threshold, BossRecruiterActiveThreshold::ThisWeek);
+        assert!(!liepin.exclude_headhunter_jobs);
+        assert_eq!(parsed.platform_filter_config.job51.issuedate, None);
+        assert_eq!(parsed.resume_config.job51_resume_name, None);
+
+        let legacy_liepin: LiepinFilterConfig =
+            serde_json::from_str(r#"{"dq":"010","comp_tag":["104"]}"#).unwrap();
+        assert!(!legacy_liepin.active_filter_enabled);
+        assert_eq!(
+            legacy_liepin.active_threshold,
+            BossRecruiterActiveThreshold::ThisWeek
+        );
+        assert!(!legacy_liepin.exclude_headhunter_jobs);
+
+        let legacy_job51: Job51FilterConfig =
+            serde_json::from_str(r#"{"salary":["07"],"functions":[],"company_size":[]}"#).unwrap();
+        assert_eq!(legacy_job51.issuedate, None);
+
+        let legacy_resume: ResumeConfig =
+            serde_json::from_str(r#"{"resume_path":null,"resume_content":null}"#).unwrap();
+        assert_eq!(legacy_resume.job51_resume_name, None);
     }
 }

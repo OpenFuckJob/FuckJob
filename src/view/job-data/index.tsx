@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Button,
   Checkbox,
@@ -210,13 +210,19 @@ const renderCommunicationStatus = (status: CommunicationStatus) => {
   return <Tag color={meta.color}>{meta.label}</Tag>;
 };
 
-const formatLatestMessageTime = (time: number): string =>
-  new Date(time).toLocaleString("zh-CN", {
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
+const ZH_MONTH_DAY_TIME_FORMATTER = new Intl.DateTimeFormat("zh-CN", {
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+});
+
+const formatMonthDayTime = (value: number | string): string => {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? "" : ZH_MONTH_DAY_TIME_FORMATTER.format(date);
+};
+
+const formatLatestMessageTime = (time: number): string => formatMonthDayTime(time);
 
 const renderLatestMessage = (job: JobListItem) => {
   if (!job.latest_message?.trim()) {
@@ -258,6 +264,13 @@ const STAGE_META: Record<JobPipelineStage, { label: string; color: string }> = {
 const STAGE_OPTIONS: Array<{ value: JobPipelineStage; label: string }> = (
   Object.entries(STAGE_META) as Array<[JobPipelineStage, { label: string; color: string }]>
 ).map(([value, meta]) => ({ value, label: meta.label }));
+
+const STAGE_MENU_ITEMS: MenuProps["items"] = STAGE_OPTIONS.map((opt) => ({
+  key: opt.value,
+  label: opt.label,
+}));
+
+const EMPTY_TABLE_COLUMNS: ColumnsType<JobListItem> = [];
 
 export function resolveEffectiveStage(job: JobListItem): JobPipelineStage {
   if (job.effective_stage) return job.effective_stage;
@@ -528,7 +541,7 @@ function isEditableElement(target: EventTarget | null): boolean {
 
 /* ────────── Job card renderer ────────── */
 
-function JobKanbanCard({
+const JobKanbanCard = memo(function JobKanbanCard({
   job,
   analysis,
   dragging,
@@ -565,32 +578,41 @@ function JobKanbanCard({
   const stage = resolveEffectiveStage(job);
   const silentHours = getSilentHours(job);
   const showSilentChip = silentHours !== null && silentHours >= silentThreshold;
-  const time = new Date(job.created_at).toLocaleString("zh-CN", {
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
+  const time = useMemo(() => formatMonthDayTime(job.created_at), [job.created_at]);
 
-  const moreItems: MenuProps["items"] = [
-    ...(onBlacklist && job.company_name.trim()
-      ? [
-          {
-            key: "blacklist",
-            icon: <StopOutlined />,
-            label: "拉黑公司",
-            onClick: () => onBlacklist(job.company_name),
-          },
-        ]
-      : []),
-    {
-      key: "delete",
-      danger: true,
-      icon: <DeleteOutlined />,
-      label: "删除",
-      onClick: () => onDelete(job),
-    },
-  ];
+  const moreMenu = useMemo<MenuProps>(
+    () => ({
+      items: [
+        ...(onBlacklist && job.company_name.trim()
+          ? [
+              {
+                key: "blacklist",
+                icon: <StopOutlined />,
+                label: "拉黑公司",
+                onClick: () => onBlacklist(job.company_name),
+              },
+            ]
+          : []),
+        {
+          key: "delete",
+          danger: true,
+          icon: <DeleteOutlined />,
+          label: "删除",
+          onClick: () => onDelete(job),
+        },
+      ],
+    }),
+    [job, onBlacklist, onDelete],
+  );
+
+  const stageMenu = useMemo<MenuProps>(
+    () => ({
+      selectedKeys: [stage],
+      items: STAGE_MENU_ITEMS,
+      onClick: ({ key }) => onChangeStage(job, key as JobPipelineStage),
+    }),
+    [job, onChangeStage, stage],
+  );
 
   const handleCardActivate = () => {
     if (selectMode) {
@@ -687,17 +709,7 @@ function JobKanbanCard({
 
       <div className="job-card-foot">
         <div className="job-card-foot-left">
-          <Dropdown
-            trigger={["click"]}
-            menu={{
-              selectedKeys: [stage],
-              items: STAGE_OPTIONS.map((opt) => ({
-                key: opt.value,
-                label: opt.label,
-                onClick: () => onChangeStage(job, opt.value),
-              })),
-            }}
-          >
+          <Dropdown trigger={["click"]} menu={stageMenu}>
             <button type="button" className="job-card-stage-pill" title="切换阶段">
               <span>{STAGE_META[stage].label}</span>
               <DownOutlined style={{ fontSize: 9 }} />
@@ -735,7 +747,7 @@ function JobKanbanCard({
                 onClick={() => onOpenSource(job)}
               />
             )}
-            <Dropdown trigger={["click"]} menu={{ items: moreItems }}>
+            <Dropdown trigger={["click"]} menu={moreMenu}>
               <Button
                 size="small"
                 type="text"
@@ -749,14 +761,14 @@ function JobKanbanCard({
       </div>
     </article>
   );
-}
+});
 
 /* ────────── Kanban view ────────── */
 
 const KANBAN_LANE_INITIAL_LIMIT = 40;
 const KANBAN_LANE_PAGE_SIZE = 40;
 
-function KanbanView({
+const KanbanView = memo(function KanbanView({
   jobs,
   analyses,
   sortMode,
@@ -810,18 +822,26 @@ function KanbanView({
     setLaneLimits({});
   }, [hideEmptyLanes, sortMode]);
 
-  const handleDropOnLane = (lane: KanbanLane, event: React.DragEvent) => {
-    event.preventDefault();
-    const jobId = event.dataTransfer.getData("text/plain") || draggingId;
+  const handleDragEnd = useCallback(() => {
     setDraggingId(null);
     setDragOverLane(null);
-    if (!jobId) return;
-    const job = jobs.find((item) => item.id === jobId);
-    if (!job) return;
-    const currentStage = resolveEffectiveStage(job);
-    if (lane.stages.includes(currentStage)) return;
-    onChangeStage(job, lane.primaryStage);
-  };
+  }, []);
+
+  const handleDropOnLane = useCallback(
+    (lane: KanbanLane, event: React.DragEvent) => {
+      event.preventDefault();
+      const jobId = event.dataTransfer.getData("text/plain") || draggingId;
+      setDraggingId(null);
+      setDragOverLane(null);
+      if (!jobId) return;
+      const job = jobs.find((item) => item.id === jobId);
+      if (!job) return;
+      const currentStage = resolveEffectiveStage(job);
+      if (lane.stages.includes(currentStage)) return;
+      onChangeStage(job, lane.primaryStage);
+    },
+    [draggingId, jobs, onChangeStage],
+  );
 
   if (hideEmptyLanes && visibleLanes.length === 0) {
     return (
@@ -938,10 +958,7 @@ function KanbanView({
                       silentThreshold={silentThreshold}
                       onToggleSelect={onToggleSelect}
                       onDragStart={setDraggingId}
-                      onDragEnd={() => {
-                        setDraggingId(null);
-                        setDragOverLane(null);
-                      }}
+                      onDragEnd={handleDragEnd}
                       onOpenCard={onOpenCard}
                       onOpenChat={onOpenChat}
                       onOpenSource={onOpenSource}
@@ -974,7 +991,7 @@ function KanbanView({
       })}
     </div>
   );
-}
+});
 
 /* ────────── Page ────────── */
 
@@ -1102,6 +1119,7 @@ const JobDataPage = ({
   const [localSyncMetaList, setLocalSyncMetaList] = useState<PlatformSyncMeta[]>([]);
   const syncMetaList = usesExternalSyncMeta ? externalSyncMetaList : localSyncMetaList;
   const [messageApi, contextHolder] = message.useMessage();
+  const [modalApi, modalContextHolder] = Modal.useModal();
 
   const jobsRequest = useRef(0);
   const analysesRequest = useRef(0);
@@ -1174,7 +1192,7 @@ const JobDataPage = ({
   }, [jobs, loading]);
 
   const handleSyncStatus = useCallback(
-    async (targetPlatform?: "boss" | "liepin") => {
+    async (targetPlatform?: "boss" | "liepin" | "51job") => {
       if (syncing) return;
       setLocalSyncing(true);
       onSyncRunningChange?.(1);
@@ -1326,7 +1344,7 @@ const JobDataPage = ({
   const handleBlacklist = useCallback(
     (companyName: string) => {
       if (!onBlacklistCompany || !companyName.trim()) return;
-      Modal.confirm({
+      modalApi.confirm({
         title: `拉黑「${companyName}」`,
         content: "加入屏蔽后，后续任务将自动跳过该公司的全部岗位。",
         okText: "确认拉黑",
@@ -1344,7 +1362,7 @@ const JobDataPage = ({
         },
       });
     },
-    [messageApi, onBlacklistCompany],
+    [messageApi, modalApi, onBlacklistCompany],
   );
 
   const handleDelete = useCallback(
@@ -1368,7 +1386,7 @@ const JobDataPage = ({
 
   const confirmDeleteJob = useCallback(
     (job: Pick<JobDetail, "id" | "title">) => {
-      Modal.confirm({
+      modalApi.confirm({
         title: "确认删除",
         content: `确定要删除「${job.title}」吗？此操作不可恢复。`,
         okText: "确认删除",
@@ -1377,7 +1395,7 @@ const JobDataPage = ({
         onOk: () => handleDelete(job.id),
       });
     },
-    [handleDelete],
+    [handleDelete, modalApi],
   );
 
   const handleBatchDelete = useCallback(async () => {
@@ -1473,13 +1491,13 @@ const JobDataPage = ({
   }, [loadJobs, messageApi]);
 
   const confirmArchiveStale = useCallback(() => {
-    Modal.confirm({
+    modalApi.confirm({
       title: "归档 14 天未回复的待跟进岗位？",
       okText: "确认归档",
       cancelText: "取消",
       onOk: () => handleArchiveStale(),
     });
-  }, [handleArchiveStale]);
+  }, [handleArchiveStale, modalApi]);
 
   const selectedIdSet = useMemo(
     () => new Set(selectedJobIds.map(String)),
@@ -1572,8 +1590,42 @@ const JobDataPage = ({
     [],
   );
 
-  const defaultSyncPlatform: "boss" | "liepin" =
-    platformFilter === "liepin" ? "liepin" : "boss";
+  const handleOpenOfferComparison = useCallback(
+    () => setOfferDrawerOpen(true),
+    [setOfferDrawerOpen],
+  );
+  const handleCloseOfferComparison = useCallback(
+    () => setOfferDrawerOpen(false),
+    [setOfferDrawerOpen],
+  );
+  const handleCloseInsights = useCallback(() => setInsightsOpen(false), []);
+  const handleOpenCard = useCallback((job: JobListItem) => openInspector(job), [openInspector]);
+  const handleOpenChat = useCallback(
+    (job: JobListItem) => openInspector(job, "chat"),
+    [openInspector],
+  );
+  const handleOpenSourceVoid = useCallback(
+    (job: JobListItem) => {
+      void handleOpenSource(job);
+    },
+    [handleOpenSource],
+  );
+  const handleChangeStageVoid = useCallback(
+    (job: JobListItem, nextStage: JobPipelineStage) => {
+      void handleChangeStage(job, nextStage);
+    },
+    [handleChangeStage],
+  );
+  const handleInspectOfferJob = useCallback(
+    (job: JobListItem) => {
+      setOfferDrawerOpen(false);
+      openInspector(job, "detail");
+    },
+    [openInspector, setOfferDrawerOpen],
+  );
+
+  const defaultSyncPlatform: "boss" | "liepin" | "51job" =
+    platformFilter === "liepin" ? "liepin" : platformFilter === "51job" ? "51job" : "boss";
 
   // Keyboard shortcuts: "/" search, "R" sync, "Esc" close drawers
   useEffect(() => {
@@ -1861,278 +1913,301 @@ const JobDataPage = ({
   );
 
   /* ── table columns ── */
-  const columns: ColumnsType<JobListItem> = [
-    {
-      title: "岗位名称",
-      dataIndex: "title",
-      key: "title",
-      ellipsis: true,
-      width: 240,
-      render: (title: string, record: JobListItem) => (
-        <Space size={6} wrap>
-          <span>{title}</span>
-          {(record.unread_count ?? 0) > 0 && (
-            <span className="job-card-unread">未读 {record.unread_count}</span>
-          )}
-          <CrossPlatformSiblingPill siblings={record.cross_platform_siblings} />
-          {record.notes && (
-            <FileTextOutlined style={{ color: "var(--of-accent)" }} title={record.notes} />
-          )}
-        </Space>
-      ),
-    },
-    {
-      title: "公司",
-      dataIndex: "company_name",
-      key: "company_name",
-      ellipsis: true,
-      width: 190,
-      render: (companyName: string, record: JobListItem) => (
-        <div className="job-table-company-cell">
-          <span className="job-table-company-name" title={companyName}>
-            {companyName}
-          </span>
-          {(record.recruiter_active_time?.trim() ||
-            (record.company_reply_stats &&
-              record.company_reply_stats.total_jobs >= 2 &&
-              record.company_reply_stats.replied_jobs === 0)) && (
-            <div className="job-table-company-meta">
-              {record.recruiter_active_time?.trim() && (
-                <span className="job-card-chip">{record.recruiter_active_time.trim()}</span>
-              )}
-              <CompanyLowReplyBadge stats={record.company_reply_stats} />
-            </div>
-          )}
-        </div>
-      ),
-    },
-    {
-      title: "推进阶段",
-      key: "pipeline_stage",
-      width: 126,
-      render: (_: unknown, record: JobListItem) => (
-        <Select<JobPipelineStage>
-          size="small"
-          value={resolveEffectiveStage(record)}
-          options={STAGE_OPTIONS}
-          style={{ width: 112 }}
-          onChange={(next) => void handleChangeStage(record, next)}
-        />
-      ),
-    },
-    {
-      title: "匹配度",
-      key: "match_score",
-      width: 96,
-      sorter: (a, b) =>
-        getEffectiveMatchScore(a, analyses) -
-        getEffectiveMatchScore(b, analyses),
-      render: (_: unknown, record: JobListItem) => (
-        <MatchScoreTag
-          analysis={analyses[record.id]}
-          preMatchScore={record.pre_match_score}
-          preMatchReason={record.pre_match_reason}
-        />
-      ),
-    },
-    {
-      title: "沟通状态",
-      dataIndex: "communication_status",
-      key: "communication_status",
-      width: 156,
-      render: (status: CommunicationStatus, record: JobListItem) => {
-        const silent = getSilentHours(record);
-        const showSilent = silent !== null && silent >= silentHours;
-        return (
-          <Space size={4} wrap>
-            {renderCommunicationStatus(status)}
-            {showSilent && (
-              <span className="job-card-silent">{formatSilentDuration(silent)}</span>
+  const columns = useMemo<ColumnsType<JobListItem>>(() => {
+    if (viewMode === "kanban") return EMPTY_TABLE_COLUMNS;
+    return [
+      {
+        title: "岗位名称",
+        dataIndex: "title",
+        key: "title",
+        ellipsis: true,
+        width: 240,
+        render: (title: string, record: JobListItem) => (
+          <Space size={6} wrap>
+            <span>{title}</span>
+            {(record.unread_count ?? 0) > 0 && (
+              <span className="job-card-unread">未读 {record.unread_count}</span>
+            )}
+            <CrossPlatformSiblingPill siblings={record.cross_platform_siblings} />
+            {record.notes && (
+              <FileTextOutlined style={{ color: "var(--of-accent)" }} title={record.notes} />
             )}
           </Space>
-        );
-      },
-    },
-    {
-      title: "最新消息",
-      key: "latest_message",
-      width: 260,
-      sorter: (a, b) => (a.latest_message_at ?? 0) - (b.latest_message_at ?? 0),
-      render: (_: unknown, record: JobListItem) => renderLatestMessage(record),
-    },
-    {
-      title: "平台",
-      key: "platform",
-      width: 84,
-      render: (_: unknown, record: JobListItem) =>
-        getJobPlatform(record) === "51job" ? (
-          <Tag color="orange">51job</Tag>
-        ) : getJobPlatform(record) === "liepin" ? (
-          <Tag color="purple">猎聘</Tag>
-        ) : (
-          <Tag color="green">BOSS</Tag>
         ),
-    },
-    {
-      title: "薪资",
-      dataIndex: "salary",
-      key: "salary",
-      width: 130,
-      render: (text: string) => text || "-",
-    },
-    {
-      title: "地点",
-      dataIndex: "location",
-      key: "location",
-      width: 96,
-      render: (text: string | null) => text || "-",
-    },
-    {
-      title: "创建时间",
-      dataIndex: "created_at",
-      key: "created_at",
-      width: 164,
-      sorter: (a, b) => a.created_at.localeCompare(b.created_at),
-      defaultSortOrder: "descend",
-    },
-    {
-      title: "操作",
-      key: "action",
-      width: 196,
-      fixed: "right",
-      render: (_: unknown, record: JobListItem) => (
-        <Space size={2}>
-          <Button
-            type="link"
+      },
+      {
+        title: "公司",
+        dataIndex: "company_name",
+        key: "company_name",
+        ellipsis: true,
+        width: 190,
+        render: (companyName: string, record: JobListItem) => (
+          <div className="job-table-company-cell">
+            <span className="job-table-company-name" title={companyName}>
+              {companyName}
+            </span>
+            {(record.recruiter_active_time?.trim() ||
+              (record.company_reply_stats &&
+                record.company_reply_stats.total_jobs >= 2 &&
+                record.company_reply_stats.replied_jobs === 0)) && (
+              <div className="job-table-company-meta">
+                {record.recruiter_active_time?.trim() && (
+                  <span className="job-card-chip">{record.recruiter_active_time.trim()}</span>
+                )}
+                <CompanyLowReplyBadge stats={record.company_reply_stats} />
+              </div>
+            )}
+          </div>
+        ),
+      },
+      {
+        title: "推进阶段",
+        key: "pipeline_stage",
+        width: 126,
+        render: (_: unknown, record: JobListItem) => (
+          <Select<JobPipelineStage>
             size="small"
-            icon={<EyeOutlined />}
-            onClick={() => openInspector(record, "detail")}
-          >
-            详情
-          </Button>
-          <Button
-            type="link"
-            size="small"
-            icon={<MessageOutlined />}
-            onClick={() => openInspector(record, "chat")}
-          >
-            沟通
-          </Button>
-          <Dropdown
-            trigger={["click"]}
-            menu={{
-              items: [
-                {
-                  key: "source",
-                  icon: <LinkOutlined />,
-                  label: "打开原网页",
-                  disabled: !record.source_url,
-                  onClick: () => void handleOpenSource(record),
-                },
-                ...(onBlacklistCompany && record.company_name.trim()
-                  ? [
-                      {
-                        key: "blacklist",
-                        icon: <StopOutlined />,
-                        label: "拉黑公司",
-                        onClick: () => handleBlacklist(record.company_name),
-                      },
-                    ]
-                  : []),
-                { type: "divider" as const },
-                {
-                  key: "delete",
-                  danger: true,
-                  icon: <DeleteOutlined />,
-                  label: "删除",
-                  onClick: () => confirmDeleteJob(record),
-                },
-              ],
-            }}
-          >
-            <Button type="text" size="small" icon={<EllipsisOutlined />} aria-label="更多" />
-          </Dropdown>
-        </Space>
-      ),
-    },
-  ];
+            value={resolveEffectiveStage(record)}
+            options={STAGE_OPTIONS}
+            style={{ width: 112 }}
+            onChange={(next) => void handleChangeStage(record, next)}
+          />
+        ),
+      },
+      {
+        title: "匹配度",
+        key: "match_score",
+        width: 96,
+        sorter: (a, b) =>
+          getEffectiveMatchScore(a, analyses) -
+          getEffectiveMatchScore(b, analyses),
+        render: (_: unknown, record: JobListItem) => (
+          <MatchScoreTag
+            analysis={analyses[record.id]}
+            preMatchScore={record.pre_match_score}
+            preMatchReason={record.pre_match_reason}
+          />
+        ),
+      },
+      {
+        title: "沟通状态",
+        dataIndex: "communication_status",
+        key: "communication_status",
+        width: 156,
+        render: (status: CommunicationStatus, record: JobListItem) => {
+          const silent = getSilentHours(record);
+          const showSilent = silent !== null && silent >= silentHours;
+          return (
+            <Space size={4} wrap>
+              {renderCommunicationStatus(status)}
+              {showSilent && (
+                <span className="job-card-silent">{formatSilentDuration(silent)}</span>
+              )}
+            </Space>
+          );
+        },
+      },
+      {
+        title: "最新消息",
+        key: "latest_message",
+        width: 260,
+        sorter: (a, b) => (a.latest_message_at ?? 0) - (b.latest_message_at ?? 0),
+        render: (_: unknown, record: JobListItem) => renderLatestMessage(record),
+      },
+      {
+        title: "平台",
+        key: "platform",
+        width: 84,
+        render: (_: unknown, record: JobListItem) =>
+          getJobPlatform(record) === "51job" ? (
+            <Tag color="orange">51job</Tag>
+          ) : getJobPlatform(record) === "liepin" ? (
+            <Tag color="purple">猎聘</Tag>
+          ) : (
+            <Tag color="green">BOSS</Tag>
+          ),
+      },
+      {
+        title: "薪资",
+        dataIndex: "salary",
+        key: "salary",
+        width: 130,
+        render: (text: string) => text || "-",
+      },
+      {
+        title: "地点",
+        dataIndex: "location",
+        key: "location",
+        width: 96,
+        render: (text: string | null) => text || "-",
+      },
+      {
+        title: "创建时间",
+        dataIndex: "created_at",
+        key: "created_at",
+        width: 164,
+        sorter: (a, b) => a.created_at.localeCompare(b.created_at),
+        defaultSortOrder: "descend",
+      },
+      {
+        title: "操作",
+        key: "action",
+        width: 196,
+        fixed: "right",
+        render: (_: unknown, record: JobListItem) => (
+          <Space size={2}>
+            <Button
+              type="link"
+              size="small"
+              icon={<EyeOutlined />}
+              onClick={() => openInspector(record, "detail")}
+            >
+              详情
+            </Button>
+            <Button
+              type="link"
+              size="small"
+              icon={<MessageOutlined />}
+              onClick={() => openInspector(record, "chat")}
+            >
+              沟通
+            </Button>
+            <Dropdown
+              trigger={["click"]}
+              menu={{
+                items: [
+                  {
+                    key: "source",
+                    icon: <LinkOutlined />,
+                    label: "打开原网页",
+                    disabled: !record.source_url,
+                    onClick: () => void handleOpenSource(record),
+                  },
+                  ...(onBlacklistCompany && record.company_name.trim()
+                    ? [
+                        {
+                          key: "blacklist",
+                          icon: <StopOutlined />,
+                          label: "拉黑公司",
+                          onClick: () => handleBlacklist(record.company_name),
+                        },
+                      ]
+                    : []),
+                  { type: "divider" as const },
+                  {
+                    key: "delete",
+                    danger: true,
+                    icon: <DeleteOutlined />,
+                    label: "删除",
+                    onClick: () => confirmDeleteJob(record),
+                  },
+                ],
+              }}
+            >
+              <Button type="text" size="small" icon={<EllipsisOutlined />} aria-label="更多" />
+            </Dropdown>
+          </Space>
+        ),
+      },
+    ];
+  }, [
+    analyses,
+    confirmDeleteJob,
+    handleBlacklist,
+    handleChangeStage,
+    handleOpenSource,
+    onBlacklistCompany,
+    openInspector,
+    silentHours,
+    viewMode,
+  ]);
 
-  const filterPopoverContent = (
-    <div className="job-filter-popover">
-      <div className="job-filter-row">
-        <span className="job-filter-label">平台</span>
-        <Select
-          size="small"
-          value={platformFilter}
-          style={{ width: 152 }}
-          onChange={setPlatformFilter}
-          options={[
-            { label: "全部平台", value: "all" },
-            { label: "BOSS 直聘", value: "boss" },
-            { label: "猎聘", value: "liepin" },
-            { label: "前程无忧", value: "51job" },
-          ]}
-        />
-      </div>
-      <div className="job-filter-row">
-        <span className="job-filter-label">推进阶段</span>
-        <Select
-          size="small"
-          value={stageFilter}
-          style={{ width: 152 }}
-          onChange={setStageFilter}
-          options={[{ label: "全部阶段", value: "all" }, ...STAGE_OPTIONS]}
-        />
-      </div>
-      <div className="job-filter-row">
-        <span className="job-filter-label">沟通状态</span>
-        <Select
-          size="small"
-          value={communicationStatusFilter}
-          style={{ width: 152 }}
-          onChange={setCommunicationStatusFilter}
-          options={[
-            { label: "全部沟通", value: "all" },
-            { label: "收到约面", value: "interview_invited" },
-            { label: "已回复", value: "replied" },
-            { label: "未回复", value: "no_reply" },
-            { label: "明确拒绝", value: "rejected" },
-          ]}
-        />
-      </div>
-      <div className="job-filter-row">
-        <span className="job-filter-label">分析状态</span>
-        <Select
-          size="small"
-          value={analysisFilter}
-          style={{ width: 152 }}
-          onChange={setAnalysisFilter}
-          options={[
-            { label: "全部分析", value: "all" },
-            { label: "已分析", value: "analyzed" },
-            { label: "未分析", value: "not_analyzed" },
-            { label: `高匹配 ≥ ${highMatchScore}`, value: "high_match" },
-          ]}
-        />
-      </div>
-      {activeSecondaryFilterCount > 0 && (
-        <div className="job-filter-footer">
-          <Button
+  const filterPopoverContent = useMemo(
+    () => (
+      <div className="job-filter-popover">
+        <div className="job-filter-row">
+          <span className="job-filter-label">平台</span>
+          <Select
             size="small"
-            type="link"
-            onClick={() => {
-              setPlatformFilter("all");
-              setStageFilter("all");
-              setCommunicationStatusFilter("all");
-              setAnalysisFilter("all");
-            }}
-            style={{ padding: 0 }}
-          >
-            重置筛选
-          </Button>
+            value={platformFilter}
+            style={{ width: 152 }}
+            onChange={setPlatformFilter}
+            options={[
+              { label: "全部平台", value: "all" },
+              { label: "BOSS 直聘", value: "boss" },
+              { label: "猎聘", value: "liepin" },
+              { label: "前程无忧", value: "51job" },
+            ]}
+          />
         </div>
-      )}
-    </div>
+        <div className="job-filter-row">
+          <span className="job-filter-label">推进阶段</span>
+          <Select
+            size="small"
+            value={stageFilter}
+            style={{ width: 152 }}
+            onChange={setStageFilter}
+            options={[{ label: "全部阶段", value: "all" }, ...STAGE_OPTIONS]}
+          />
+        </div>
+        <div className="job-filter-row">
+          <span className="job-filter-label">沟通状态</span>
+          <Select
+            size="small"
+            value={communicationStatusFilter}
+            style={{ width: 152 }}
+            onChange={setCommunicationStatusFilter}
+            options={[
+              { label: "全部沟通", value: "all" },
+              { label: "收到约面", value: "interview_invited" },
+              { label: "已回复", value: "replied" },
+              { label: "未回复", value: "no_reply" },
+              { label: "明确拒绝", value: "rejected" },
+            ]}
+          />
+        </div>
+        <div className="job-filter-row">
+          <span className="job-filter-label">分析状态</span>
+          <Select
+            size="small"
+            value={analysisFilter}
+            style={{ width: 152 }}
+            onChange={setAnalysisFilter}
+            options={[
+              { label: "全部分析", value: "all" },
+              { label: "已分析", value: "analyzed" },
+              { label: "未分析", value: "not_analyzed" },
+              { label: `高匹配 ≥ ${highMatchScore}`, value: "high_match" },
+            ]}
+          />
+        </div>
+        {activeSecondaryFilterCount > 0 && (
+          <div className="job-filter-footer">
+            <Button
+              size="small"
+              type="link"
+              onClick={() => {
+                setPlatformFilter("all");
+                setStageFilter("all");
+                setCommunicationStatusFilter("all");
+                setAnalysisFilter("all");
+              }}
+              style={{ padding: 0 }}
+            >
+              重置筛选
+            </Button>
+          </div>
+        )}
+      </div>
+    ),
+    [
+      activeSecondaryFilterCount,
+      analysisFilter,
+      communicationStatusFilter,
+      highMatchScore,
+      platformFilter,
+      stageFilter,
+    ],
   );
 
   const quickPills: Array<{ key: QuickFilter; label: string; count: number; urgent?: boolean }> = [
@@ -2272,6 +2347,7 @@ const JobDataPage = ({
       style={{ display: "flex", flexDirection: "column", height: "100%", gap: 12 }}
     >
       {contextHolder}
+      {modalContextHolder}
 
       {/* ── Action-first toolbar ── */}
       <div className="job-toolbar">
@@ -2367,46 +2443,63 @@ const JobDataPage = ({
             ]}
           />
 
-          <Dropdown.Button
-            size="small"
-            type="primary"
-            loading={syncing}
-            icon={<DownOutlined />}
-            onClick={() => void handleSyncStatus(defaultSyncPlatform)}
-            menu={{
-              items: [
-                {
-                  key: "sync-boss",
-                  label: <span title="不消除手机端未读红点">同步 BOSS 状态</span>,
-                  onClick: () => void handleSyncStatus("boss"),
-                },
-                {
-                  key: "sync-liepin",
-                  label: <span title="不消除手机端未读红点">同步猎聘状态</span>,
-                  onClick: () => void handleSyncStatus("liepin"),
-                },
-                {
-                  key: "sync-all",
-                  label: <span title="不消除手机端未读红点">同步全部平台</span>,
-                  onClick: () => void handleSyncStatus(undefined),
-                },
-              ],
-            }}
-          >
-            <span
-              style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
+          <Space.Compact size="small">
+            <Button
+              size="small"
+              type="primary"
+              loading={syncing}
               title={syncTooltip}
+              onClick={() => void handleSyncStatus(defaultSyncPlatform)}
             >
-              <IconRefreshSync size={13} spinning={syncing} />
-              <span>
-                {syncing
-                  ? "同步中…"
-                  : defaultSyncPlatform === "liepin"
-                    ? "同步猎聘"
-                    : "同步状态"}
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                <IconRefreshSync size={13} spinning={syncing} />
+                <span>
+                  {syncing
+                    ? "同步中…"
+                    : defaultSyncPlatform === "liepin"
+                      ? "同步猎聘"
+                      : defaultSyncPlatform === "51job"
+                        ? "同步 51job"
+                        : "同步状态"}
+                </span>
               </span>
-            </span>
-          </Dropdown.Button>
+            </Button>
+            <Dropdown
+              trigger={["click"]}
+              menu={{
+                items: [
+                  {
+                    key: "sync-boss",
+                    label: <span title="不消除手机端未读红点">同步 BOSS 状态</span>,
+                    onClick: () => void handleSyncStatus("boss"),
+                  },
+                  {
+                    key: "sync-liepin",
+                    label: <span title="不消除手机端未读红点">同步猎聘状态</span>,
+                    onClick: () => void handleSyncStatus("liepin"),
+                  },
+                  {
+                    key: "sync-51job",
+                    label: <span title="同步前程无忧投递状态">同步 51job 状态</span>,
+                    onClick: () => void handleSyncStatus("51job"),
+                  },
+                  {
+                    key: "sync-all",
+                    label: <span title="不消除手机端未读红点">同步全部平台</span>,
+                    onClick: () => void handleSyncStatus(undefined),
+                  },
+                ],
+              }}
+            >
+              <Button
+                size="small"
+                type="primary"
+                disabled={syncing}
+                icon={<DownOutlined />}
+                aria-label="选择同步平台"
+              />
+            </Dropdown>
+          </Space.Compact>
 
           <Dropdown trigger={["click"]} menu={{ items: toolbarMoreItems }}>
             <Button
@@ -2572,15 +2665,15 @@ const JobDataPage = ({
           hideEmptyLanes={FOCUSED_FILTERS.has(quickFilter)}
           silentThreshold={silentHours}
           offerJobsCount={offerJobsCount}
-          onOpenOfferComparison={() => setOfferDrawerOpen(true)}
+          onOpenOfferComparison={handleOpenOfferComparison}
           onToggleSelect={handleToggleSelectJob}
           onResetFilters={resetAllFilters}
-          onOpenCard={(job) => openInspector(job)}
-          onOpenChat={(job) => openInspector(job, "chat")}
-          onOpenSource={(job) => void handleOpenSource(job)}
+          onOpenCard={handleOpenCard}
+          onOpenChat={handleOpenChat}
+          onOpenSource={handleOpenSourceVoid}
           onBlacklist={onBlacklistCompany ? handleBlacklist : undefined}
           onDelete={confirmDeleteJob}
-          onChangeStage={(job, nextStage) => void handleChangeStage(job, nextStage)}
+          onChangeStage={handleChangeStageVoid}
         />
       ) : (
         <div
@@ -2615,14 +2708,14 @@ const JobDataPage = ({
       )}
 
       {/* ── Unified 640px Right-Side Inspector Drawer ── */}
-      <Drawer
-        open={Boolean(inspectorJob)}
-        onClose={() => setInspectorJobId(null)}
-        width={640}
-        destroyOnHidden
-        className="job-inspector-drawer"
-        title={
-          inspectorJob ? (
+      {inspectorJob && (
+        <Drawer
+          open
+          onClose={() => setInspectorJobId(null)}
+          size={640}
+          destroyOnHidden
+          className="job-inspector-drawer"
+          title={
             <div className="inspector-header">
               <div className="inspector-header-main">
                 <div className="inspector-header-title-row">
@@ -2666,14 +2759,12 @@ const JobDataPage = ({
                 </Dropdown>
               </div>
             </div>
-          ) : null
-        }
-        styles={{
-          header: { padding: "14px 20px" },
-          body: { padding: "0 20px 20px", display: "flex", flexDirection: "column" },
-        }}
-      >
-        {inspectorJob && (
+          }
+          styles={{
+            header: { padding: "14px 20px" },
+            body: { padding: "0 20px 20px", display: "flex", flexDirection: "column" },
+          }}
+        >
           <Tabs
             className="inspector-tabs"
             activeKey={inspectorTab}
@@ -2744,26 +2835,27 @@ const JobDataPage = ({
               },
             ]}
           />
-        )}
-      </Drawer>
+        </Drawer>
+      )}
 
       {/* ── Conversion Insights Drawer ── */}
-      <ConversionInsightsDrawer
-        open={insightsOpen}
-        onClose={() => setInsightsOpen(false)}
-      />
+      {insightsOpen && (
+        <ConversionInsightsDrawer
+          open={insightsOpen}
+          onClose={handleCloseInsights}
+        />
+      )}
 
       {/* ── Cross-Job Offer Comparison Drawer ── */}
-      <OfferComparisonDrawer
-        open={offerDrawerOpen}
-        onClose={() => setOfferDrawerOpen(false)}
-        jobs={jobs}
-        analyses={analyses}
-        onInspectJob={(job) => {
-          setOfferDrawerOpen(false);
-          openInspector(job, "detail");
-        }}
-      />
+      {offerDrawerOpen && (
+        <OfferComparisonDrawer
+          open={offerDrawerOpen}
+          onClose={handleCloseOfferComparison}
+          jobs={jobs}
+          analyses={analyses}
+          onInspectJob={handleInspectOfferJob}
+        />
+      )}
     </div>
   );
 };

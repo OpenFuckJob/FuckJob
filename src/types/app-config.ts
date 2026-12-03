@@ -66,6 +66,9 @@ export interface LiepinFilterConfig {
   pub_time: string | null;
   work_year_code: string | null;
   comp_tag: string[];
+  active_filter_enabled?: boolean;
+  active_threshold?: BossRecruiterActiveThreshold;
+  exclude_headhunter_jobs?: boolean;
 }
 
 export type BossRecruiterActiveThreshold =
@@ -101,6 +104,7 @@ export interface Job51FilterConfig {
   salary: string[];
   functions: string[];
   company_size: string[];
+  issuedate?: string | null;
 }
 
 export const DEFAULT_JOB51_FILTER_CONFIG: Job51FilterConfig = {
@@ -494,6 +498,8 @@ export interface ResumeConfig {
   liepin_attachment_resume_name: string | null;
   /** BOSS 聊天中指定投递的附件简历名称；留空时按附件状态选择。 */
   boss_attachment_resume_name: string | null;
+  /** 前程无忧投递时优先选择的在线/附件简历名称；留空时使用默认简历。 */
+  job51_resume_name?: string | null;
 }
 
 /** 一套可独立执行的求职方向、简历与沟通策略。 */

@@ -14,6 +14,7 @@ use crate::{
 
 static SYNC_BOSS_RUNNING: AtomicBool = AtomicBool::new(false);
 static SYNC_LIEPIN_RUNNING: AtomicBool = AtomicBool::new(false);
+static SYNC_JOB51_RUNNING: AtomicBool = AtomicBool::new(false);
 
 struct SyncPlatformGuard(&'static AtomicBool);
 
@@ -27,7 +28,7 @@ fn try_acquire_sync_guard(platform: PlatformKind) -> Result<SyncPlatformGuard, S
     let (flag, label) = match platform {
         PlatformKind::Boss => (&SYNC_BOSS_RUNNING, "BOSS 直聘"),
         PlatformKind::Liepin => (&SYNC_LIEPIN_RUNNING, "猎聘"),
-        PlatformKind::Job51 => return Err("前程无忧暂不支持聊天状态同步".to_string()),
+        PlatformKind::Job51 => (&SYNC_JOB51_RUNNING, "前程无忧"),
     };
     if flag
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -324,18 +325,25 @@ pub struct SyncStatusSummary {
     pub synced_at: String,
 }
 
-/// 一键零点击状态同步（支持单平台或同时同步 BOSS + 猎聘，绝不点击会话卡片、保留未读红点）。
+/// 一键零点击状态同步（支持 BOSS / 猎聘 / 51job 单平台或全平台同步，绝不点击会话卡片、保留未读红点）。
 #[tauri::command]
 pub async fn sync_platform_status(
     app_handle: tauri::AppHandle,
     platform: Option<PlatformKind>,
 ) -> CommandResult<SyncStatusSummary> {
     let targets = match platform {
-        Some(PlatformKind::Job51) => {
-            return CommandResult::err("前程无忧暂不支持聊天状态同步");
-        }
         Some(target) => vec![target],
-        None => vec![PlatformKind::Boss, PlatformKind::Liepin],
+        None => {
+            let mut all = vec![PlatformKind::Boss, PlatformKind::Liepin];
+            if crate::dao::job_detail_dao::list()
+                .unwrap_or_default()
+                .iter()
+                .any(|job| job.platform.eq_ignore_ascii_case("51job"))
+            {
+                all.push(PlatformKind::Job51);
+            }
+            all
+        }
     };
 
     let mut guards = Vec::with_capacity(targets.len());
@@ -427,9 +435,10 @@ pub async fn sync_platform_status(
                             .await;
                             match sync_result {
                                 Ok(res) => {
+                                    let updated_count = res.jobs_updated + res.jobs_inserted;
                                     summary.platforms.push("liepin".to_string());
                                     summary.scanned += res.scanned;
-                                    summary.updated += res.jobs_updated;
+                                    summary.updated += updated_count;
                                     summary.unread_total =
                                         summary.unread_total.saturating_add(res.unread_total);
                                     summary.interview_detected += res.interview_detected;
@@ -439,7 +448,7 @@ pub async fn sync_platform_status(
                                         prev_meta.last_unread_total,
                                         res.unread_total,
                                         res.interview_detected,
-                                        res.jobs_updated,
+                                        updated_count,
                                     );
                                 }
                                 Err(err) => {
@@ -459,7 +468,50 @@ pub async fn sync_platform_status(
                                 }
                             }
                         }
-                        PlatformKind::Job51 => {}
+                        PlatformKind::Job51 => {
+                            let prev_meta = crate::dao::sync_state_dao::get_platform_meta("51job");
+                            let sync_result = crate::browser::with_task_browser(|_, main_tab| {
+                                Box::pin(async move {
+                                    crate::rpa::job51::sync_delivery_status_on_page(main_tab).await
+                                })
+                            })
+                            .await;
+                            match sync_result {
+                                Ok(res) => {
+                                    summary.platforms.push("51job".to_string());
+                                    summary.scanned += res.scanned;
+                                    summary.updated += res.jobs_updated;
+                                    summary.unread_total =
+                                        summary.unread_total.saturating_add(res.unread_total);
+                                    summary.interview_detected += res.interview_detected;
+
+                                    notify_sync_highlights(
+                                        "前程无忧",
+                                        prev_meta.last_unread_total,
+                                        res.unread_total,
+                                        res.interview_detected,
+                                        res.jobs_updated,
+                                    );
+                                }
+                                Err(err) => {
+                                    let err_text = err.to_string();
+                                    let mut meta =
+                                        crate::dao::sync_state_dao::get_platform_meta("51job");
+                                    meta.last_error = Some(err_text.clone());
+                                    let _ = crate::dao::sync_state_dao::save_platform_meta(meta);
+                                    if run_flow::is_fatal_risk_or_auth_error(&err_text) {
+                                        crate::notification::notify_current(
+                                            crate::notification::NotificationEvent::RiskAlert,
+                                            "前程无忧状态同步检测到风控/登录异常",
+                                            err_text.clone(),
+                                        );
+                                    }
+                                    summary
+                                        .warnings
+                                        .push(format!("前程无忧同步未完成：{err_text}"));
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -549,14 +601,13 @@ mod tests {
     }
 
     #[test]
-    fn sync_guard_rejects_job51_and_unknown_platform_string_fails_parse() {
+    fn sync_guard_supports_job51_single_flight_and_unknown_platform_string_fails_parse() {
         let _lock = SYNC_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        // T2-CF07-03
-        let err = match try_acquire_sync_guard(PlatformKind::Job51) {
-            Ok(_) => panic!("51job sync guard must reject"),
-            Err(err) => err,
-        };
-        assert_eq!(err, "前程无忧暂不支持聊天状态同步");
+        let job51_guard =
+            try_acquire_sync_guard(PlatformKind::Job51).expect("51job sync guard must acquire");
+        assert!(try_acquire_sync_guard(PlatformKind::Job51).is_err());
+        drop(job51_guard);
+        assert!(try_acquire_sync_guard(PlatformKind::Job51).is_ok());
 
         // T2-CF12-01
         assert!(serde_json::from_str::<PlatformKind>("\"unknown\"").is_err());

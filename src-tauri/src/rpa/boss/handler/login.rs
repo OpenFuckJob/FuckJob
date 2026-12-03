@@ -7,7 +7,7 @@ use serde_json::Value;
 
 // 获取登录二维码
 pub async fn login() -> Result<String, anyhow::Error> {
-    browser::with_browser(|page| {
+    browser::with_new_tab(|page| {
         Box::pin(async move {
             page.get(BOSS_LOGIN_PAGE_URL)?;
             page.wait(".btn-sign-switch", Duration::from_secs(10))?;
@@ -17,13 +17,16 @@ pub async fn login() -> Result<String, anyhow::Error> {
                 sleep_random_ms(500, 1000);
             }
 
-            qr_base64(page)
+            let encoded = qr_base64(page)?;
+            // 保留二维码登录页供用户扫码完成认证，不随任务标签关闭。
+            let _ = browser::retain_task_tab(page);
+            Ok(encoded)
         })
     })
     .await
 }
 
-fn qr_base64(page: &rust_drission::ChromiumPage) -> Result<String, anyhow::Error> {
+fn qr_base64(page: &rust_drission::Page) -> Result<String, anyhow::Error> {
     let img = page
         .ele(".qr-img-box img")?
         .ok_or_else(|| anyhow!("未找到二维码图片元素"))?;

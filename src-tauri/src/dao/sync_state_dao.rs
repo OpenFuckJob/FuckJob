@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -6,6 +6,8 @@ use std::sync::{Mutex, OnceLock};
 use anyhow::{Context, Result};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
+
+const MAX_NOTIFIED_INTERVIEWS: usize = 200;
 
 /// 单个平台的同步元数据（上次同步时间 + 增量水位线）。
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -61,6 +63,12 @@ pub struct SyncStateFile {
     pub platforms: HashMap<String, PlatformSyncMeta>,
     #[serde(default)]
     pub signals: HashMap<String, SyncedJobSignal>,
+    /// 已发送过面试前提醒的去重键（按写入顺序保留最新 200 条，重启后不重复提醒）。
+    #[serde(default)]
+    pub notified_interviews: Vec<String>,
+    /// 最近一次自动推送晚间求职日报的本地日期（YYYY-MM-DD）。
+    #[serde(default)]
+    pub last_digest_date: Option<String>,
 }
 
 struct SyncStateStore {
@@ -218,6 +226,26 @@ pub fn merge_state(incoming: SyncStateFile) -> Result<usize> {
             count += 1;
         }
 
+        for key in incoming.notified_interviews {
+            if record_notified_interview_in(&mut guard, &key) {
+                count += 1;
+            }
+        }
+        if let Some(date) = incoming
+            .last_digest_date
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let should_update_date = guard
+                .last_digest_date
+                .as_deref()
+                .is_none_or(|existing| date > existing);
+            if should_update_date && record_daily_digest_sent_in(&mut guard, date) {
+                count += 1;
+            }
+        }
+
         if count > 0 {
             persist_locked(&store.path, &guard)?;
         }
@@ -241,7 +269,15 @@ pub fn remove_signals(job_ids: &[String]) -> Result<usize> {
         let mut guard = store.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut count = 0usize;
         for id in job_ids {
-            if guard.signals.remove(id).is_some() {
+            if let Some(removed_sig) = guard.signals.remove(id) {
+                if removed_sig.unread_count > 0 {
+                    decrement_platform_unread_in(
+                        &mut guard,
+                        &removed_sig.platform,
+                        id,
+                        removed_sig.unread_count,
+                    );
+                }
                 count += 1;
             }
         }
@@ -491,7 +527,63 @@ pub fn upsert_signals(items: Vec<SyncedJobSignal>) -> Result<usize> {
     Ok(changed)
 }
 
-/// 当某个岗位已经被点开处理未读后，清零本地记录的未读角标。
+fn canonical_platform_key(raw: &str, fallback_job_id: Option<&str>) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if !trimmed.is_empty() {
+        return trimmed;
+    }
+    if let Some(job_id) = fallback_job_id {
+        if let Some((prefix, _)) = job_id.split_once(':') {
+            let platform = prefix.trim().to_ascii_lowercase();
+            if !platform.is_empty() {
+                return platform;
+            }
+        }
+    }
+    "default".to_string()
+}
+
+fn decrement_platform_unread_in(
+    state: &mut SyncStateFile,
+    platform: &str,
+    job_id: &str,
+    cleared: u32,
+) {
+    if cleared == 0 {
+        return;
+    }
+    let target_key = canonical_platform_key(platform, Some(job_id));
+    for (plat_key, meta) in state.platforms.iter_mut() {
+        let raw = if meta.platform.trim().is_empty() {
+            plat_key.as_str()
+        } else {
+            meta.platform.as_str()
+        };
+        if canonical_platform_key(raw, None) == target_key {
+            meta.last_unread_total = meta.last_unread_total.saturating_sub(cleared);
+        }
+    }
+}
+
+pub(crate) fn clear_unread_for_job_in(state: &mut SyncStateFile, job_id: &str) -> bool {
+    let cleared = match state.signals.get_mut(job_id) {
+        Some(signal) if signal.unread_count > 0 => {
+            let prev = signal.unread_count;
+            let platform = signal.platform.clone();
+            signal.unread_count = 0;
+            Some((platform, prev))
+        }
+        _ => None,
+    };
+    if let Some((platform, prev)) = cleared {
+        decrement_platform_unread_in(state, &platform, job_id, prev);
+        true
+    } else {
+        false
+    }
+}
+
+/// 当某个岗位已经被点开处理未读后，清零本地记录的未读角标，并同步扣减平台级未读总数。
 pub fn clear_unread_for_job(job_id: &str) {
     let Some(store) = STORE.get() else {
         return;
@@ -499,14 +591,9 @@ pub fn clear_unread_for_job(job_id: &str) {
     let changed = {
         let _permit = crate::storage::read_lock();
         let mut guard = store.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(signal) = guard.signals.get_mut(job_id) {
-            if signal.unread_count > 0 {
-                signal.unread_count = 0;
-                let _ = persist_locked(&store.path, &guard);
-                true
-            } else {
-                false
-            }
+        if clear_unread_for_job_in(&mut guard, job_id) {
+            let _ = persist_locked(&store.path, &guard);
+            true
         } else {
             false
         }
@@ -514,6 +601,139 @@ pub fn clear_unread_for_job(job_id: &str) {
     if changed {
         super::notify_job_data_changed();
     }
+}
+
+pub(crate) fn total_unread_count_from(state: &SyncStateFile) -> usize {
+    let mut signal_totals: HashMap<String, usize> = HashMap::new();
+    for (job_id, sig) in &state.signals {
+        let key = canonical_platform_key(&sig.platform, Some(job_id));
+        *signal_totals.entry(key).or_insert(0) += sig.unread_count as usize;
+    }
+
+    let mut platform_totals: HashMap<String, usize> = HashMap::new();
+    for (plat_key, meta) in &state.platforms {
+        let raw = if meta.platform.trim().is_empty() {
+            plat_key.as_str()
+        } else {
+            meta.platform.as_str()
+        };
+        let key = canonical_platform_key(raw, None);
+        let entry = platform_totals.entry(key).or_insert(0);
+        *entry = (*entry).max(meta.last_unread_total as usize);
+    }
+
+    let mut all_platforms: HashSet<&str> = HashSet::new();
+    all_platforms.extend(signal_totals.keys().map(String::as_str));
+    all_platforms.extend(platform_totals.keys().map(String::as_str));
+
+    all_platforms.into_iter().fold(0usize, |acc, plat| {
+        let sig_count = signal_totals.get(plat).copied().unwrap_or(0);
+        let meta_count = platform_totals.get(plat).copied().unwrap_or(0);
+        acc.saturating_add(sig_count.max(meta_count))
+    })
+}
+
+/// 跨平台未读会话总数的唯一权威口径（供系统托盘与晚间求职日报共享，避免清除未读或未匹配会话时口径分叉）。
+pub fn total_unread_count() -> usize {
+    let Some(store) = STORE.get() else {
+        return 0;
+    };
+    let guard = store.state.lock().unwrap_or_else(|e| e.into_inner());
+    total_unread_count_from(&guard)
+}
+
+pub(crate) fn load_reminder_watermarks_from(
+    state: &SyncStateFile,
+) -> (HashSet<String>, Option<String>) {
+    let notified = state
+        .notified_interviews
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    let last_digest_date = state
+        .last_digest_date
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    (notified, last_digest_date)
+}
+
+/// 读取已持久化的面试提醒去重键集合与最近一次自动日报推送日期。
+pub fn load_reminder_watermarks() -> (HashSet<String>, Option<String>) {
+    let Some(store) = STORE.get() else {
+        return (HashSet::new(), None);
+    };
+    let guard = store.state.lock().unwrap_or_else(|e| e.into_inner());
+    load_reminder_watermarks_from(&guard)
+}
+
+pub(crate) fn record_notified_interview_in(state: &mut SyncStateFile, key: &str) -> bool {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if state.notified_interviews.iter().any(|existing| existing == trimmed) {
+        return false;
+    }
+    state.notified_interviews.push(trimmed.to_string());
+    if state.notified_interviews.len() > MAX_NOTIFIED_INTERVIEWS {
+        let excess = state.notified_interviews.len() - MAX_NOTIFIED_INTERVIEWS;
+        state.notified_interviews.drain(0..excess);
+    }
+    true
+}
+
+fn record_notified_interview_in_store(store: &SyncStateStore, key: &str) -> Result<bool> {
+    let _permit = crate::storage::read_lock();
+    let mut guard = store.state.lock().unwrap_or_else(|e| e.into_inner());
+    if record_notified_interview_in(&mut guard, key) {
+        persist_locked(&store.path, &guard)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+/// 持久化一条已发送的面试提醒去重键（保留最新 200 条）。
+pub fn record_notified_interview(key: &str) {
+    let Some(store) = STORE.get() else {
+        return;
+    };
+    let _ = record_notified_interview_in_store(store, key);
+}
+
+pub(crate) fn record_daily_digest_sent_in(state: &mut SyncStateFile, date: &str) -> bool {
+    let trimmed = date.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if state.last_digest_date.as_deref() == Some(trimmed) {
+        return false;
+    }
+    state.last_digest_date = Some(trimmed.to_string());
+    true
+}
+
+fn record_daily_digest_sent_in_store(store: &SyncStateStore, date: &str) -> Result<bool> {
+    let _permit = crate::storage::read_lock();
+    let mut guard = store.state.lock().unwrap_or_else(|e| e.into_inner());
+    if record_daily_digest_sent_in(&mut guard, date) {
+        persist_locked(&store.path, &guard)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+/// 持久化最近一次自动推送晚间求职日报的本地日期（YYYY-MM-DD）。
+pub fn record_daily_digest_sent(date: &str) {
+    let Some(store) = STORE.get() else {
+        return;
+    };
+    let _ = record_daily_digest_sent_in_store(store, date);
 }
 
 pub(crate) fn merge_signal(
@@ -874,5 +1094,119 @@ mod tests {
 
         // Blank platform rejected by public entrypoint
         assert!(clear_guard_state("   ").is_err());
+    }
+
+    #[test]
+    fn reminder_watermarks_persist_across_reload_bound_to_200_and_deserialize_legacy() {
+        // Legacy sync_state.json lacking watermark fields deserializes cleanly
+        let legacy: SyncStateFile = serde_json::from_str(r#"{"platforms":{},"signals":{}}"#).unwrap();
+        assert!(legacy.notified_interviews.is_empty());
+        assert_eq!(legacy.last_digest_date, None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = target_path(dir.path());
+        let store = SyncStateStore {
+            path: path.clone(),
+            state: Mutex::new(SyncStateFile::default()),
+        };
+
+        // Insert 205 distinct keys: oldest 5 must be evicted, newest 200 kept
+        for idx in 0..205usize {
+            assert!(record_notified_interview_in_store(&store, &format!("job-{idx}|2026-12-03 10:00")).unwrap());
+        }
+        // Duplicate key is a no-op
+        assert!(!record_notified_interview_in_store(&store, "job-204|2026-12-03 10:00").unwrap());
+        // Blank key ignored
+        assert!(!record_notified_interview_in_store(&store, "   ").unwrap());
+
+        assert!(record_daily_digest_sent_in_store(&store, "2026-12-03").unwrap());
+        assert!(!record_daily_digest_sent_in_store(&store, "2026-12-03").unwrap());
+        assert!(!record_daily_digest_sent_in_store(&store, "  ").unwrap());
+
+        // Simulate app restart by reloading from disk
+        let (_, reloaded) = load_or_migrate_state(dir.path());
+        assert_eq!(reloaded.notified_interviews.len(), MAX_NOTIFIED_INTERVIEWS);
+        assert_eq!(reloaded.notified_interviews.first().map(String::as_str), Some("job-5|2026-12-03 10:00"));
+        assert_eq!(reloaded.notified_interviews.last().map(String::as_str), Some("job-204|2026-12-03 10:00"));
+
+        let (keys, digest_date) = load_reminder_watermarks_from(&reloaded);
+        assert_eq!(keys.len(), MAX_NOTIFIED_INTERVIEWS);
+        assert!(!keys.contains("job-0|2026-12-03 10:00"));
+        assert!(!keys.contains("job-4|2026-12-03 10:00"));
+        assert!(keys.contains("job-5|2026-12-03 10:00"));
+        assert!(keys.contains("job-204|2026-12-03 10:00"));
+        assert_eq!(digest_date.as_deref(), Some("2026-12-03"));
+    }
+
+    #[test]
+    fn total_unread_count_unifies_signals_unmatched_chats_and_clear_unread() {
+        let mut state = SyncStateFile::default();
+        // BOSS: 2 matched jobs (1 + 2 = 3) + 0 unmatched -> last_unread_total = 3
+        state.platforms.insert(
+            "boss".into(),
+            PlatformSyncMeta {
+                platform: "boss".into(),
+                last_unread_total: 3,
+                ..Default::default()
+            },
+        );
+        state.signals.insert(
+            "boss:1".into(),
+            SyncedJobSignal {
+                job_id: "boss:1".into(),
+                platform: "boss".into(),
+                unread_count: 1,
+                ..Default::default()
+            },
+        );
+        state.signals.insert(
+            "boss:2".into(),
+            SyncedJobSignal {
+                job_id: "boss:2".into(),
+                platform: "boss".into(),
+                unread_count: 2,
+                ..Default::default()
+            },
+        );
+        // Liepin: 1 matched job (unread=1) + 1 unmatched chat (unread=2) -> last_unread_total = 3
+        state.platforms.insert(
+            "liepin".into(),
+            PlatformSyncMeta {
+                platform: "liepin".into(),
+                last_unread_total: 3,
+                ..Default::default()
+            },
+        );
+        state.signals.insert(
+            "liepin:1".into(),
+            SyncedJobSignal {
+                job_id: "liepin:1".into(),
+                platform: "liepin".into(),
+                unread_count: 1,
+                ..Default::default()
+            },
+        );
+
+        // Total = boss(3) + liepin(3 including unmatched 2) = 6
+        assert_eq!(total_unread_count_from(&state), 6);
+
+        // Clearing boss:1 drops total by 1 immediately (no stale last_unread_total divergence)
+        assert!(clear_unread_for_job_in(&mut state, "boss:1"));
+        assert_eq!(state.platforms.get("boss").unwrap().last_unread_total, 2);
+        assert_eq!(total_unread_count_from(&state), 5);
+
+        // Clearing boss:2 drops boss to 0; total is liepin(3)
+        assert!(clear_unread_for_job_in(&mut state, "boss:2"));
+        assert_eq!(state.platforms.get("boss").unwrap().last_unread_total, 0);
+        assert_eq!(total_unread_count_from(&state), 3);
+
+        // Clearing liepin:1 drops liepin from 3 -> 2 (preserving the 2 unmatched unread messages)
+        assert!(clear_unread_for_job_in(&mut state, "liepin:1"));
+        assert_eq!(state.platforms.get("liepin").unwrap().last_unread_total, 2);
+        assert_eq!(total_unread_count_from(&state), 2);
+
+        // Clearing already-cleared job is a no-op
+        assert!(!clear_unread_for_job_in(&mut state, "liepin:1"));
+        assert_eq!(total_unread_count_from(&state), 2);
     }
 }

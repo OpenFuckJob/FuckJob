@@ -4,7 +4,8 @@
 //! 触发点只负责登记，真正的调用放到后台串行执行。分析失败只写运行日志，不影响求职任务本身——
 //! 岗位有没有分析报告，和这个岗位该不该打招呼、该不该回复是两件事。
 
-use crate::config::{AnalysisTrigger, AppRuntimeConfig};
+use crate::config::{AnalysisTrigger, AppRuntimeConfig, ModelPricingRule};
+use crate::dao::llm_usage_dao::{self, LlmUsageSummary};
 use crate::dao::model::{InterviewJobAnalysis, JobDetail};
 use crate::dao::{analysis_dao, job_detail_dao};
 use crate::logger;
@@ -66,9 +67,60 @@ fn strategy_allows(trigger: AnalysisTrigger, config: &AppRuntimeConfig) -> bool 
     true
 }
 
+const DAILY_BUDGET_PAUSE_WARNING: &str = "今日 AI 费用已达预算上限，已暂停后台自动分析";
+
 /// 仅当解析无错误且存在实质评估摘要时才视为已完成分析（排除仅含面试准备包的空壳记录）。
 fn is_analysis_complete(analysis: &InterviewJobAnalysis) -> bool {
     analysis.parse_error.is_none() && !analysis.fit_summary.trim().is_empty()
+}
+
+fn is_daily_budget_exceeded_with<F>(config: &AppRuntimeConfig, summarize_usage: F) -> bool
+where
+    F: FnOnce(f64, &[ModelPricingRule]) -> LlmUsageSummary,
+{
+    let Some(llm) = config.llm_config.as_ref() else {
+        return false;
+    };
+    let Some(budget) = llm
+        .daily_budget_cny
+        .filter(|limit| limit.is_finite() && *limit > 0.0)
+    else {
+        return false;
+    };
+    summarize_usage(budget, &llm.model_pricing).budget_exceeded
+}
+
+fn is_daily_budget_exceeded(config: &AppRuntimeConfig) -> bool {
+    is_daily_budget_exceeded_with(config, |budget, pricing| {
+        llm_usage_dao::summarize(1, Some(budget), pricing)
+    })
+}
+
+fn should_analyze_with_budget<F, B>(
+    job_id: &str,
+    trigger: AnalysisTrigger,
+    config: &AppRuntimeConfig,
+    lookup_existing: F,
+    budget_exceeded: B,
+) -> bool
+where
+    F: FnOnce(&str) -> anyhow::Result<Option<InterviewJobAnalysis>>,
+    B: FnOnce(&AppRuntimeConfig) -> bool,
+{
+    if !strategy_allows(trigger, config) {
+        return false;
+    }
+    // 解析失败或仅有准备包空壳的旧记录不算数，没有完整分析内容时值得再跑一次
+    if config.analysis_config.skip_analyzed
+        && matches!(lookup_existing(job_id), Ok(Some(existing)) if is_analysis_complete(&existing))
+    {
+        return false;
+    }
+    if budget_exceeded(config) {
+        let _ = logger::warning(DAILY_BUDGET_PAUSE_WARNING);
+        return false;
+    }
+    true
 }
 
 fn should_analyze_with<F>(
@@ -80,16 +132,13 @@ fn should_analyze_with<F>(
 where
     F: FnOnce(&str) -> anyhow::Result<Option<InterviewJobAnalysis>>,
 {
-    if !strategy_allows(trigger, config) {
-        return false;
-    }
-    // 解析失败或仅有准备包空壳的旧记录不算数，没有完整分析内容时值得再跑一次
-    if config.analysis_config.skip_analyzed
-        && matches!(lookup_existing(job_id), Ok(Some(existing)) if is_analysis_complete(&existing))
-    {
-        return false;
-    }
-    true
+    should_analyze_with_budget(
+        job_id,
+        trigger,
+        config,
+        lookup_existing,
+        is_daily_budget_exceeded,
+    )
 }
 
 /// 判断这次触发是否该真的去分析。同步、便宜，放在主流程里执行。
@@ -97,17 +146,25 @@ fn should_analyze(job_id: &str, trigger: AnalysisTrigger, config: &AppRuntimeCon
     should_analyze_with(job_id, trigger, config, analysis_dao::get_by_job_id)
 }
 
-fn schedule_with<F>(
+fn schedule_with_budget<F, B>(
     job_id: &str,
     job_title: &str,
     trigger: AnalysisTrigger,
     config: &AppRuntimeConfig,
+    budget_exceeded: B,
     task_factory: impl FnOnce() -> F,
 ) -> bool
 where
     F: std::future::Future<Output = ()> + Send + 'static,
+    B: FnOnce(&AppRuntimeConfig) -> bool,
 {
-    if !should_analyze(job_id, trigger, config) {
+    if !should_analyze_with_budget(
+        job_id,
+        trigger,
+        config,
+        analysis_dao::get_by_job_id,
+        budget_exceeded,
+    ) {
         return false;
     }
 
@@ -129,6 +186,26 @@ where
         task.await;
     });
     true
+}
+
+fn schedule_with<F>(
+    job_id: &str,
+    job_title: &str,
+    trigger: AnalysisTrigger,
+    config: &AppRuntimeConfig,
+    task_factory: impl FnOnce() -> F,
+) -> bool
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    schedule_with_budget(
+        job_id,
+        job_title,
+        trigger,
+        config,
+        is_daily_budget_exceeded,
+        task_factory,
+    )
 }
 
 /// 在某个时机登记一次自动分析，立即返回。
@@ -159,6 +236,11 @@ pub fn schedule_by_id(job_id: &str, trigger: AnalysisTrigger, config: &AppRuntim
 }
 
 async fn run_once(job: &JobDetail, config: &AppRuntimeConfig) {
+    if is_daily_budget_exceeded(config) {
+        let _ = logger::warning(DAILY_BUDGET_PAUSE_WARNING);
+        return;
+    }
+
     let title = job.title.clone();
 
     match crate::command::job::analyze_job(job, config).await {
@@ -432,5 +514,81 @@ mod tests {
             &config,
             |id| store.get_by_id(id),
         ));
+    }
+
+    #[test]
+    fn daily_budget_exceeded_suppresses_auto_analysis_while_under_budget_allows_it() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_task_counter();
+
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        // Using custom pricing: 10 CNY per 1M prompt tokens -> 100_000 prompt tokens = 1.0 CNY
+        let pricing = vec![ModelPricingRule {
+            model_pattern: "deepseek-chat".to_string(),
+            input_per_million_cny: 10.0,
+            output_per_million_cny: 10.0,
+        }];
+        let records = vec![llm_usage_dao::LlmUsageRecord {
+            id: llm_usage_dao::LlmUsageRecord::build_id(
+                "2026-12-02",
+                "job_analysis",
+                "deepseek",
+                "deepseek-chat",
+            ),
+            date: "2026-12-02".to_string(),
+            task_kind: "job_analysis".to_string(),
+            provider: "deepseek".to_string(),
+            model: "deepseek-chat".to_string(),
+            calls: 5,
+            prompt_tokens: 100_000,
+            completion_tokens: 0,
+            estimated_calls: 0,
+        }];
+
+        let mut config = config_with(AnalysisTrigger::GreetSent, true);
+        config.llm_config.as_mut().unwrap().model_pricing = pricing;
+
+        // Budget = 0.8 CNY < today cost 1.0 CNY -> budget exceeded -> suppressed
+        config.llm_config.as_mut().unwrap().daily_budget_cny = Some(0.8);
+        let check_budget = |cfg: &AppRuntimeConfig| {
+            is_daily_budget_exceeded_with(cfg, |budget, rules| {
+                llm_usage_dao::summarize_records(&records, today, 1, Some(budget), rules)
+            })
+        };
+        assert!(check_budget(&config));
+        assert!(!schedule_with_budget(
+            "boss:over-budget",
+            "Rust 工程师",
+            AnalysisTrigger::GreetSent,
+            &config,
+            check_budget,
+            || async {},
+        ));
+        assert_eq!(analyzed_in_task(), 0);
+
+        // Budget = 2.0 CNY > today cost 1.0 CNY -> under budget -> allowed and executed
+        config.llm_config.as_mut().unwrap().daily_budget_cny = Some(2.0);
+        assert!(!check_budget(&config));
+        let (tx, rx) = mpsc::channel();
+        assert!(schedule_with_budget(
+            "boss:under-budget",
+            "Rust 工程师",
+            AnalysisTrigger::GreetSent,
+            &config,
+            check_budget,
+            move || async move {
+                let _ = tx.send("ran");
+            },
+        ));
+        assert_eq!(analyzed_in_task(), 1);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "ran");
+
+        // No budget (None) or non-positive (Some(0.0)) -> never suppressed
+        config.llm_config.as_mut().unwrap().daily_budget_cny = None;
+        assert!(!check_budget(&config));
+        config.llm_config.as_mut().unwrap().daily_budget_cny = Some(0.0);
+        assert!(!check_budget(&config));
+
+        reset_task_counter();
     }
 }

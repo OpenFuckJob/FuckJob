@@ -38,7 +38,7 @@ jobs:
 
       # 拉取代码
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
 
       # 构建 GitHub Pages 静态目录
@@ -64,12 +64,12 @@ jobs:
 
       # 配置 GitHub Pages
       - name: Setup Pages
-        uses: actions/configure-pages@v5
+        uses: actions/configure-pages@v6
 
 
       # 上传 Pages 文件
       - name: Upload artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5
         with:
           path: dist
 
@@ -77,4 +77,4 @@ jobs:
       # 部署
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5

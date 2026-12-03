@@ -174,7 +174,7 @@ export function DataManagementPanel({
   };
 
   return (
-    <Space direction="vertical" size="large" style={{ width: "100%" }}>
+    <Space orientation="vertical" size="large" style={{ width: "100%" }}>
       {messageContextHolder}
       <Card
         title={
@@ -184,10 +184,10 @@ export function DataManagementPanel({
           </Space>
         }
       >
-        <Space direction="vertical" size="middle" style={{ width: "100%" }}>
+        <Space orientation="vertical" size="middle" style={{ width: "100%" }}>
           <div>
             <Title level={5}>数据导出</Title>
-            <Space direction="vertical" style={{ marginBottom: 12 }}>
+            <Space orientation="vertical" style={{ marginBottom: 12 }}>
               <Checkbox
                 checked={includeConfig}
                 onChange={(e) => setIncludeConfig(e.target.checked)}
@@ -238,7 +238,7 @@ export function DataManagementPanel({
         width={560}
       >
         {previewManifest && (
-          <Space direction="vertical" size="middle" style={{ width: "100%" }}>
+          <Space orientation="vertical" size="middle" style={{ width: "100%" }}>
             <Alert
               title="备份文件已解析"
               description={`${previewManifest.exported_at} · OfferFlow v${previewManifest.app_version}`}
@@ -275,7 +275,7 @@ export function DataManagementPanel({
                 value={importStrategy}
                 onChange={(e) => setImportStrategy(e.target.value)}
               >
-                <Space direction="vertical" style={{ width: "100%" }}>
+                <Space orientation="vertical" style={{ width: "100%" }}>
                   <Radio value="merge">
                     <Text strong>智能合并</Text>
                     <div style={{ color: "var(--of-text-secondary)", paddingLeft: 24 }}>

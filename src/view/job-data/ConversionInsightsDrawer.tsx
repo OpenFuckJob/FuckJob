@@ -117,7 +117,7 @@ export default function ConversionInsightsDrawer({
   return (
     <Drawer
       title="转化复盘"
-      width={560}
+      size={560}
       open={open}
       onClose={onClose}
       extra={

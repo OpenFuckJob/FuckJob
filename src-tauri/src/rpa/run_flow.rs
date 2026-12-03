@@ -10,7 +10,9 @@ use rust_drission::{ChromiumPage, Page};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    boss, humanize, liepin, job51, polling,
+    boss,
+    common::LoginPreflightVerdict,
+    humanize, job51, liepin, polling,
     schedule::{self, PeriodicPlan, PeriodicState, RoundBudget},
 };
 use crate::{config::AppRuntimeConfig, logger};
@@ -356,9 +358,18 @@ pub fn inspect_readiness(
     });
 
     if platform == PlatformKind::Job51 {
-        items.push(ReadinessItem { key: "platform_mode".into(), label: "平台功能".into(),
-            level: if needs_job_filter { ReadinessLevel::Ready } else { ReadinessLevel::Blocked },
-            message: "51job 支持单轮和周期投递，不支持聊天".into(), config_group: None });
+        let mode_supported = needs_job_filter || mode == FlowMode::SyncChatHistory;
+        items.push(ReadinessItem {
+            key: "platform_mode".into(),
+            label: "平台功能".into(),
+            level: if mode_supported {
+                ReadinessLevel::Ready
+            } else {
+                ReadinessLevel::Blocked
+            },
+            message: "51job 支持单轮/周期投递与投递状态同步，不支持聊天".into(),
+            config_group: None,
+        });
         if needs_job_filter && !resume_ready {
             if let Some(item) = items.iter_mut().find(|item| item.key == "resume") {
                 item.level = ReadinessLevel::Blocked;
@@ -565,7 +576,7 @@ pub async fn execute_rpa_flow_with_rotation(
                     liepin::handler::sync_chat_status().await?;
                 }
                 PlatformKind::Job51 => {
-                    return Err(anyhow::anyhow!("前程无忧暂不支持聊天状态同步"));
+                    job51::sync_delivery_status().await?;
                 }
             }
             Ok(())
@@ -611,7 +622,7 @@ pub async fn execute_rpa_flow_with_browser(
                     liepin::handler::sync_chat_status_on_page(main_tab).await?;
                 }
                 PlatformKind::Job51 => {
-                    return Err(anyhow::anyhow!("前程无忧暂不支持聊天状态同步"));
+                    job51::sync_delivery_status_on_page(main_tab).await?;
                 }
             }
             Ok(())
@@ -799,6 +810,46 @@ async fn execute_reply_unread(
     .await
 }
 
+fn platform_display_name(platform: PlatformKind) -> &'static str {
+    match platform {
+        PlatformKind::Boss => "BOSS 直聘",
+        PlatformKind::Liepin => "猎聘",
+        PlatformKind::Job51 => "前程无忧",
+    }
+}
+
+fn evaluate_login_preflight(
+    platform: PlatformKind,
+    verdict: LoginPreflightVerdict,
+) -> Result<(), anyhow::Error> {
+    let label = platform_display_name(platform);
+    match verdict {
+        LoginPreflightVerdict::LoggedIn => Ok(()),
+        LoginPreflightVerdict::LoggedOut(reason) => Err(anyhow::anyhow!(
+            "{label} 登录态已失效，已跳过本轮搜索与筛选（{reason}），请重新登录后恢复任务"
+        )),
+        LoginPreflightVerdict::Unknown(reason) => {
+            let _ = logger::warning(format!(
+                "{label} 登录预检未获得明确结论（{reason}），继续进入岗位扫描"
+            ));
+            Ok(())
+        }
+    }
+}
+
+async fn preflight_login_on_page(
+    main_tab: &Page,
+    platform: PlatformKind,
+) -> Result<(), anyhow::Error> {
+    crate::task::set_current_task_phase("检查登录状态");
+    let verdict = match platform {
+        PlatformKind::Boss => boss::handler::preflight_login_on_page(main_tab)?,
+        PlatformKind::Liepin => liepin::handler::preflight_login_on_page(main_tab)?,
+        PlatformKind::Job51 => job51::preflight_login_on_page(main_tab).await?,
+    };
+    evaluate_login_preflight(platform, verdict)
+}
+
 async fn execute_job_hunting_on_page(
     connection: &ChromiumPage,
     main_tab: &Page,
@@ -806,6 +857,10 @@ async fn execute_job_hunting_on_page(
     config: &AppRuntimeConfig,
     budget: RoundBudget,
 ) -> Result<(), anyhow::Error> {
+    preflight_login_on_page(main_tab, platform).await?;
+    if is_job_task_stop_requested() {
+        return Ok(());
+    }
     match platform {
         PlatformKind::Boss => {
             boss::handler::position_say_hello_on_page(connection, main_tab, config, budget).await
@@ -1081,7 +1136,15 @@ impl PeriodicTarget {
                 })
                 .await
             }
-            _ => Ok(()),
+            Self::NewTab(PlatformKind::Job51) => {
+                crate::browser::with_task_browser(|_, main_tab| {
+                    Box::pin(async move {
+                        job51::sync_delivery_status_on_page(main_tab).await?;
+                        Ok(())
+                    })
+                })
+                .await
+            }
         }
     }
 }
@@ -2114,5 +2177,53 @@ mod tests {
         cancelled.store(true, Ordering::SeqCst);
         let far_future = Local::now() + chrono::Duration::seconds(120);
         assert!(!rt.block_on(sleep_until_interruptible(far_future)));
+    }
+
+    #[test]
+    fn login_preflight_logged_out_triggers_auth_pause_while_unknown_allows_proceeding() {
+        for platform in [PlatformKind::Boss, PlatformKind::Liepin, PlatformKind::Job51] {
+            assert!(evaluate_login_preflight(platform, LoginPreflightVerdict::LoggedIn).is_ok());
+            assert!(evaluate_login_preflight(
+                platform,
+                LoginPreflightVerdict::Unknown("network timeout".to_string())
+            )
+            .is_ok());
+
+            let err = evaluate_login_preflight(
+                platform,
+                LoginPreflightVerdict::LoggedOut("HTTP 401".to_string()),
+            )
+            .unwrap_err();
+            let err_text = err.to_string();
+            assert!(
+                is_auth_expired_error(&err_text),
+                "{platform:?} preflight logout must match is_auth_expired_error: {err_text}"
+            );
+            assert_eq!(
+                classify_single_round_error(&err_text),
+                SingleRoundErrorAction::AuthExpired
+            );
+        }
+    }
+
+    #[test]
+    fn job51_readiness_allows_delivery_status_sync_but_blocks_chat_modes() {
+        let mut config = default_app_config();
+        config.browser_config.user_data_dir = "/tmp/test-profile".to_string();
+        config.browser_config.chrome_exe_path = Some("/bin/sh".to_string());
+
+        let sync_report = inspect_readiness(PlatformKind::Job51, FlowMode::SyncChatHistory, &config);
+        assert_eq!(
+            find_item(&sync_report, "platform_mode").level,
+            ReadinessLevel::Ready
+        );
+        assert!(sync_report.ready);
+
+        let reply_report = inspect_readiness(PlatformKind::Job51, FlowMode::ReplyUnread, &config);
+        assert_eq!(
+            find_item(&reply_report, "platform_mode").level,
+            ReadinessLevel::Blocked
+        );
+        assert!(!reply_report.ready);
     }
 }

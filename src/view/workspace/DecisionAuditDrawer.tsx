@@ -286,7 +286,7 @@ export default function DecisionAuditDrawer({
   return (
     <Drawer
       title={visibleRecords.length > 0 ? `决策记录 · ${visibleRecords.length}` : "决策记录"}
-      width={620}
+      size={620}
       open={open}
       onClose={onClose}
       extra={

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef } from "react";
-import { Button, Drawer, Empty, List, Modal, Popconfirm, Space, Tag, Tooltip, Typography, message } from "antd";
+import { Button, Drawer, Empty, Modal, Popconfirm, Space, Tag, Tooltip, Typography, message } from "antd";
 import { ExclamationCircleOutlined } from "@ant-design/icons";
 import { invoke } from "@tauri-apps/api/core";
 import type { CommandResult } from "../../types/command";
@@ -40,6 +40,8 @@ export default function ManualReviewDrawer({
   onRefresh,
   onOpenConversation,
 }: Props) {
+  const [messageApi, messageContextHolder] = message.useMessage();
+  const [modalApi, modalContextHolder] = Modal.useModal();
   const prevOpenRef = useRef(false);
   useEffect(() => {
     if (open && !prevOpenRef.current) {
@@ -50,12 +52,12 @@ export default function ManualReviewDrawer({
   const resolveDelivery = async (record: ManualReviewRecord, delivered: boolean) => {
     try {
       const result = await invoke<CommandResult<unknown>>("job51_resolve_delivery", { id: record.job_id, delivered });
-      if (!result.success) { message.error(commandErrorMessage(result.error, "更新投递状态失败")); return; }
+      if (!result.success) { messageApi.error(commandErrorMessage(result.error, "更新投递状态失败")); return; }
       onResolve(record);
-    } catch (error) { message.error(String(error)); }
+    } catch (error) { messageApi.error(String(error)); }
   };
   const confirmClear = useCallback(() => {
-    Modal.confirm({
+    modalApi.confirm({
       title: "清空待处理列表",
       icon: <ExclamationCircleOutlined />,
       content: `将移除全部 ${records.length} 条提醒。51job结果未确认的岗位仍会暂停自动重投，可在岗位详情中确认结果或允许重试。`,
@@ -64,70 +66,59 @@ export default function ManualReviewDrawer({
       cancelText: "取消",
       onOk: onClear,
     });
-  }, [onClear, records.length]);
+  }, [modalApi, onClear, records.length]);
 
   return (
-    <Drawer
-      title="待你处理"
-      width={480}
-      open={open}
-      onClose={onClose}
-      extra={
-        records.length > 0 ? (
-          <Button size="small" type="text" danger onClick={confirmClear}>
-            清空
-          </Button>
-        ) : null
-      }
-    >
-      {records.length === 0 ? (
-        <Empty
-          image={Empty.PRESENTED_IMAGE_SIMPLE}
-          description={
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-              {loading
-                ? "加载中"
-                : "没有需要你接手的会话。AI 读了消息却决定不回时，会把会话放到这里，不会让它悄悄过去"}
-            </Typography.Text>
-          }
-        />
-      ) : (
-        <List
-          dataSource={records}
-          renderItem={(record) => (
-            <List.Item
-              key={record.id}
-              actions={[
-                ...(record.platform === "51job" && record.job_id ? [
-                  <Button key="source" size="small" type="link" onClick={() => void invoke<CommandResult<void>>("job_open_source", { id: record.job_id })
-                    .then(result => { if (!result.success) message.error(commandErrorMessage(result.error, "打开原始JD失败")); })
-                    .catch(error => message.error(String(error)))}>原始 JD</Button>,
-                  <Popconfirm key="confirmed" title="已在51job核实投递成功？" onConfirm={() => void resolveDelivery(record, true)}><Button size="small" type="link">确认已投递</Button></Popconfirm>,
-                  <Popconfirm key="retry" title="允许下次任务重新投递？" description="此前提交结果未确认，重新投递可能重复申请。" onConfirm={() => void resolveDelivery(record, false)}><Button size="small" type="link">允许重试</Button></Popconfirm>,
-                ] : []),
-                ...(record.platform !== "51job" && record.job_id && onOpenConversation
-                  ? [
-                      <Button
-                        key="open"
-                        size="small"
-                        type="link"
-                        onClick={() => onOpenConversation(record.job_id)}
-                      >
-                        查看会话
-                      </Button>,
-                    ]
-                  : []),
-                ...(record.platform === "51job" && record.job_id
-                  ? []
-                  : [
-                      <Button key="resolve" size="small" type="link" onClick={() => onResolve(record)}>
-                        已处理
-                      </Button>,
-                    ]),
-              ]}
-            >
-              <List.Item.Meta
-                title={
+    <>
+      {messageContextHolder}
+      {modalContextHolder}
+      <Drawer
+        title="待你处理"
+        size={480}
+        open={open}
+        onClose={onClose}
+        extra={
+          records.length > 0 ? (
+            <Button size="small" type="text" danger onClick={confirmClear}>
+              清空
+            </Button>
+          ) : null
+        }
+      >
+        {records.length === 0 ? (
+          <Empty
+            image={Empty.PRESENTED_IMAGE_SIMPLE}
+            description={
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                {loading
+                  ? "加载中"
+                  : "没有需要你接手的会话。AI 读了消息却决定不回时，会把会话放到这里，不会让它悄悄过去"}
+              </Typography.Text>
+            }
+          />
+        ) : (
+          <ul
+            style={{
+              listStyle: "none",
+              margin: 0,
+              padding: 0,
+              display: "flex",
+              flexDirection: "column",
+            }}
+          >
+            {records.map((record, idx) => (
+              <li
+                key={record.id}
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "flex-start",
+                  gap: 12,
+                  padding: "12px 0",
+                  borderBottom: idx < records.length - 1 ? "1px solid var(--of-border)" : undefined,
+                }}
+              >
+                <div style={{ minWidth: 0, flex: 1 }}>
                   <Space size={8} wrap>
                     <Tag
                       color={MANUAL_REVIEW_REASON_COLORS[record.reason]}
@@ -149,9 +140,11 @@ export default function ManualReviewDrawer({
                       </Tooltip>
                     ) : null}
                   </Space>
-                }
-                description={
-                  <Space direction="vertical" size={2} style={{ width: "100%" }}>
+                  <Space
+                    orientation="vertical"
+                    size={2}
+                    style={{ width: "100%", marginTop: 6 }}
+                  >
                     <Typography.Text style={{ fontSize: 12 }}>{record.detail}</Typography.Text>
                     {record.last_message ? (
                       <Typography.Text type="secondary" style={{ fontSize: 12 }}>
@@ -162,12 +155,68 @@ export default function ManualReviewDrawer({
                       {formatRelativeTime(record.updated_at)}
                     </Typography.Text>
                   </Space>
-                }
-              />
-            </List.Item>
-          )}
-        />
-      )}
-    </Drawer>
+                </div>
+                <Space size={4} wrap style={{ flexShrink: 0 }}>
+                  {record.platform === "51job" && record.job_id ? (
+                    <>
+                      <Button
+                        size="small"
+                        type="link"
+                        onClick={() =>
+                          void invoke<CommandResult<void>>("job_open_source", {
+                            id: record.job_id,
+                          })
+                            .then((result) => {
+                              if (!result.success) {
+                                messageApi.error(
+                                  commandErrorMessage(result.error, "打开原始JD失败"),
+                                );
+                              }
+                            })
+                            .catch((error) => messageApi.error(String(error)))
+                        }
+                      >
+                        原始 JD
+                      </Button>
+                      <Popconfirm
+                        title="已在51job核实投递成功？"
+                        onConfirm={() => void resolveDelivery(record, true)}
+                      >
+                        <Button size="small" type="link">
+                          确认已投递
+                        </Button>
+                      </Popconfirm>
+                      <Popconfirm
+                        title="允许下次任务重新投递？"
+                        description="此前提交结果未确认，重新投递可能重复申请。"
+                        onConfirm={() => void resolveDelivery(record, false)}
+                      >
+                        <Button size="small" type="link">
+                          允许重试
+                        </Button>
+                      </Popconfirm>
+                    </>
+                  ) : null}
+                  {record.platform !== "51job" && record.job_id && onOpenConversation ? (
+                    <Button
+                      size="small"
+                      type="link"
+                      onClick={() => onOpenConversation(record.job_id)}
+                    >
+                      查看会话
+                    </Button>
+                  ) : null}
+                  {record.platform === "51job" && record.job_id ? null : (
+                    <Button size="small" type="link" onClick={() => onResolve(record)}>
+                      已处理
+                    </Button>
+                  )}
+                </Space>
+              </li>
+            ))}
+          </ul>
+        )}
+      </Drawer>
+    </>
   );
 }

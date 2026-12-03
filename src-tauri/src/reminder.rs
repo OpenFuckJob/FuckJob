@@ -3,7 +3,7 @@
 //! 使用单条常驻后台线程 `offerflow-reminder` 结合墙钟 `Local::now()` 轮询，
 //! 规避 macOS 休眠期间单调计时器暂停导致的漏提醒问题。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
@@ -225,10 +225,93 @@ fn resolve_short_month_day(
     Some(candidate)
 }
 
+fn resolve_relative_cn_captures(
+    caps: &Captures<'_>,
+    base: DateTime<Local>,
+) -> Option<DateTime<Local>> {
+    let day_offset = match caps.name("rel")?.as_str() {
+        "今天" | "今日" => 0,
+        "明天" | "明日" => 1,
+        "后天" => 2,
+        "大后天" => 3,
+        _ => return None,
+    };
+    let (hour, minute) = extract_hour_minute(caps)?;
+    let target_date = base.date_naive() + Duration::days(day_offset);
+    build_local_datetime(
+        target_date.year(),
+        target_date.month(),
+        target_date.day(),
+        hour,
+        minute,
+    )
+}
+
+fn parse_timestamp_local(raw: &str) -> Option<DateTime<Local>> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(text) {
+        return Some(dt.with_timezone(&Local));
+    }
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%Y/%m/%d %H:%M:%S",
+        "%Y/%m/%d %H:%M",
+    ] {
+        if let Ok(naive) = NaiveDateTime::parse_from_str(text, fmt) {
+            return Local
+                .from_local_datetime(&naive)
+                .earliest()
+                .or_else(|| Local.from_local_datetime(&naive).latest());
+        }
+    }
+    if let Ok(date) = NaiveDate::parse_from_str(text, "%Y-%m-%d") {
+        let naive = date.and_hms_opt(0, 0, 0)?;
+        return Local
+            .from_local_datetime(&naive)
+            .earliest()
+            .or_else(|| Local.from_local_datetime(&naive).latest());
+    }
+    None
+}
+
+fn job_anchor_datetime(job: &JobDetail) -> Option<DateTime<Local>> {
+    parse_timestamp_local(&job.updated_at).or_else(|| parse_timestamp_local(&job.created_at))
+}
+
+/// 若文本整体为可无歧义解析的中文相对日期（`今天`/`明天`/`后天`/`大后天` + 具体时刻），
+/// 则按 `now` 固化为标准 `"YYYY-MM-DD HH:MM"`；已明确日期或无法解析的自由文本保持原样。
+pub(crate) fn normalize_relative_interview_time(raw: &str, now: DateTime<Local>) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return raw.to_string();
+    }
+    let Some(caps) = relative_cn_re().captures(trimmed) else {
+        return raw.to_string();
+    };
+    let Some(full) = caps.get(0) else {
+        return raw.to_string();
+    };
+    if full.start() != 0 || full.end() != trimmed.len() {
+        return raw.to_string();
+    }
+    match resolve_relative_cn_captures(&caps, now) {
+        Some(dt) => dt.format("%Y-%m-%d %H:%M").to_string(),
+        None => raw.to_string(),
+    }
+}
+
 /// 将面试时间文本解析为本地精确时刻；缺少明确日期或时刻的模糊备注一律返回 `None`。
+///
+/// 对相对日期（如 `"明天 10:00"`）与无年份短日期优先以 `anchor`（岗位记录时间戳）作为基准日，
+/// 避免跨天后相对日期随 `now` 永远顺延而漏提醒；仅当 `anchor` 缺失时回落到 `now`。
 pub(crate) fn parse_interview_local_datetime(
     raw: &str,
     now: DateTime<Local>,
+    anchor: Option<DateTime<Local>>,
 ) -> Option<DateTime<Local>> {
     let text = raw.trim();
     if text.is_empty() {
@@ -255,30 +338,17 @@ pub(crate) fn parse_interview_local_datetime(
         return build_local_datetime(year, month, day, hour, minute);
     }
 
+    let base = anchor.unwrap_or(now);
+
     if let Some(caps) = relative_cn_re().captures(text) {
-        let day_offset = match caps.name("rel")?.as_str() {
-            "今天" | "今日" => 0,
-            "明天" | "明日" => 1,
-            "后天" => 2,
-            "大后天" => 3,
-            _ => return None,
-        };
-        let (hour, minute) = extract_hour_minute(&caps)?;
-        let target_date = now.date_naive() + Duration::days(day_offset);
-        return build_local_datetime(
-            target_date.year(),
-            target_date.month(),
-            target_date.day(),
-            hour,
-            minute,
-        );
+        return resolve_relative_cn_captures(&caps, base);
     }
 
     if let Some(caps) = short_cn_re().captures(text) {
         let month = caps.name("month")?.as_str().parse::<u32>().ok()?;
         let day = caps.name("day")?.as_str().parse::<u32>().ok()?;
         let (hour, minute) = extract_hour_minute(&caps)?;
-        return resolve_short_month_day(month, day, hour, minute, now);
+        return resolve_short_month_day(month, day, hour, minute, base);
     }
 
     if let Some(caps) = short_numeric_re()
@@ -288,7 +358,7 @@ pub(crate) fn parse_interview_local_datetime(
         let month = caps.name("month")?.as_str().parse::<u32>().ok()?;
         let day = caps.name("day")?.as_str().parse::<u32>().ok()?;
         let (hour, minute) = extract_hour_minute(&caps)?;
-        return resolve_short_month_day(month, day, hour, minute, now);
+        return resolve_short_month_day(month, day, hour, minute, base);
     }
 
     None
@@ -373,6 +443,7 @@ fn extract_active_interview_entries(
         return Vec::new();
     }
 
+    let anchor = job_anchor_datetime(job);
     let mut entries = Vec::new();
     let mut round_timestamps: HashSet<i64> = HashSet::new();
 
@@ -385,7 +456,7 @@ fn extract_active_interview_entries(
         else {
             continue;
         };
-        let Some(starts_at) = parse_interview_local_datetime(raw, now) else {
+        let Some(starts_at) = parse_interview_local_datetime(raw, now, anchor) else {
             continue;
         };
         round_timestamps.insert(starts_at.timestamp());
@@ -420,7 +491,7 @@ fn extract_active_interview_entries(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        if let Some(starts_at) = parse_interview_local_datetime(raw, now) {
+        if let Some(starts_at) = parse_interview_local_datetime(raw, now, anchor) {
             if !round_timestamps.contains(&starts_at.timestamp()) {
                 entries.push(ParsedInterviewEntry {
                     dedup_key: format!("{}|{}", job.id, raw),
@@ -558,9 +629,25 @@ fn format_cny(cost: f64) -> String {
 }
 
 /// 汇总当日投递、沟通回复、48 小时内面试与 AI 成本，生成可读中文晚间求职日报。
+///
+/// 运行时入口（定时调度与手动发送）直接走 `build_daily_digest_with_unread` 并传入
+/// `sync_state_dao::total_unread_count()`，确保与系统托盘未读数同源；本函数保持纯函数语义，
+/// 仅依据传入的 `sync_meta` 计算未读数。
 pub fn build_daily_digest(
     jobs: &[JobDetail],
     sync_meta: &[PlatformSyncMeta],
+    usage: &LlmUsageSummary,
+    now: DateTime<Local>,
+) -> DailyDigestReport {
+    let unread_total = sync_meta
+        .iter()
+        .fold(0u32, |acc, meta| acc.saturating_add(meta.last_unread_total));
+    build_daily_digest_with_unread(jobs, unread_total, usage, now)
+}
+
+pub(crate) fn build_daily_digest_with_unread(
+    jobs: &[JobDetail],
+    unread_total: u32,
     usage: &LlmUsageSummary,
     now: DateTime<Local>,
 ) -> DailyDigestReport {
@@ -577,10 +664,6 @@ pub fn build_daily_digest(
         .iter()
         .filter(|job| job.is_reply && job.updated_at.trim().starts_with(&today_str))
         .count() as u32;
-
-    let unread_total = sync_meta
-        .iter()
-        .fold(0u32, |acc, meta| acc.saturating_add(meta.last_unread_total));
 
     let horizon_end = now + Duration::hours(DIGEST_INTERVIEW_HORIZON_HOURS);
     let mut upcoming_interviews = Vec::new();
@@ -728,10 +811,16 @@ fn load_today_llm_usage(cfg: &AppRuntimeConfig) -> LlmUsageSummary {
     llm_usage_dao::summarize(1, daily_budget_cny, custom_pricing)
 }
 
+fn parse_digest_date(raw: Option<&str>) -> Option<NaiveDate> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+}
+
 fn run_scheduler_tick(
     app_handle: &tauri::AppHandle,
     now: DateTime<Local>,
-    notified_interviews: &mut HashMap<String, DateTime<Local>>,
+    notified_interviews: &mut HashSet<String>,
     last_digest_date: &mut Option<NaiveDate>,
 ) {
     let Ok(cfg) = crate::config::load_app_config_inner(app_handle.clone()) else {
@@ -743,15 +832,14 @@ fn run_scheduler_tick(
         return;
     }
 
-    let jobs = job_detail_dao::try_list();
+    let jobs = job_detail_dao::try_list_shared();
 
     if notif.enable_interview_reminder {
-        let notified_keys: HashSet<String> = notified_interviews.keys().cloned().collect();
         let due = collect_due_interview_reminders(
             &jobs,
             now,
             notif.interview_reminder_minutes,
-            &notified_keys,
+            notified_interviews,
         );
         for reminder in due {
             notification::send_desktop_notification(
@@ -765,7 +853,8 @@ fn run_scheduler_tick(
                 &reminder.title,
                 &reminder.body,
             );
-            notified_interviews.insert(reminder.dedup_key, reminder.starts_at);
+            sync_state_dao::record_notified_interview(&reminder.dedup_key);
+            notified_interviews.insert(reminder.dedup_key);
         }
     }
 
@@ -773,9 +862,9 @@ fn run_scheduler_tick(
         let today = now.date_naive();
         let target_time = parse_hhmm_time(&notif.daily_digest_time);
         if *last_digest_date != Some(today) && now.time() >= target_time {
-            let sync_meta = sync_state_dao::list_platform_meta();
+            let unread_total = sync_state_dao::total_unread_count().min(u32::MAX as usize) as u32;
             let usage = load_today_llm_usage(&cfg);
-            let report = build_daily_digest(&jobs, &sync_meta, &usage, now);
+            let report = build_daily_digest_with_unread(&jobs, unread_total, &usage, now);
             if should_trigger_daily_digest(now, &notif.daily_digest_time, *last_digest_date, &report)
             {
                 notification::send_desktop_notification(
@@ -789,6 +878,7 @@ fn run_scheduler_tick(
                     &report.title,
                     &report.body,
                 );
+                sync_state_dao::record_daily_digest_sent(&report.date);
                 *last_digest_date = Some(today);
             }
         }
@@ -809,8 +899,10 @@ pub fn start_scheduler(app_handle: tauri::AppHandle) {
         .spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(STARTUP_GRACE_SECS));
 
-            let mut notified_interviews: HashMap<String, DateTime<Local>> = HashMap::new();
-            let mut last_digest_date: Option<NaiveDate> = None;
+            let (mut notified_interviews, persisted_digest_date) =
+                sync_state_dao::load_reminder_watermarks();
+            let mut last_digest_date: Option<NaiveDate> =
+                parse_digest_date(persisted_digest_date.as_deref());
 
             loop {
                 if crate::tray::is_quitting() {
@@ -818,8 +910,9 @@ pub fn start_scheduler(app_handle: tauri::AppHandle) {
                 }
 
                 let now = Local::now();
-                let prune_before = now - Duration::hours(24);
-                notified_interviews.retain(|_, starts_at| *starts_at >= prune_before);
+                if notified_interviews.len() > 256 {
+                    notified_interviews = sync_state_dao::load_reminder_watermarks().0;
+                }
 
                 run_scheduler_tick(
                     &app_handle,
@@ -854,10 +947,10 @@ pub fn send_daily_digest_now(app_handle: tauri::AppHandle) -> CommandResult<Stri
     let cfg = crate::config::load_app_config_inner(app_handle.clone())
         .unwrap_or_else(|_| crate::config::default_app_config());
     let now = Local::now();
-    let jobs = job_detail_dao::try_list();
-    let sync_meta = sync_state_dao::list_platform_meta();
+    let jobs = job_detail_dao::try_list_shared();
+    let unread_total = sync_state_dao::total_unread_count().min(u32::MAX as usize) as u32;
     let usage = load_today_llm_usage(&cfg);
-    let digest = build_daily_digest(&jobs, &sync_meta, &usage, now);
+    let digest = build_daily_digest_with_unread(&jobs, unread_total, &usage, now);
 
     notification::send_desktop_notification_direct(
         &app_handle,
@@ -926,57 +1019,57 @@ mod tests {
         let now = local_dt(2026, 12, 2, 10, 0);
 
         assert_eq!(
-            parse_interview_local_datetime("2026-12-05 15:00", now),
+            parse_interview_local_datetime("2026-12-05 15:00", now, None),
             Some(local_dt(2026, 12, 5, 15, 0))
         );
         assert_eq!(
-            parse_interview_local_datetime("2026/12/05 14:30", now),
+            parse_interview_local_datetime("2026/12/05 14:30", now, None),
             Some(local_dt(2026, 12, 5, 14, 30))
         );
         assert_eq!(
-            parse_interview_local_datetime("2026-12-05T14:30", now),
+            parse_interview_local_datetime("2026-12-05T14:30", now, None),
             Some(local_dt(2026, 12, 5, 14, 30))
         );
         assert_eq!(
-            parse_interview_local_datetime("一面 2026年12月5日 14:30 腾讯会议", now),
+            parse_interview_local_datetime("一面 2026年12月5日 14:30 腾讯会议", now, None),
             Some(local_dt(2026, 12, 5, 14, 30))
         );
         assert_eq!(
-            parse_interview_local_datetime("12月5日 14:30", now),
+            parse_interview_local_datetime("12月5日 14:30", now, None),
             Some(local_dt(2026, 12, 5, 14, 30))
         );
         assert_eq!(
-            parse_interview_local_datetime("12-05 14:30", now),
+            parse_interview_local_datetime("12-05 14:30", now, None),
             Some(local_dt(2026, 12, 5, 14, 30))
         );
         assert_eq!(
-            parse_interview_local_datetime("12/5 下午2点半", now),
+            parse_interview_local_datetime("12/5 下午2点半", now, None),
             Some(local_dt(2026, 12, 5, 14, 30))
         );
         assert_eq!(
-            parse_interview_local_datetime("12/5下午2点半", now),
+            parse_interview_local_datetime("12/5下午2点半", now, None),
             Some(local_dt(2026, 12, 5, 14, 30))
         );
         // Cross-year rollover like ics.ts
         assert_eq!(
-            parse_interview_local_datetime("1月4日 10:00", now),
+            parse_interview_local_datetime("1月4日 10:00", now, None),
             Some(local_dt(2027, 1, 4, 10, 0))
         );
         // Chinese relative days
         assert_eq!(
-            parse_interview_local_datetime("今天下午2点半", now),
+            parse_interview_local_datetime("今天下午2点半", now, None),
             Some(local_dt(2026, 12, 2, 14, 30))
         );
         assert_eq!(
-            parse_interview_local_datetime("明天 10:00", now),
+            parse_interview_local_datetime("明天 10:00", now, None),
             Some(local_dt(2026, 12, 3, 10, 0))
         );
         assert_eq!(
-            parse_interview_local_datetime("后天晚上8点15分", now),
+            parse_interview_local_datetime("后天晚上8点15分", now, None),
             Some(local_dt(2026, 12, 4, 20, 15))
         );
         assert_eq!(
-            parse_interview_local_datetime("大后天上午九点", now),
+            parse_interview_local_datetime("大后天上午九点", now, None),
             Some(local_dt(2026, 12, 5, 9, 0))
         );
     }
@@ -999,7 +1092,7 @@ mod tests {
             "12月5日 14点75分",
         ] {
             assert_eq!(
-                parse_interview_local_datetime(vague, now),
+                parse_interview_local_datetime(vague, now, None),
                 None,
                 "vague/invalid input `{vague}` must return None"
             );
@@ -1216,5 +1309,219 @@ mod tests {
         assert!(!should_trigger_daily_digest(now, "", None, &quiet));
         assert!(should_trigger_daily_digest(now, "25:99", None, &report));
         assert!(should_trigger_daily_digest(now, "", None, &report));
+    }
+
+    #[test]
+    fn anchored_relative_dates_fire_on_intended_day_instead_of_sliding_forever() {
+        // Written yesterday (2026-12-01 18:00): "明天 10:00" means 2026-12-02 10:00
+        let mut tomorrow_job = sample_job("boss:rel-1", "boss", "星辰科技", "Rust 工程师");
+        tomorrow_job.created_at = "2026-12-01 15:00:00".to_string();
+        tomorrow_job.updated_at = "2026-12-01 18:00:00".to_string();
+        tomorrow_job.interview_at = Some("明天 10:00".to_string());
+
+        // Written two days ago (2026-11-30): "后天 14:30" means 2026-12-02 14:30
+        let mut day_after_job = sample_job("liepin:rel-2", "liepin", "极光云", "Go 研发");
+        day_after_job.created_at = "2026-11-30 11:00:00".to_string();
+        day_after_job.updated_at = "unparseable".to_string(); // falls back to created_at
+        day_after_job.interview_rounds = vec![InterviewRound {
+            id: "r1".to_string(),
+            round_name: "技术一面".to_string(),
+            scheduled_at: Some("后天 14:30".to_string()),
+            outcome: Some("scheduled".to_string()),
+            ..Default::default()
+        }];
+
+        // Unparseable updated_at AND created_at falls back to `now`
+        let mut fallback_job = sample_job("boss:rel-3", "boss", "微风科技", "前端开发");
+        fallback_job.created_at = "invalid".to_string();
+        fallback_job.updated_at = "invalid".to_string();
+        fallback_job.interview_at = Some("今天下午3点".to_string());
+
+        let empty = HashSet::new();
+
+        // At 2026-12-02 09:40 (20m before 10:00), "明天 10:00" anchored to 12-01 MUST fire!
+        let due_morning = collect_due_interview_reminders(
+            &[tomorrow_job.clone(), day_after_job.clone()],
+            local_dt(2026, 12, 2, 9, 40),
+            30,
+            &empty,
+        );
+        assert_eq!(due_morning.len(), 1);
+        assert_eq!(due_morning[0].job_id, "boss:rel-1");
+        assert_eq!(due_morning[0].starts_at, local_dt(2026, 12, 2, 10, 0));
+
+        // Next day 2026-12-03 09:40: anchored "明天 10:00" is in the past, does NOT slide to 12-04!
+        let due_next_day = collect_due_interview_reminders(
+            &[tomorrow_job],
+            local_dt(2026, 12, 3, 9, 40),
+            30,
+            &empty,
+        );
+        assert!(due_next_day.is_empty());
+
+        // At 2026-12-02 14:15: "后天 14:30" (anchored to created_at 11-30) fires!
+        let due_afternoon = collect_due_interview_reminders(
+            &[day_after_job],
+            local_dt(2026, 12, 2, 14, 15),
+            30,
+            &empty,
+        );
+        assert_eq!(due_afternoon.len(), 1);
+        assert_eq!(due_afternoon[0].job_id, "liepin:rel-2");
+        assert_eq!(due_afternoon[0].starts_at, local_dt(2026, 12, 2, 14, 30));
+
+        // At 2026-12-02 14:40: unparseable timestamps fall back to `now` so "今天下午3点" fires at 15:00
+        let due_fallback = collect_due_interview_reminders(
+            &[fallback_job],
+            local_dt(2026, 12, 2, 14, 40),
+            30,
+            &empty,
+        );
+        assert_eq!(due_fallback.len(), 1);
+        assert_eq!(due_fallback[0].starts_at, local_dt(2026, 12, 2, 15, 0));
+    }
+
+    #[test]
+    fn persisted_watermarks_suppress_duplicate_reminders_and_digest_after_restart() {
+        let now_interview = local_dt(2026, 12, 2, 14, 10);
+        let now_digest = local_dt(2026, 12, 2, 21, 10);
+
+        let mut job = sample_job("boss:restart", "boss", "星辰科技", "Rust 工程师");
+        job.created_at = "2026-12-02 09:00:00".to_string();
+        job.interview_at = Some("2026-12-02 14:30".to_string());
+
+        let mut persisted_state = sync_state_dao::SyncStateFile::default();
+        let (mut notified, raw_digest_date) =
+            sync_state_dao::load_reminder_watermarks_from(&persisted_state);
+        let mut last_digest_date = parse_digest_date(raw_digest_date.as_deref());
+
+        // First boot: interview reminder fires and digest triggers
+        let due = collect_due_interview_reminders(&[job.clone()], now_interview, 30, &notified);
+        assert_eq!(due.len(), 1);
+        assert!(sync_state_dao::record_notified_interview_in(
+            &mut persisted_state,
+            &due[0].dedup_key
+        ));
+        notified.insert(due[0].dedup_key.clone());
+
+        let digest = build_daily_digest_with_unread(&[job.clone()], 0, &empty_usage(), now_digest);
+        assert!(should_trigger_daily_digest(
+            now_digest,
+            "21:00",
+            last_digest_date,
+            &digest
+        ));
+        assert!(sync_state_dao::record_daily_digest_sent_in(
+            &mut persisted_state,
+            &digest.date
+        ));
+        last_digest_date = Some(now_digest.date_naive());
+        assert!(last_digest_date.is_some());
+
+        // Simulate app restart via JSON serialization round-trip
+        let serialized = serde_json::to_string(&persisted_state).unwrap();
+        let reloaded: sync_state_dao::SyncStateFile = serde_json::from_str(&serialized).unwrap();
+        let (reloaded_notified, reloaded_digest_raw) =
+            sync_state_dao::load_reminder_watermarks_from(&reloaded);
+        let reloaded_digest_date = parse_digest_date(reloaded_digest_raw.as_deref());
+
+        // After restart, neither the interview reminder nor today's daily digest fires again
+        assert!(collect_due_interview_reminders(
+            &[job],
+            now_interview,
+            30,
+            &reloaded_notified
+        )
+        .is_empty());
+        assert!(!should_trigger_daily_digest(
+            now_digest,
+            "21:00",
+            reloaded_digest_date,
+            &digest
+        ));
+    }
+
+    #[test]
+    fn normalize_relative_interview_time_converts_only_unambiguous_relative_chinese_dates() {
+        let now = local_dt(2026, 12, 2, 10, 0);
+        assert_eq!(
+            normalize_relative_interview_time("明天 10:00", now),
+            "2026-12-03 10:00"
+        );
+        assert_eq!(
+            normalize_relative_interview_time("今天下午3点", now),
+            "2026-12-02 15:00"
+        );
+        assert_eq!(
+            normalize_relative_interview_time("后天 14:30", now),
+            "2026-12-04 14:30"
+        );
+        assert_eq!(
+            normalize_relative_interview_time("大后天上午九点", now),
+            "2026-12-05 09:00"
+        );
+
+        // Already-explicit dates and freeform text remain completely untouched
+        for unchanged in [
+            "2026-12-05 14:00",
+            "2026/12/05 14:30",
+            "12月5日 14:30",
+            "今天下午",
+            "明天再说",
+            "待 HR 确认时间",
+            "今天 10:00 或 明天 14:00",
+        ] {
+            assert_eq!(
+                normalize_relative_interview_time(unchanged, now),
+                unchanged,
+                "must leave `{unchanged}` untouched"
+            );
+        }
+    }
+
+    #[test]
+    fn tray_and_daily_digest_unread_counts_never_diverge() {
+        let mut state = sync_state_dao::SyncStateFile::default();
+        state.platforms.insert(
+            "boss".into(),
+            PlatformSyncMeta {
+                platform: "boss".into(),
+                last_unread_total: 3,
+                ..Default::default()
+            },
+        );
+        state.signals.insert(
+            "boss:1".into(),
+            sync_state_dao::SyncedJobSignal {
+                job_id: "boss:1".into(),
+                platform: "boss".into(),
+                unread_count: 1,
+                ..Default::default()
+            },
+        );
+        state.signals.insert(
+            "boss:2".into(),
+            sync_state_dao::SyncedJobSignal {
+                job_id: "boss:2".into(),
+                platform: "boss".into(),
+                unread_count: 1,
+                ..Default::default()
+            },
+        );
+        // 1 unmatched chat on boss (last_unread_total=3 vs signals sum=2)
+        let unread_before = sync_state_dao::total_unread_count_from(&state) as u32;
+        let now = local_dt(2026, 12, 2, 21, 5);
+        let digest_before = build_daily_digest_with_unread(&[], unread_before, &empty_usage(), now);
+        assert_eq!(unread_before, 3);
+        assert_eq!(digest_before.unread_total, 3);
+        assert!(digest_before.body.contains("未读会话 3"));
+
+        // Clear one matched job -> canonical count drops from 3 to 2 for BOTH tray and digest
+        assert!(sync_state_dao::clear_unread_for_job_in(&mut state, "boss:1"));
+        let unread_after = sync_state_dao::total_unread_count_from(&state) as u32;
+        let digest_after = build_daily_digest_with_unread(&[], unread_after, &empty_usage(), now);
+        assert_eq!(unread_after, 2);
+        assert_eq!(digest_after.unread_total, 2);
+        assert!(digest_after.body.contains("未读会话 2"));
     }
 }

@@ -1,9 +1,12 @@
 use crate::{
     browser, logger,
-    rpa::liepin::{LIEPIN_USER_HOME_URL, LIEPIN_USER_PROPERTY_API},
+    rpa::{
+        common::LoginPreflightVerdict,
+        liepin::{LIEPIN_USER_HOME_URL, LIEPIN_USER_PROPERTY_API},
+    },
 };
 use anyhow::anyhow;
-use rust_drission::{utils::sleep_random_ms, ChromiumPage};
+use rust_drission::{utils::sleep_random_ms, Page};
 use serde_json::{json, Value};
 
 /// 页面就绪判定的正文长度下限。猎聘页面渲染完成后正文远超这个量级，
@@ -13,10 +16,15 @@ const API_PROBE_MAX_ATTEMPTS: usize = 3;
 
 pub async fn login_check() -> Result<Value, anyhow::Error> {
     let verify_result =
-        browser::with_browser(|page| Box::pin(async move { verify_login(page) })).await;
+        browser::with_new_tab(|page| Box::pin(async move { verify_login_on_page(page) })).await;
     Ok(build_login_check_output(verify_result.map_err(|e| {
         anyhow!("登录状态异常:{}", summarize_error(&e))
     })))
+}
+
+/// 在调用方已持有的任务标签页上执行轻量猎聘登录预检。
+pub(crate) fn preflight_login_on_page(page: &Page) -> Result<LoginPreflightVerdict, anyhow::Error> {
+    verify_login_verdict_on_page(page, 2)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,7 +79,18 @@ impl LoginProbe {
     }
 }
 
-fn verify_login(page: &ChromiumPage) -> Result<(), anyhow::Error> {
+fn verify_login_on_page(page: &Page) -> Result<(), anyhow::Error> {
+    match verify_login_verdict_on_page(page, API_PROBE_MAX_ATTEMPTS)? {
+        LoginPreflightVerdict::LoggedIn => Ok(()),
+        LoginPreflightVerdict::LoggedOut(reason) => Err(anyhow!("{reason}")),
+        LoginPreflightVerdict::Unknown(reason) => Err(anyhow!("{reason}")),
+    }
+}
+
+fn verify_login_verdict_on_page(
+    page: &Page,
+    api_attempts: usize,
+) -> Result<LoginPreflightVerdict, anyhow::Error> {
     // 接口的 Access-Control-Allow-Origin 精确等于 https://c.liepin.com，
     // 站在 www.liepin.com 上发请求会被浏览器拦掉，所以先落到候选人端主页。
     if !page.url()?.contains("c.liepin.com") {
@@ -81,20 +100,24 @@ fn verify_login(page: &ChromiumPage) -> Result<(), anyhow::Error> {
     let ready = wait_until_page_ready(page)?;
 
     let mut last_reason = String::new();
-    for attempt in 0..API_PROBE_MAX_ATTEMPTS {
+    let total_attempts = api_attempts.max(1);
+    for attempt in 0..total_attempts {
         match probe_via_user_api(page)? {
             ApiVerdict::LoggedIn(user_name) => {
                 // 日志写失败不能影响登录判定，否则又多一条误判路径
                 let _ = logger::info(format!("猎聘登录态已确认（当前账号：{}）", user_name));
-                return Ok(());
+                return Ok(LoginPreflightVerdict::LoggedIn);
             }
             ApiVerdict::LoggedOut(reason) => {
-                return Err(anyhow!("猎聘登录态已失效（{}），需要重新扫码", reason));
+                return Ok(LoginPreflightVerdict::LoggedOut(format!(
+                    "猎聘登录态已失效（{}），需要重新扫码",
+                    reason
+                )));
             }
             ApiVerdict::Unknown(reason) => {
                 // 重试过程不逐次记录，只有最终没结论时才汇报一次
                 last_reason = reason;
-                if attempt + 1 < API_PROBE_MAX_ATTEMPTS {
+                if attempt + 1 < total_attempts {
                     sleep_random_ms(1000, 1600);
                 }
             }
@@ -108,18 +131,20 @@ fn verify_login(page: &ChromiumPage) -> Result<(), anyhow::Error> {
     ));
     let probe = probe_login_state(page)?;
     match probe.state() {
-        LoginState::LoggedIn => Ok(()),
-        LoginState::LoggedOut => Err(anyhow!("页面停留在猎聘登录入口，需要重新扫码")),
-        LoginState::Unknown => Err(anyhow!(
+        LoginState::LoggedIn => Ok(LoginPreflightVerdict::LoggedIn),
+        LoginState::LoggedOut => Ok(LoginPreflightVerdict::LoggedOut(
+            "页面停留在猎聘登录入口，需要重新扫码".to_string(),
+        )),
+        LoginState::Unknown => Ok(LoginPreflightVerdict::Unknown(format!(
             "无法确认登录态（接口：{}；页面就绪={} 正文长度={}）",
             last_reason,
             ready && probe.ready,
             probe.text_length
-        )),
+        ))),
     }
 }
 
-fn probe_via_user_api(page: &ChromiumPage) -> Result<ApiVerdict, anyhow::Error> {
+fn probe_via_user_api(page: &Page) -> Result<ApiVerdict, anyhow::Error> {
     let value = page.run_js_await(&build_user_api_script())?;
     let result = value.get("value").cloned().unwrap_or(value);
 
@@ -231,7 +256,7 @@ fn build_user_api_script() -> String {
 }
 
 /// 等到 DOM 真正渲染出来，最多约 12 秒。返回是否等到就绪。
-fn wait_until_page_ready(page: &ChromiumPage) -> Result<bool, anyhow::Error> {
+fn wait_until_page_ready(page: &Page) -> Result<bool, anyhow::Error> {
     let value = page.run_js_await(&build_wait_page_ready_script())?;
     let result = value.get("value").cloned().unwrap_or(value);
     Ok(result
@@ -262,7 +287,7 @@ fn build_wait_page_ready_script() -> String {
     )
 }
 
-fn probe_login_state(page: &ChromiumPage) -> Result<LoginProbe, anyhow::Error> {
+fn probe_login_state(page: &Page) -> Result<LoginProbe, anyhow::Error> {
     let value = page.run_js_await(PROBE_LOGIN_STATE_SCRIPT)?;
     let result = value.get("value").cloned().unwrap_or(value);
 

@@ -8,6 +8,15 @@ use serde::{Deserialize, Serialize};
 
 use super::run_flow::{current_job_task_id, PlatformKind};
 
+/// 轻量登录预检结论：仅在拿到明确未登录证据时返回 `LoggedOut`，
+/// 网络抖动或 5xx 等不明确状态归为 `Unknown` 以免误暂停已登录任务。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LoginPreflightVerdict {
+    LoggedIn,
+    LoggedOut(String),
+    Unknown(String),
+}
+
 static AUDIT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) struct AuditJobRef<'a> {

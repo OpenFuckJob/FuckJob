@@ -250,6 +250,58 @@ const profileTabItems = [
   { key: "analysis", icon: <ThunderboltOutlined />, label: "岗位分析" },
 ];
 
+function AdvancedConfigForm({
+  config,
+  children,
+}: {
+  config: AppRuntimeConfig;
+  children: React.ReactNode;
+}) {
+  const [form] = Form.useForm();
+
+  useEffect(() => {
+    const nextConfig = { ...config };
+    const jobFilter = { ...nextConfig.job_filter_config };
+
+    if (jobFilter.industry && jobFilter.industry.length > 0) {
+      const industryPaths: number[][] = [];
+      for (const code of jobFilter.industry) {
+        let found = false;
+        for (const cat of industryTreeOptions) {
+          const sub = cat.children?.find((s) => s.value === code);
+          if (sub) {
+            industryPaths.push([cat.value, sub.value]);
+            found = true;
+            break;
+          }
+        }
+        if (!found) industryPaths.push([code]);
+      }
+      (jobFilter as unknown as { industry: number[][] }).industry =
+        industryPaths;
+    }
+
+    form.setFieldsValue({
+      ...nextConfig,
+      job_filter_config: jobFilter,
+    });
+  }, [config, form]);
+
+  return (
+    <Form
+      form={form}
+      layout="vertical"
+      requiredMark={false}
+      className="flex h-full min-w-0 flex-1 flex-col overflow-hidden"
+      onSubmitCapture={(e) => {
+        e.preventDefault();
+      }}
+    >
+      {children}
+    </Form>
+  );
+}
+
 export function ConfigPage(props: ConfigPageProps) {
   const [viewMode, setViewMode] = useState<ConfigViewMode>(() => {
     if (props.initialMode) return props.initialMode;
@@ -260,7 +312,6 @@ export function ConfigPage(props: ConfigPageProps) {
   const [activeGroup, setActiveGroup] = useState<VisibleConfigGroup>(() =>
     toVisibleConfigGroup(props.initialGroup),
   );
-  const [form] = Form.useForm();
   const [noticeModal, noticeModalContextHolder] = Modal.useModal();
   const [profileModalMode, setProfileModalMode] = useState<
     "create" | "edit" | null
@@ -328,7 +379,7 @@ export function ConfigPage(props: ConfigPageProps) {
     if (key === "duplicate") props.onDuplicateProfile();
     if (key === "default") props.onSetDefaultProfile();
     if (key === "archive") {
-      Modal.confirm({
+      noticeModal.confirm({
         title: "归档这张求职方案？",
         content:
           "归档后不会出现在新任务的方案列表中，历史任务和会话仍可继续使用。",
@@ -338,7 +389,7 @@ export function ConfigPage(props: ConfigPageProps) {
       });
     }
     if (key === "delete") {
-      Modal.confirm({
+      noticeModal.confirm({
         title: "删除这张求职方案？",
         content: "删除后无法恢复；已入队任务仍会使用原有执行快照。",
         okText: "删除",
@@ -415,7 +466,7 @@ export function ConfigPage(props: ConfigPageProps) {
       centered: true,
       okButtonProps: { style: { display: "none" } },
       closable: false,
-      maskClosable: false,
+      mask: { closable: false },
       keyboard: false,
     });
     try {
@@ -426,12 +477,6 @@ export function ConfigPage(props: ConfigPageProps) {
         throw new Error(commandErrorMessage(result.error, "简历解析失败"));
       }
 
-      form.setFieldsValue({
-        resume_config: {
-          resume_path: selected,
-          resume_content: result.data,
-        },
-      });
       props.updateResume({
         resume_path: selected,
         resume_content: result.data,
@@ -448,40 +493,11 @@ export function ConfigPage(props: ConfigPageProps) {
     }
   };
 
-  // 当外部配置改变或切换至高级模式时，同步表单值
-  useEffect(() => {
-    const config = { ...props.config };
-    const jobFilter = { ...config.job_filter_config };
-
-    if (jobFilter.industry && jobFilter.industry.length > 0) {
-      const industryPaths: number[][] = [];
-      for (const code of jobFilter.industry) {
-        let found = false;
-        for (const cat of industryTreeOptions) {
-          const sub = cat.children?.find((s) => s.value === code);
-          if (sub) {
-            industryPaths.push([cat.value, sub.value]);
-            found = true;
-            break;
-          }
-        }
-        if (!found) industryPaths.push([code]);
-      }
-      (jobFilter as unknown as { industry: number[][] }).industry =
-        industryPaths;
-    }
-
-    form.setFieldsValue({
-      ...config,
-      job_filter_config: jobFilter,
-    });
-  }, [props.config, form, viewMode]);
-
   const renderContent = () => {
     switch (activeGroup) {
       case "runtime":
         return (
-          <Space direction="vertical" size="large" className="w-full">
+          <Space orientation="vertical" size="large" className="w-full">
             <Title
               level={4}
               className="text-slate-900! m-0! flex items-center gap-2"
@@ -772,15 +788,7 @@ export function ConfigPage(props: ConfigPageProps) {
               </Button>
             </aside>
 
-            <Form
-              form={form}
-              layout="vertical"
-              requiredMark={false}
-              className="flex h-full min-w-0 flex-1 flex-col overflow-hidden"
-              onSubmitCapture={(e) => {
-                e.preventDefault();
-              }}
-            >
+            <AdvancedConfigForm config={props.config}>
               <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-xs">
                 {isProfileGroup(activeGroup) && (
                   <div className="flex-shrink-0 border-b border-slate-200 bg-white px-5 pt-5 md:px-8 md:pt-6">
@@ -883,7 +891,7 @@ export function ConfigPage(props: ConfigPageProps) {
                   {renderContent()}
                 </div>
               </div>
-            </Form>
+            </AdvancedConfigForm>
           </div>
         )}
 
@@ -898,7 +906,7 @@ export function ConfigPage(props: ConfigPageProps) {
           onOk={saveProfileMeta}
           destroyOnHidden
         >
-          <Space direction="vertical" size={14} className="mt-3 w-full">
+          <Space orientation="vertical" size={14} className="mt-3 w-full">
             <div className="w-full">
               <Text strong>方案名称</Text>
               <Input

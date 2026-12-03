@@ -1,7 +1,7 @@
 use std::{collections::HashSet, time::Duration};
 
 use anyhow::Context;
-use chrono::Local;
+use chrono::{Local, TimeZone};
 use rust_drission::{utils::sleep_random_ms, Page};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -31,11 +31,14 @@ const CONTACT_LIST_API: &str = "com.liepin.im.c.contact.get-contact-list";
 const MAX_SCROLL_PAGES: usize = 6;
 const OPEN_DRAWER_RETRIES: usize = 3;
 const API_WAIT_MS: u32 = 8000;
+const SCROLL_API_WAIT_MS: u32 = 3000;
+const STAGNANT_SCROLL_API_WAIT_MS: u32 = 800;
 
 #[derive(Debug, Default, Clone, Copy, Serialize)]
 pub struct LiepinStatusSyncResult {
     pub scanned: usize,
     pub matched_jobs: usize,
+    pub jobs_inserted: usize,
     pub jobs_updated: usize,
     pub unread_total: u32,
     pub interview_detected: usize,
@@ -44,12 +47,16 @@ pub struct LiepinStatusSyncResult {
 #[derive(Debug, Clone)]
 pub(crate) struct LiepinListEntry {
     pub imid: String,
+    pub job_id: Option<String>,
     pub company: String,
     pub job_title: String,
+    pub salary: Option<String>,
+    pub location: Option<String>,
     pub unread_count: u32,
     pub last_message: Option<String>,
     pub last_message_at: i64,
     pub last_message_received: Option<bool>,
+    pub from_api: bool,
 }
 
 fn normalize_timestamp_ms(raw: i64) -> i64 {
@@ -71,6 +78,24 @@ fn read_str_any(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<S
             .filter(|s| !s.is_empty())
         {
             return Some(val.to_string());
+        }
+    }
+    None
+}
+
+fn read_id_any(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        let Some(v) = obj.get(*key) else {
+            continue;
+        };
+        if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(s.to_string());
+        }
+        if let Some(n) = v.as_i64().filter(|n| *n > 0) {
+            return Some(n.to_string());
+        }
+        if let Some(n) = v.as_u64().filter(|n| *n > 0) {
+            return Some(n.to_string());
         }
     }
     None
@@ -110,9 +135,12 @@ pub(crate) fn parse_liepin_contact_list(body: &str) -> Result<Vec<LiepinListEntr
         if imid.is_empty() {
             continue;
         }
+        let job_id = read_id_any(obj, &["jobId", "ejobId", "encodeJobId", "positionId"]);
         let unread_count = read_i64_any(obj, &["unReadCnt", "unreadCount", "unreadNum"]).max(0) as u32;
         let company = read_str_any(obj, &["company", "compName", "companyName"]).unwrap_or_default();
         let job_title = read_str_any(obj, &["jobTitle", "title", "positionName"]).unwrap_or_default();
+        let salary = read_str_any(obj, &["salary", "salaryShow", "jobSalary"]);
+        let location = read_str_any(obj, &["dqName", "city", "jobCity", "cityName", "location"]);
         let last_message = read_str_any(
             obj,
             &[
@@ -142,12 +170,16 @@ pub(crate) fn parse_liepin_contact_list(body: &str) -> Result<Vec<LiepinListEntr
 
         entries.push(LiepinListEntry {
             imid,
+            job_id,
             company,
             job_title,
+            salary,
+            location,
             unread_count,
             last_message,
             last_message_at,
             last_message_received,
+            from_api: true,
         });
     }
 
@@ -201,14 +233,123 @@ fn collect_liepin_contacts_from_dom(page: &Page) -> Result<Vec<LiepinListEntry>,
         .into_iter()
         .map(|item| LiepinListEntry {
             imid: item.imid,
+            job_id: None,
             company: item.company,
             job_title: String::new(),
+            salary: None,
+            location: None,
             unread_count: item.unread_count,
             last_message: (!item.preview.is_empty()).then_some(item.preview),
             last_message_at: 0,
             last_message_received: (item.unread_count > 0).then_some(true),
+            from_api: false,
         })
         .collect())
+}
+
+fn liepin_backfill_job_id(entry: &LiepinListEntry) -> Option<String> {
+    if let Some(raw_job_id) = entry
+        .job_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return Some(if raw_job_id.starts_with("liepin:") {
+            raw_job_id.to_string()
+        } else {
+            format!("liepin:{raw_job_id}")
+        });
+    }
+    let imid = entry.imid.trim();
+    (!imid.is_empty()).then(|| format!("liepin:im:{imid}"))
+}
+
+/// 从历史消息时间推导同步补录岗位的 `created_at`，避免历史会话被计入今日打招呼配额。
+pub(crate) fn synced_job_created_at(last_message_at_ms: i64) -> String {
+    if last_message_at_ms > 0 {
+        if let chrono::LocalResult::Single(dt) = Local.timestamp_millis_opt(last_message_at_ms) {
+            return dt.format("%Y-%m-%d %H:%M:%S").to_string();
+        }
+    }
+    "2000-01-01 00:00:00".to_string()
+}
+
+fn fill_if_empty_or_placeholder(
+    target: &mut String,
+    value: Option<&str>,
+    placeholders: &[&str],
+) -> bool {
+    let current = target.trim();
+    if !current.is_empty() && !placeholders.contains(&current) {
+        return false;
+    }
+    let Some(value) = value
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !placeholders.contains(value))
+    else {
+        return false;
+    };
+    if current == value {
+        return false;
+    }
+    *target = value.to_string();
+    true
+}
+
+fn build_backfill_liepin_job(
+    entry: &LiepinListEntry,
+    is_replied: bool,
+    resume_sent: bool,
+    now: &str,
+) -> Option<JobDetail> {
+    if !entry.from_api {
+        return None;
+    }
+    let job_id = liepin_backfill_job_id(entry)?;
+    let title = entry.job_title.trim();
+    let company = entry.company.trim();
+    if title.is_empty() && company.is_empty() {
+        return None;
+    }
+    let created_at = synced_job_created_at(entry.last_message_at);
+    Some(JobDetail {
+        resume_delivery_pending: false,
+        source_url: None,
+        id: job_id,
+        platform: PLATFORM.to_string(),
+        source_task_id: None,
+        profile_id: None,
+        profile_name: None,
+        profile_snapshot_id: None,
+        title: if title.is_empty() {
+            "猎聘沟通岗位".to_string()
+        } else {
+            title.to_string()
+        },
+        company_name: if company.is_empty() {
+            "猎聘会话".to_string()
+        } else {
+            company.to_string()
+        },
+        detail: String::new(),
+        salary: entry.salary.clone().unwrap_or_default(),
+        location: entry.location.clone(),
+        is_reply: is_replied,
+        is_send_resume: resume_sent,
+        pipeline_stage: None,
+        notes: None,
+        interview_at: None,
+        interview_rounds: Vec::new(),
+        offer_package: None,
+        recruiter_active_time: None,
+        pre_match_score: None,
+        pre_match_reason: None,
+        search_query: None,
+        greet_mode: None,
+        created_at: created_at.clone(),
+        resume_sent_at: resume_sent.then_some(created_at),
+        updated_at: now.to_string(),
+    })
 }
 
 fn titles_conflict(a: &str, b: &str) -> bool {
@@ -221,6 +362,31 @@ fn titles_conflict(a: &str, b: &str) -> bool {
 }
 
 fn match_local_liepin_job(entry: &LiepinListEntry, local_jobs: &[JobDetail]) -> Option<JobDetail> {
+    if let Some(ref raw_job_id) = entry.job_id {
+        let trimmed = raw_job_id.trim();
+        let canonical = trimmed.strip_prefix("liepin:").unwrap_or(trimmed);
+        if !canonical.is_empty() {
+            if let Some(found) = local_jobs.iter().find(|job| {
+                job.platform.eq_ignore_ascii_case(PLATFORM) && {
+                    let local_raw = job.id.strip_prefix("liepin:").unwrap_or(&job.id);
+                    local_raw == canonical
+                        || local_raw.strip_suffix(".shtml") == Some(canonical)
+                        || canonical.strip_suffix(".shtml") == Some(local_raw)
+                }
+            }) {
+                return Some(found.clone());
+            }
+        }
+    }
+    if !entry.imid.trim().is_empty() {
+        let im_id = format!("liepin:im:{}", entry.imid.trim());
+        if let Some(found) = local_jobs.iter().find(|job| {
+            job.platform.eq_ignore_ascii_case(PLATFORM) && job.id == im_id
+        }) {
+            return Some(found.clone());
+        }
+    }
+
     let company = crate::verify::normalize_company_name(&entry.company);
     if company.is_empty() {
         return None;
@@ -255,13 +421,28 @@ fn match_local_liepin_job(entry: &LiepinListEntry, local_jobs: &[JobDetail]) -> 
     (refined.len() == 1).then(|| refined[0].clone())
 }
 
+fn contact_api_wait_ms(scroll_round: usize, stagnant_dom_scrolls: usize) -> u32 {
+    if scroll_round == 0 {
+        API_WAIT_MS
+    } else if stagnant_dom_scrolls >= 1 {
+        STAGNANT_SCROLL_API_WAIT_MS
+    } else {
+        SCROLL_API_WAIT_MS
+    }
+}
+
+#[cfg(test)]
 fn build_read_recorded_contact_body_script(since: f64) -> String {
+    build_read_recorded_contact_body_script_with_wait(since, API_WAIT_MS)
+}
+
+fn build_read_recorded_contact_body_script_with_wait(since: f64, wait_ms: u32) -> String {
     format!(
         r#"
         (async () => {{
             const since = {since};
             const api = {api};
-            const deadline = performance.now() + {API_WAIT_MS};
+            const deadline = performance.now() + {wait_ms};
             const pick = () => (window.__fjRequestRecords || [])
                 .filter((item) => item.at > since
                     && item.status >= 200 && item.status < 300
@@ -278,12 +459,17 @@ fn build_read_recorded_contact_body_script(since: f64) -> String {
         }})()
         "#,
         since = since,
+        wait_ms = wait_ms,
         api = serde_json::to_string(CONTACT_LIST_API).unwrap_or_else(|_| "\"\"".to_string()),
     )
 }
 
-fn read_recorded_contact_body(page: &Page, since: f64) -> Result<Option<String>, anyhow::Error> {
-    let script = build_read_recorded_contact_body_script(since);
+fn read_recorded_contact_body(
+    page: &Page,
+    since: f64,
+    wait_ms: u32,
+) -> Result<Option<String>, anyhow::Error> {
+    let script = build_read_recorded_contact_body_script_with_wait(since, wait_ms);
     let value = page.run_js_await(&script)?;
     let raw = value.get("value").cloned().unwrap_or(value);
     let body = raw.as_str().unwrap_or_default().to_string();
@@ -314,24 +500,37 @@ fn open_chat_drawer(page: &Page) -> Result<f64, anyhow::Error> {
     Err(anyhow::anyhow!("猎聘会话抽屉打不开，已重试多次"))
 }
 
-fn scroll_contact_list(page: &Page) -> Result<bool, anyhow::Error> {
+#[derive(Debug, Default, Clone, Copy, Deserialize)]
+struct ScrollOutcome {
+    #[serde(default)]
+    scrolled: bool,
+    #[serde(default)]
+    before_count: usize,
+    #[serde(default)]
+    after_count: usize,
+}
+
+fn scroll_contact_list(page: &Page) -> Result<ScrollOutcome, anyhow::Error> {
     let value = page.run_js_await(
         r#"
         (async () => {
-            const item = document.querySelector(".im-ui-contact-list-item");
-            if (!item) return false;
+            const itemsBefore = document.querySelectorAll(".im-ui-contact-list-item");
+            const before_count = itemsBefore.length;
+            const item = itemsBefore[0];
+            if (!item) return { scrolled: false, before_count, after_count: before_count };
             let el = item;
             while (el && el.scrollHeight <= el.clientHeight + 5) el = el.parentElement;
-            if (!el) return false;
+            if (!el) return { scrolled: false, before_count, after_count: before_count };
             const before = el.scrollTop;
             el.scrollTop += el.clientHeight;
             await new Promise((resolve) => setTimeout(resolve, 650));
-            return el.scrollTop !== before;
+            const after_count = document.querySelectorAll(".im-ui-contact-list-item").length;
+            return { scrolled: el.scrollTop !== before, before_count, after_count };
         })()
         "#,
     )?;
     let raw = value.get("value").cloned().unwrap_or(value);
-    Ok(raw.as_bool().unwrap_or(false))
+    Ok(serde_json::from_value(raw).unwrap_or_default())
 }
 
 fn is_resume_preview(text: &str) -> bool {
@@ -382,7 +581,7 @@ pub async fn sync_chat_status_on_page(page: &Page) -> Result<LiepinStatusSyncRes
     browser::navigate_with_retry(page, LIEPIN_USER_HOME_URL, 2).context("打开猎聘个人中心失败")?;
     let mut since = open_chat_drawer(page)?;
 
-    let local_jobs = job_detail_dao::list()?;
+    let mut local_jobs = job_detail_dao::list()?;
     let mut pending_local_unread: HashSet<String> = sync_state_dao::list_signals()
         .into_values()
         .filter(|sig| {
@@ -397,12 +596,14 @@ pub async fn sync_chat_status_on_page(page: &Page) -> Result<LiepinStatusSyncRes
     let mut signals_to_save: Vec<SyncedJobSignal> = Vec::new();
     let mut max_seen_ts = watermark_ms;
     let mut scan_completed_cleanly = false;
+    let mut stagnant_dom_scrolls = 0usize;
 
-    for _scroll_round in 0..MAX_SCROLL_PAGES {
+    for scroll_round in 0..MAX_SCROLL_PAGES {
         if is_job_task_stop_requested() {
             break;
         }
-        let batch = match read_recorded_contact_body(page, since)? {
+        let wait_ms = contact_api_wait_ms(scroll_round, stagnant_dom_scrolls);
+        let batch = match read_recorded_contact_body(page, since, wait_ms)? {
             Some(body) => match parse_liepin_contact_list(&body) {
                 Ok(entries) => entries,
                 Err(_) => collect_liepin_contacts_from_dom(page)?,
@@ -428,39 +629,19 @@ pub async fn sync_chat_status_on_page(page: &Page) -> Result<LiepinStatusSyncRes
                 }
             }
 
-            let Some(local_job) = match_local_liepin_job(&entry, &local_jobs) else {
-                continue;
-            };
-            pending_local_unread.remove(&local_job.id);
-            result.matched_jobs += 1;
-
             let preview = entry.last_message.as_deref().unwrap_or("");
             let is_replied = entry.unread_count > 0 || entry.last_message_received == Some(true);
             let rejected = is_replied && is_explicit_rejection(preview);
-            if rejected {
-                let rejected_ts = if entry.last_message_at > 0 {
-                    entry.last_message_at
-                } else {
-                    chrono::Utc::now().timestamp_millis()
-                };
-                let _ = crate::dao::company_history_dao::mark_rejected(
-                    &local_job.id,
-                    &local_job.company_name,
-                    PLATFORM,
-                    &local_job.title,
-                    rejected_ts,
-                );
-            }
             let invited = is_replied && is_interview_invite(preview);
-            if invited {
-                result.interview_detected += 1;
-            }
-
             let resume_sent = is_resume_preview(preview);
-            if is_replied || resume_sent {
-                let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+            let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+
+            let resolved_job = if let Some(local_job) = match_local_liepin_job(&entry, &local_jobs) {
+                pending_local_unread.remove(&local_job.id);
+                result.matched_jobs += 1;
+
                 let mut job_changed = false;
-                let _ = job_detail_dao::patch_by_id(&local_job.id, |job| {
+                let updated = job_detail_dao::patch_by_id(&local_job.id, |job| {
                     let mut changed = false;
                     if is_replied && !job.is_reply {
                         job.is_reply = true;
@@ -473,19 +654,80 @@ pub async fn sync_chat_status_on_page(page: &Page) -> Result<LiepinStatusSyncRes
                         }
                         changed = true;
                     }
+                    changed |= fill_if_empty_or_placeholder(
+                        &mut job.title,
+                        Some(&entry.job_title),
+                        &["猎聘沟通岗位"],
+                    );
+                    changed |= fill_if_empty_or_placeholder(
+                        &mut job.company_name,
+                        Some(&entry.company),
+                        &["猎聘会话"],
+                    );
+                    changed |= fill_if_empty_or_placeholder(
+                        &mut job.salary,
+                        entry.salary.as_deref(),
+                        &[],
+                    );
+                    if job.location.as_deref().is_none_or(str::is_empty) && entry.location.is_some()
+                    {
+                        job.location = entry.location.clone();
+                        changed = true;
+                    }
                     if changed {
                         job.updated_at = now.clone();
                     }
                     job_changed = changed;
                     changed
-                });
+                })?;
                 if job_changed {
                     result.jobs_updated += 1;
+                    if let Some(updated_job) = updated {
+                        if let Some(slot) = local_jobs.iter_mut().find(|item| item.id == local_job.id)
+                        {
+                            *slot = updated_job;
+                        }
+                    }
                 }
+                Some(local_job)
+            } else if let Some(backfilled) =
+                build_backfill_liepin_job(&entry, is_replied, resume_sent, &now)
+            {
+                if job_detail_dao::create(backfilled.clone()).is_ok() {
+                    result.jobs_inserted += 1;
+                    local_jobs.push(backfilled.clone());
+                    Some(backfilled)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let Some(target_job) = resolved_job else {
+                continue;
+            };
+
+            if rejected {
+                let rejected_ts = if entry.last_message_at > 0 {
+                    entry.last_message_at
+                } else {
+                    chrono::Utc::now().timestamp_millis()
+                };
+                let _ = crate::dao::company_history_dao::mark_rejected(
+                    &target_job.id,
+                    &target_job.company_name,
+                    PLATFORM,
+                    &target_job.title,
+                    rejected_ts,
+                );
+            }
+            if invited {
+                result.interview_detected += 1;
             }
 
             signals_to_save.push(build_liepin_sync_signal(
-                &local_job.id,
+                &target_job.id,
                 &entry,
                 rejected,
                 invited,
@@ -500,7 +742,13 @@ pub async fn sync_chat_status_on_page(page: &Page) -> Result<LiepinStatusSyncRes
             break;
         }
         since = install_request_recorder(page)?;
-        if !scroll_contact_list(page)? {
+        let scroll = scroll_contact_list(page)?;
+        if scroll.after_count <= scroll.before_count {
+            stagnant_dom_scrolls += 1;
+        } else {
+            stagnant_dom_scrolls = 0;
+        }
+        if !scroll.scrolled && scroll.after_count <= scroll.before_count {
             scan_completed_cleanly = true;
             break;
         }
@@ -519,15 +767,19 @@ pub async fn sync_chat_status_on_page(page: &Page) -> Result<LiepinStatusSyncRes
         last_synced_at: Some(Local::now().format("%Y-%m-%d %H:%M:%S").to_string()),
         watermark_ms: next_watermark_ms,
         last_scanned: result.scanned,
-        last_updated: result.jobs_updated,
+        last_updated: result.jobs_updated + result.jobs_inserted,
         last_unread_total: result.unread_total,
         last_error: None,
         ..Default::default()
     })?;
 
     logger::info(format!(
-        "猎聘零点击同步完成：扫描 {} 个会话，匹配 {} 个岗位，更新 {} 条，未读 {} 条",
-        result.scanned, result.matched_jobs, result.jobs_updated, result.unread_total
+        "猎聘零点击同步完成：扫描 {} 个会话，匹配 {} 个岗位，补录 {} 条，更新 {} 条，未读 {} 条",
+        result.scanned,
+        result.matched_jobs,
+        result.jobs_inserted,
+        result.jobs_updated,
+        result.unread_total
     ))?;
     Ok(result)
 }
@@ -616,12 +868,16 @@ mod tests {
         // Ambiguous company with no title hint must return None
         let ambiguous = LiepinListEntry {
             imid: "im-1".into(),
+            job_id: None,
             company: "星辰科技".into(),
             job_title: String::new(),
+            salary: None,
+            location: None,
             unread_count: 1,
             last_message: Some("方便聊聊吗".into()),
             last_message_at: 1_000,
             last_message_received: Some(true),
+            from_api: true,
         };
         assert!(match_local_liepin_job(&ambiguous, &jobs).is_none());
 
@@ -649,12 +905,16 @@ mod tests {
         // T1-CF12-02: unread badge count and watermark timestamp preserved
         let entry = LiepinListEntry {
             imid: "im-unread".into(),
+            job_id: None,
             company: "星辰科技".into(),
             job_title: "Rust 后端".into(),
+            salary: None,
+            location: None,
             unread_count: 3,
             last_message: Some("您好，请发份简历".into()),
             last_message_at: 1_732_690_123_000,
             last_message_received: Some(true),
+            from_api: true,
         };
         let signal = build_liepin_sync_signal("liepin:1", &entry, false, false);
         assert_eq!(signal.job_id, "liepin:1");
@@ -674,5 +934,85 @@ mod tests {
         let rejected_sig = build_liepin_sync_signal("liepin:3", &entry, true, false);
         assert_eq!(rejected_sig.platform_status_tag.as_deref(), Some("不合适"));
         assert!(rejected_sig.rejected_by_platform);
+    }
+
+    #[test]
+    fn liepin_backfill_creates_stable_id_without_task_attribution_and_matches_idempotently() {
+        // Contact without jobId gets stable `liepin:im:<imid>` ID
+        let api_contact = LiepinListEntry {
+            imid: "mobile-9001".into(),
+            job_id: None,
+            company: "星云智能".into(),
+            job_title: "高级 Rust 工程师".into(),
+            salary: Some("30-45k".into()),
+            location: Some("上海".into()),
+            unread_count: 2,
+            last_message: Some("方便约个面试吗".into()),
+            last_message_at: 1_700_000_000_000,
+            last_message_received: Some(true),
+            from_api: true,
+        };
+        let created =
+            build_backfill_liepin_job(&api_contact, true, false, "2026-12-03 10:00:00").unwrap();
+        assert_eq!(created.id, "liepin:im:mobile-9001");
+        assert_eq!(created.platform, "liepin");
+        assert_eq!(created.source_task_id, None);
+        assert_eq!(created.greet_mode, None);
+        assert!(created.is_reply);
+        assert!(!created.created_at.starts_with("2026-12-03"));
+
+        // Subsequent sync matches the backfilled job by exact stable ID even if another company job exists
+        let local_jobs = vec![
+            created.clone(),
+            liepin_job("liepin:other-1", "星云智能", "前端工程师"),
+        ];
+        let matched = match_local_liepin_job(&api_contact, &local_jobs).unwrap();
+        assert_eq!(matched.id, "liepin:im:mobile-9001");
+
+        // Contact with parsed jobId uses `liepin:<jobId>` and matches `.shtml` OfferFlow records
+        let body_with_job_id = r#"{
+            "flag": 1,
+            "data": {
+                "list": [
+                    {
+                        "oppositeImId": "im-777",
+                        "jobId": 1979771045,
+                        "company": "皓元医药",
+                        "jobTitle": "AI 工程师",
+                        "lastMsg": "您好",
+                        "lastMsgTime": 0,
+                        "unReadCnt": 0
+                    }
+                ]
+            }
+        }"#;
+        let parsed = parse_liepin_contact_list(body_with_job_id).unwrap();
+        assert_eq!(parsed[0].job_id.as_deref(), Some("1979771045"));
+        let created_with_jid =
+            build_backfill_liepin_job(&parsed[0], false, false, "2026-12-03 10:00:00").unwrap();
+        assert_eq!(created_with_jid.id, "liepin:1979771045");
+        assert_eq!(created_with_jid.created_at, "2000-01-01 00:00:00");
+
+        let shtml_local = vec![liepin_job("liepin:1979771045.shtml", "皓元医药", "AI 工程师")];
+        assert_eq!(
+            match_local_liepin_job(&parsed[0], &shtml_local).map(|j| j.id),
+            Some("liepin:1979771045.shtml".to_string())
+        );
+
+        // DOM fallback entries must not backfill phantom jobs
+        let dom_only = LiepinListEntry {
+            from_api: false,
+            ..api_contact
+        };
+        assert!(build_backfill_liepin_job(&dom_only, true, false, "2026-12-03 10:00:00").is_none());
+    }
+
+    #[test]
+    fn contact_api_wait_ms_shortens_after_stagnant_scrolls() {
+        assert_eq!(contact_api_wait_ms(0, 0), API_WAIT_MS);
+        assert_eq!(contact_api_wait_ms(1, 0), SCROLL_API_WAIT_MS);
+        assert_eq!(contact_api_wait_ms(2, 1), STAGNANT_SCROLL_API_WAIT_MS);
+        assert!(STAGNANT_SCROLL_API_WAIT_MS < SCROLL_API_WAIT_MS);
+        assert!(SCROLL_API_WAIT_MS < API_WAIT_MS);
     }
 }

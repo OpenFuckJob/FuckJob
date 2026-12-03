@@ -362,6 +362,7 @@ pub fn init_browser_session(config: &BrowserConfig) -> Result<()> {
                 .read()
                 .ok()
                 .and_then(|port| *port)
+                .filter(|&port| port > 0)
                 .is_some_and(is_cdp_port_active);
             if active_port {
                 return Ok(());
@@ -567,30 +568,89 @@ fn probe_debug_port(port: u16) -> DebugPortProbe {
     }
 }
 
+fn looks_like_browser_process_cmd(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let candidate = if trimmed.starts_with('"') {
+        // Windows `tasklist /FO CSV /NH`: `"chrome.exe","1234",...`
+        trimmed
+            .split(',')
+            .next()
+            .map(|col| col.trim().trim_matches('"'))
+            .unwrap_or_default()
+    } else {
+        // Unix `ps -p <pid> -o command=`: strip CLI flags first so arguments mentioning
+        // "chrome" (e.g. `grep chrome`) cannot spoof a browser process.
+        let before_flags = trimmed
+            .split(" --")
+            .next()
+            .unwrap_or(trimmed)
+            .split(" -")
+            .next()
+            .unwrap_or(trimmed)
+            .trim();
+        let lower_prefix = before_flags.to_ascii_lowercase();
+        if lower_prefix.contains(".app/") || lower_prefix.contains(".exe") {
+            before_flags
+        } else {
+            before_flags.split_whitespace().next().unwrap_or_default()
+        }
+    };
+    let lower = candidate.to_ascii_lowercase();
+    [
+        "chrome",
+        "chromium",
+        "msedge",
+        "microsoft edge",
+        "microsoft-edge",
+        "brave",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+#[cfg(any(windows, test))]
+fn tasklist_csv_matches_browser_pid(stdout: &str, pid: u32) -> bool {
+    let pid_str = pid.to_string();
+    stdout.lines().any(|line| {
+        let mut cols = line.split(',');
+        let image = cols.next().unwrap_or_default();
+        let row_pid = cols
+            .next()
+            .map(|col| col.trim().trim_matches('"'))
+            .unwrap_or_default();
+        row_pid == pid_str && looks_like_browser_process_cmd(image)
+    })
+}
+
 fn is_process_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
     #[cfg(unix)]
     {
-        Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
-    }
-    #[cfg(windows)]
-    {
-        Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+        Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "command="])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
             .is_ok_and(|output| {
                 output.status.success()
-                    && String::from_utf8_lossy(&output.stdout).contains(&pid.to_string())
+                    && looks_like_browser_process_cmd(&String::from_utf8_lossy(&output.stdout))
+            })
+    }
+    #[cfg(windows)]
+    {
+        Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .is_ok_and(|output| {
+                output.status.success()
+                    && tasklist_csv_matches_browser_pid(&String::from_utf8_lossy(&output.stdout), pid)
             })
     }
     #[cfg(not(any(unix, windows)))]
@@ -682,6 +742,20 @@ fn save_managed_browser_record(record: &ManagedBrowserRecord) -> Result<()> {
     let content = serde_json::to_vec(record)?;
     fs::write(path, content)?;
     Ok(())
+}
+
+fn remove_managed_browser_record_at(path: &std::path::Path) {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {}
+    }
+}
+
+fn remove_managed_browser_record() {
+    if let Ok(path) = managed_browser_record_path() {
+        remove_managed_browser_record_at(&path);
+    }
 }
 
 fn browser_executable(config: &BrowserConfig) -> Result<PathBuf> {
@@ -989,6 +1063,7 @@ fn ensure_managed_browser_for_task(config: &BrowserConfig) -> Result<u16> {
     let port = ACTIVE_DEBUG_PORT
         .read()
         .map_err(|e| anyhow!("获取浏览器调试端口读锁失败: {}", e))?
+        .filter(|&port| port > 0)
         .ok_or_else(|| anyhow!("浏览器已初始化但调试端口未知"))?;
     if !is_cdp_port_active(port) {
         return Err(anyhow!("浏览器调试端口 {port} 不可用"));
@@ -1052,8 +1127,10 @@ fn restore_browser_session(mut browser: ChromiumPage, error: Option<&anyhow::Err
         }
     );
     let task_leases_active = ACTIVE_TASK_BROWSER_LEASES.load(Ordering::Acquire) > 0;
+    let mut closed_now = false;
     *session = if !task_leases_active && close_requested {
         browser.close_browser();
+        closed_now = true;
         BrowserSession::Empty
     } else if error.is_some_and(|err| !reuse_browser_session_after_error(err)) {
         // Discard the broken CDP connection, but do not terminate the managed
@@ -1063,6 +1140,12 @@ fn restore_browser_session(mut browser: ChromiumPage, error: Option<&anyhow::Err
     } else {
         BrowserSession::Ready(browser)
     };
+    if closed_now {
+        if let Ok(mut guard) = ACTIVE_DEBUG_PORT.write() {
+            *guard = None;
+        }
+        remove_managed_browser_record();
+    }
 
     Ok(())
 }
@@ -1082,16 +1165,27 @@ pub fn close_browser_session() -> Result<()> {
         .write()
         .map_err(|e| anyhow!("获取浏览器会话写锁失败: {}", e))?;
 
+    let mut closed_now = false;
     match std::mem::replace(&mut *session, BrowserSession::Empty) {
         BrowserSession::Ready(mut browser) => {
             browser.close_browser();
+            closed_now = true;
         }
         BrowserSession::InUse { .. } => {
             *session = BrowserSession::InUse {
                 close_requested: true,
             };
         }
-        BrowserSession::Empty => {}
+        BrowserSession::Empty => {
+            closed_now = true;
+        }
+    }
+    drop(session);
+    if closed_now {
+        if let Ok(mut guard) = ACTIVE_DEBUG_PORT.write() {
+            *guard = None;
+        }
+        remove_managed_browser_record();
     }
 
     Ok(())
@@ -1143,6 +1237,7 @@ pub fn force_close_browser_session() -> Result<()> {
     if let Ok(mut guard) = ACTIVE_DEBUG_PORT.write() {
         *guard = None;
     }
+    remove_managed_browser_record();
 
     Ok(())
 }
@@ -1342,34 +1437,12 @@ where
     unreachable!("total is at least 1")
 }
 
-// 开启一个tab 执行op后 关闭tab
+// 开启一个独立标签页执行 op 后关闭（即使其他调用方正持有 with_browser 锚点，也直接经由活跃 CDP 端口连接）
 pub async fn with_new_tab<T, F>(op: F) -> Result<T>
 where
     F: for<'a> FnOnce(&'a Page) -> Pin<Box<dyn Future<Output = Result<T>> + 'a>>,
 {
-    let config = load_browser_config()?;
-    init_browser_session(&config)?;
-    let tab = {
-        let session = BROWSER_SESSION
-            .read()
-            .map_err(|e| anyhow!("获取浏览器会话读锁失败: {}", e))?;
-        let BrowserSession::Ready(browser) = &*session else {
-            return Err(anyhow!("浏览器尚未初始化"));
-        };
-        new_stealth_tab(browser)?
-    };
-
-    let result = op(&tab).await;
-    if let Err(ref err) = result {
-        invalidate_browser_session_if_disconnected(err);
-    }
-    let close_result = close_task_target(&tab);
-
-    match (result, close_result) {
-        (Ok(value), Ok(())) => Ok(value),
-        (Err(err), _) => Err(err),
-        (Ok(_), Err(err)) => Err(err),
-    }
+    with_task_browser(|_, tab| op(tab)).await
 }
 
 fn invalidate_browser_session_if_disconnected(error: &anyhow::Error) {
@@ -1809,8 +1882,90 @@ mod tests {
     }
 
     #[test]
-    fn is_process_alive_distinguishes_zero_and_current_process() {
+    fn is_process_alive_rejects_zero_and_non_browser_reused_pids() {
         assert!(!is_process_alive(0));
-        assert!(is_process_alive(std::process::id()));
+        // Current test runner PID is not a browser process; PID reuse by another app must not block Chrome launch.
+        assert!(!is_process_alive(std::process::id()));
+    }
+
+    #[test]
+    fn looks_like_browser_process_cmd_matches_chromium_browsers_only() {
+        for browser_cmd in [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --remote-debugging-port=9876",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge --user-data-dir=/tmp/p",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser --no-first-run",
+            "/usr/bin/google-chrome-stable --remote-debugging-port=9876",
+            "/usr/bin/chromium-browser --no-sandbox",
+            "/usr/bin/microsoft-edge --remote-debugging-port=9876",
+            "/usr/bin/brave-browser --remote-debugging-port=9876",
+            "\"chrome.exe\",\"4321\",\"Console\",\"1\",\"120,000 K\"",
+            "\"msedge.exe\",\"4321\",\"Console\",\"1\",\"98,000 K\"",
+            "\"chromium.exe\",\"4321\",\"Console\",\"1\",\"80,000 K\"",
+            "\"brave.exe\",\"4321\",\"Console\",\"1\",\"110,000 K\"",
+        ] {
+            assert!(
+                looks_like_browser_process_cmd(browser_cmd),
+                "should match browser command: {browser_cmd}"
+            );
+        }
+
+        for non_browser_cmd in [
+            "",
+            "   ",
+            "/usr/sbin/syslogd",
+            "/bin/zsh -c ls",
+            "node /Users/dev/chrome-helper.js",
+            "grep -i chrome /var/log/system.log",
+            "cargo test -- browser::chrome",
+            "\"notepad.exe\",\"4321\",\"Console\",\"1\",\"5,000 K\"",
+            "\"svchost.exe\",\"4321\",\"Services\",\"0\",\"15,000 K\"",
+            "INFO: No tasks are running which match the specified criteria.",
+        ] {
+            assert!(
+                !looks_like_browser_process_cmd(non_browser_cmd),
+                "should reject non-browser command: {non_browser_cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn remove_managed_browser_record_at_deletes_file_and_ignores_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let record_path = dir.path().join("rpa-browser.json");
+        fs::write(
+            &record_path,
+            serde_json::to_vec(&ManagedBrowserRecord {
+                pid: 4242,
+                port: DEFAULT_RPA_DEBUG_PORT,
+                user_data_dir: "/tmp/profile".to_string(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(record_path.exists());
+
+        remove_managed_browser_record_at(&record_path);
+        assert!(!record_path.exists());
+
+        // Second removal on missing file must be a clean no-op.
+        remove_managed_browser_record_at(&record_path);
+        assert!(!record_path.exists());
+    }
+
+    #[test]
+    fn tasklist_csv_matcher_requires_exact_pid_and_browser_image() {
+        let chrome_row = "\"chrome.exe\",\"4321\",\"Console\",\"1\",\"120,000 K\"\r\n";
+        assert!(tasklist_csv_matches_browser_pid(chrome_row, 4321));
+        assert!(!tasklist_csv_matches_browser_pid(chrome_row, 432));
+
+        let edge_row = "\"msedge.exe\",\"9900\",\"Console\",\"1\",\"90,000 K\"\r\n";
+        assert!(tasklist_csv_matches_browser_pid(edge_row, 9900));
+
+        let reused_row = "\"notepad.exe\",\"4321\",\"Console\",\"1\",\"5,000 K\"\r\n";
+        assert!(!tasklist_csv_matches_browser_pid(reused_row, 4321));
+        assert!(!tasklist_csv_matches_browser_pid(
+            "INFO: No tasks are running which match the specified criteria.",
+            4321
+        ));
     }
 }

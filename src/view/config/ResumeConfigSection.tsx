@@ -25,7 +25,7 @@ export function ResumeConfigSection({
   const contentLength = config.resume_content?.length ?? 0;
 
   return (
-    <Space direction="vertical" size="large" className="w-full">
+    <Space orientation="vertical" size="large" className="w-full">
       <Title
         level={4}
         className="text-slate-900! m-0! flex items-center gap-2"
@@ -58,20 +58,13 @@ export function ResumeConfigSection({
         </div>
       </div>
 
-      <Form.Item label="PDF 简历" name={["resume_config", "resume_path"]}>
-        <Input
-          readOnly
-          placeholder="选择 PDF 简历文件"
-          addonAfter={
-            <Button
-              type="link"
-              size="small"
-              onClick={() => void onSelectResumePdf()}
-            >
-              选择 PDF
-            </Button>
-          }
-        />
+      <Form.Item label="PDF 简历">
+        <Space.Compact style={{ width: "100%" }}>
+          <Form.Item noStyle name={["resume_config", "resume_path"]}>
+            <Input readOnly placeholder="选择 PDF 简历文件" />
+          </Form.Item>
+          <Button onClick={() => void onSelectResumePdf()}>选择 PDF</Button>
+        </Space.Compact>
       </Form.Item>
 
       <Form.Item
@@ -118,6 +111,22 @@ export function ResumeConfigSection({
           onChange={(event) =>
             onChange({
               boss_attachment_resume_name: event.target.value || null,
+            })
+          }
+        />
+      </Form.Item>
+
+      <Form.Item
+        label="前程无忧简历名"
+        name={["resume_config", "job51_resume_name"]}
+      >
+        <Input
+          allowClear
+          placeholder="例如：张三_后端开发简历"
+          title="优先按简历名称匹配，留空时使用默认简历"
+          onChange={(event) =>
+            onChange({
+              job51_resume_name: event.target.value || null,
             })
           }
         />

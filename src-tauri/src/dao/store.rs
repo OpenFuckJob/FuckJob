@@ -154,6 +154,11 @@ impl<T: Serialize + DeserializeOwned + Identifiable + Clone> JsonStore<T> {
         Ok((*self.load_all_arc_unlocked()?).clone())
     }
 
+    /// 零拷贝共享读取全部数据：命中内存缓存时直接返回 `Arc<Vec<T>>`，避免深拷贝整张表。
+    pub fn load_all_shared(&self) -> Result<Arc<Vec<T>>> {
+        self.load_all_arc_unlocked()
+    }
+
     fn load_all_arc_unlocked(&self) -> Result<Arc<Vec<T>>> {
         let meta = match fs::metadata(&self.file_path) {
             Ok(meta) => meta,
@@ -727,5 +732,47 @@ mod tests {
             corrupt_payload,
             "corrupt JSON on disk must not be wiped on load_all error"
         );
+    }
+
+    #[test]
+    fn load_all_shared_reuses_arc_on_cache_hit_and_allocates_fresh_arc_after_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = setup(tmp.path());
+
+        store
+            .insert(TestItem {
+                id: "1".into(),
+                name: "Alice".into(),
+            })
+            .unwrap();
+
+        let first = store.load_all_shared().unwrap();
+        let second = store.load_all_shared().unwrap();
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "consecutive load_all_shared cache hits must share the exact same Arc<Vec<T>>"
+        );
+        assert_eq!(store.disk_read_count(), 0);
+
+        // After a write, load_all_shared must return a fresh Arc reflecting the updated items
+        store
+            .insert(TestItem {
+                id: "2".into(),
+                name: "Bob".into(),
+            })
+            .unwrap();
+        let after_write_1 = store.load_all_shared().unwrap();
+        let after_write_2 = store.load_all_shared().unwrap();
+        assert!(
+            !Arc::ptr_eq(&first, &after_write_1),
+            "write must publish a fresh Arc<Vec<T>> snapshot"
+        );
+        assert!(
+            Arc::ptr_eq(&after_write_1, &after_write_2),
+            "consecutive reads after write must share the new Arc<Vec<T>>"
+        );
+        assert_eq!(first.len(), 1);
+        assert_eq!(after_write_1.len(), 2);
+        assert_eq!(store.disk_read_count(), 0);
     }
 }
