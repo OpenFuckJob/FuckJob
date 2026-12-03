@@ -148,6 +148,7 @@ function createProps(overrides: Partial<CommandPaletteProps> = {}): CommandPalet
     onOpenInsights: vi.fn(),
     onOpenManualReview: vi.fn(),
     onOpenQuickFilter: vi.fn(),
+    onOpenInterviewAgenda: vi.fn(),
     onOpenOfferComparison: vi.fn(),
     onOpenDecisionAudit: vi.fn(),
     onSendDailyDigest: vi.fn(),
@@ -801,5 +802,32 @@ describe("CommandPalette", () => {
 
     fireEvent.change(input, { target: { value: "高匹配" } });
     expect(screen.getByText("筛选 · 高匹配岗位")).toBeInTheDocument();
+  });
+
+  it("triggers 打开面试日程 action via click and keyword aliases, and matches custom job tags locally", () => {
+    const taggedJob = makeJob(21, {
+      id: "boss:tagged-21",
+      company_name: "云帆科技",
+      title: "核心系统工程师",
+      tags: ["梦中情司", "内推"],
+    });
+    const props = createProps({ jobs: [taggedJob] });
+    render(<CommandPalette {...props} />);
+
+    expect(screen.getByText("打开面试日程")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("打开面试日程"));
+    expect(props.onOpenInterviewAgenda).toHaveBeenCalledTimes(1);
+    expect(props.onClose).toHaveBeenCalledTimes(1);
+
+    const input = screen.getByRole("textbox", { name: "搜索命令或岗位" });
+    fireEvent.change(input, { target: { value: "agenda" } });
+    expect(screen.getByText("打开面试日程")).toBeInTheDocument();
+
+    fireEvent.change(input, { target: { value: "冲突" } });
+    expect(screen.getByText("打开面试日程")).toBeInTheDocument();
+
+    fireEvent.change(input, { target: { value: "梦中情司" } });
+    expect(screen.getByText("核心系统工程师")).toBeInTheDocument();
+    expect(screen.getByText("标签")).toBeInTheDocument();
   });
 });

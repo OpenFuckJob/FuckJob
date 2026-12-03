@@ -1,8 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import type { JobListItem } from "../types/job-detail";
 import {
+  buildBatchInterviewsIcs,
   buildInterviewIcs,
+  collectAllUpcomingInterviews,
   combineInterviewAt,
+  detectAgendaConflicts,
+  exportBatchInterviewsIcsFile,
   exportInterviewIcsFile,
   findNextInterviewForJob,
   findNextUpcomingInterview,
@@ -344,6 +348,177 @@ describe("buildInterviewIcs & exportInterviewIcsFile", () => {
         ([node]) => node instanceof HTMLAnchorElement,
       )?.[0] as HTMLAnchorElement | undefined;
       expect(appendedAnchor?.download).toBe("面试-星辰-科技-前端-架构师-二面.ics");
+    } finally {
+      clickSpy.mockRestore();
+      appendSpy.mockRestore();
+      URL.createObjectURL = originalCreate;
+      URL.revokeObjectURL = originalRevoke;
+    }
+  });
+});
+
+describe("collectAllUpcomingInterviews, detectAgendaConflicts & buildBatchInterviewsIcs", () => {
+  it("collects all active rounds, falls back to legacy interview_at, skips closed jobs/rounds, includes 30m lookback, and assigns buckets", () => {
+    const jobs: JobListItem[] = [
+      // Started 20 minutes ago -> included in "today"
+      makeJob({
+        id: "boss:ongoing",
+        company_name: "正在面科技",
+        interview_at: "2026-12-02 09:40 现场一面",
+      }),
+      // Started 45 minutes ago -> excluded (>30m lookback)
+      makeJob({
+        id: "boss:too-old",
+        company_name: "已结束科技",
+        interview_at: "2026-12-02 09:15 一面",
+      }),
+      // Rejected / archived jobs -> excluded
+      makeJob({
+        id: "boss:rejected",
+        effective_stage: "rejected",
+        interview_at: "2026-12-02 14:00 一面",
+      }),
+      makeJob({
+        id: "boss:archived",
+        effective_stage: "archived",
+        interview_at: "2026-12-03 14:00 一面",
+      }),
+      // Multi-round job: collects BOTH active rounds, ignores passed/rejected and does NOT duplicate legacy interview_at
+      makeJob({
+        id: "boss:multi",
+        company_name: "星澜科技",
+        interview_at: "2026-12-02 15:00 旧时间",
+        interview_rounds: [
+          {
+            id: "r-pass",
+            round_name: "一面",
+            scheduled_at: "2026-12-02 15:00",
+            outcome: "passed",
+          },
+          {
+            id: "r-2",
+            round_name: "二面",
+            scheduled_at: "2026-12-05 14:00",
+            interviewer: "李总监",
+            meeting_link: "https://vc.feishu.cn/j/112233",
+            outcome: "scheduled",
+          },
+          {
+            id: "r-3",
+            round_name: "终面",
+            scheduled_at: "2026-12-12 10:30",
+            outcome: "pending",
+          },
+        ],
+      }),
+      // Legacy fallback when active round has unparseable date
+      makeJob({
+        id: "boss:fallback",
+        company_name: "极光云",
+        interview_at: "2026-12-02 16:00 腾讯会议",
+        interview_rounds: [
+          {
+            id: "r-tbd",
+            round_name: "一面",
+            scheduled_at: "待定",
+            outcome: "scheduled",
+          },
+        ],
+      }),
+    ];
+
+    const items = collectAllUpcomingInterviews(jobs, NOW);
+    expect(items.map((item) => item.key)).toEqual([
+      `boss:ongoing:legacy:${new Date(2026, 11, 2, 9, 40).getTime()}`,
+      `boss:fallback:legacy:${new Date(2026, 11, 2, 16, 0).getTime()}`,
+      `boss:multi:r-2:${new Date(2026, 11, 5, 14, 0).getTime()}`,
+      `boss:multi:r-3:${new Date(2026, 11, 12, 10, 30).getTime()}`,
+    ]);
+
+    expect(items[0].bucket).toBe("today");
+    expect(items[0].roundLabel).toBe("面试");
+    expect(items[1].bucket).toBe("today");
+    expect(items[1].note).toBe("腾讯会议");
+    expect(items[2].bucket).toBe("week");
+    expect(items[2].roundLabel).toBe("二面");
+    expect(items[2].interviewer).toBe("李总监");
+    expect(items[2].meetingLink).toBe("https://vc.feishu.cn/j/112233");
+    expect(items[3].bucket).toBe("later");
+    expect(items[3].roundLabel).toBe("终面");
+  });
+
+  it("detects conflicts strictly under bufferMinutes (<60m conflicts, >=60m does not)", () => {
+    const jobs: JobListItem[] = [
+      makeJob({ id: "boss:a", company_name: "甲公司", interview_at: "2026-12-03 14:00" }),
+      makeJob({ id: "boss:b", company_name: "乙公司", interview_at: "2026-12-03 14:45" }), // 45m after a -> conflict
+      makeJob({ id: "boss:c", company_name: "丙公司", interview_at: "2026-12-03 15:45" }), // 60m after b -> NO conflict
+      makeJob({ id: "boss:d", company_name: "丁公司", interview_at: "2026-12-03 17:00" }), // 75m after c -> NO conflict
+    ];
+
+    const items = collectAllUpcomingInterviews(jobs, NOW);
+    const conflicts = detectAgendaConflicts(items, 60);
+
+    expect(conflicts.size).toBe(2);
+    expect(conflicts.get(items[0].key)?.map((i) => i.job.id)).toEqual(["boss:b"]);
+    expect(conflicts.get(items[1].key)?.map((i) => i.job.id)).toEqual(["boss:a"]);
+    expect(conflicts.has(items[2].key)).toBe(false);
+    expect(conflicts.has(items[3].key)).toBe(false);
+  });
+
+  it("builds valid multi-VEVENT batch .ics and exports with OfferFlow-面试日程-YYYY-MM-DD.ics filename", async () => {
+    const jobs: JobListItem[] = [
+      makeJob({
+        id: "boss:1",
+        company_name: "星辰科技",
+        title: "前端专家",
+        interview_rounds: [
+          {
+            id: "r1",
+            round_name: "一面",
+            scheduled_at: "2026-12-03 14:00",
+            meeting_link: "https://meeting.tencent.com/dm/111",
+            outcome: "scheduled",
+          },
+        ],
+      }),
+      makeJob({
+        id: "liepin:2",
+        platform: "liepin",
+        company_name: "极光云",
+        title: "全栈架构师",
+        interview_at: "2026-12-04 10:30 线上面",
+      }),
+    ];
+
+    const items = collectAllUpcomingInterviews(jobs, NOW);
+    const ics = buildBatchInterviewsIcs(items, NOW);
+
+    expect(ics.endsWith("\r\n")).toBe(true);
+    expect(ics.replace(/\r\n/g, "")).not.toContain("\n");
+    expect(ics.match(/BEGIN:VCALENDAR\r\n/g)).toHaveLength(1);
+    expect(ics.match(/END:VCALENDAR\r\n/g)).toHaveLength(1);
+    expect(ics.match(/BEGIN:VEVENT\r\n/g)).toHaveLength(2);
+    expect(ics.match(/END:VEVENT\r\n/g)).toHaveLength(2);
+    expect(ics).toContain("SUMMARY:面试 · 星辰科技 - 前端专家 · 一面\r\n");
+    expect(ics).toContain("SUMMARY:面试 · 极光云 - 全栈架构师\r\n");
+    expect(ics).toContain("URL:https://meeting.tencent.com/dm/111\r\n");
+
+    const createObjectURL = vi.fn(() => "blob:mock-batch-ics");
+    const revokeObjectURL = vi.fn();
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = createObjectURL;
+    URL.revokeObjectURL = revokeObjectURL;
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    const appendSpy = vi.spyOn(document.body, "appendChild");
+
+    try {
+      const status = await exportBatchInterviewsIcsFile(items, NOW);
+      expect(status).toBe("saved");
+      const appendedAnchor = appendSpy.mock.calls.find(
+        ([node]) => node instanceof HTMLAnchorElement,
+      )?.[0] as HTMLAnchorElement | undefined;
+      expect(appendedAnchor?.download).toBe("OfferFlow-面试日程-2026-12-02.ics");
     } finally {
       clickSpy.mockRestore();
       appendSpy.mockRestore();

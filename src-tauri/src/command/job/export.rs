@@ -313,9 +313,18 @@ fn csv_escape(field: &str) -> String {
     }
 }
 
+fn format_tags_summary(tags: &[String]) -> String {
+    tags.iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .collect::<Vec<_>>()
+        .join(" / ")
+}
+
 fn render_jobs_csv(items: &[JobListItem], scores_by_job_id: &HashMap<&str, u8>) -> String {
     // 加上 UTF-8 BOM，Windows Excel 直接双击打开也不会乱码
-    let mut out = String::from("\u{FEFF}平台,岗位名称,公司名称,薪资,城市,求职方案,推进阶段,沟通状态,AI匹配度,已投简历,面试时间,面试笔记,最新消息,原始链接,创建时间,面试轮次,Offer方案\n");
+    let mut out = String::from("\u{FEFF}平台,岗位名称,公司名称,薪资,城市,求职方案,推进阶段,沟通状态,AI匹配度,已投简历,面试时间,面试笔记,最新消息,原始链接,创建时间,面试轮次,Offer方案,标签\n");
     for item in items {
         let score = scores_by_job_id
             .get(item.job.id.as_str())
@@ -328,6 +337,7 @@ fn render_jobs_csv(items: &[JobListItem], scores_by_job_id: &HashMap<&str, u8>) 
             .as_ref()
             .map(format_offer_package_summary)
             .unwrap_or_default();
+        let tags_summary = format_tags_summary(&item.job.tags);
         let row = [
             platform_label(&item.job),
             item.job.title.as_str(),
@@ -346,6 +356,7 @@ fn render_jobs_csv(items: &[JobListItem], scores_by_job_id: &HashMap<&str, u8>) 
             item.job.created_at.as_str(),
             rounds_summary.as_str(),
             offer_summary.as_str(),
+            tags_summary.as_str(),
         ];
         let line = row
             .iter()
@@ -388,6 +399,10 @@ fn render_jobs_markdown(items: &[JobListItem], scores_by_job_id: &HashMap<&str, 
             out.push_str(&format!("- **求职方案**：{}\n", profile.trim()));
         }
         out.push_str(&format!("- **推进阶段**：{}\n", pipeline_stage_label(item)));
+        let tags_summary = format_tags_summary(&item.job.tags);
+        if !tags_summary.is_empty() {
+            out.push_str(&format!("- **标签**：{tags_summary}\n"));
+        }
         out.push_str(&format!(
             "- **沟通状态**：{}\n",
             communication_status_label(item.communication_status)
@@ -1051,6 +1066,10 @@ pub(super) fn render_job_interview_cheat_sheet(
         "- **推进阶段**：{}\n",
         pipeline_stage_text(effective_stage)
     ));
+    let tags_summary = format_tags_summary(&job.tags);
+    if !tags_summary.is_empty() {
+        out.push_str(&format!("- **标签**：{tags_summary}\n"));
+    }
     if let Some(interview_at) = job
         .interview_at
         .as_deref()
@@ -1413,6 +1432,7 @@ mod tests {
             interview_at: None,
             interview_rounds: Vec::new(),
             offer_package: None,
+            tags: Vec::new(),
             recruiter_active_time: None,
             pre_match_score: None,
             pre_match_reason: None,
@@ -1521,8 +1541,8 @@ mod tests {
 
         let csv = render_jobs_csv(&items, &scores);
         let header_line = csv.lines().next().unwrap();
-        assert!(header_line.ends_with(",面试轮次,Offer方案"));
-        assert_eq!(header_line.split(',').count(), 17);
+        assert!(header_line.ends_with(",面试轮次,Offer方案,标签"));
+        assert_eq!(header_line.split(',').count(), 18);
         assert!(csv.contains("技术一面(通过) @ 2026-12-01 14:00"));
         assert!(csv.contains("复盘:=SUM(A1)"));
         assert!(csv.contains("40.0K*15.0薪(约60.0万/年)"));
@@ -2080,5 +2100,31 @@ mod tests {
         );
         let md_synced = render_job_interview_cheat_sheet(&minimal, None, &[], &signals);
         assert!(md_synced.contains("- **推进阶段**：已约面"));
+        assert!(!md_synced.contains("- **标签**："));
+    }
+
+    #[test]
+    fn exports_custom_tags_in_csv_markdown_and_interview_cheat_sheet_with_formula_guard() {
+        let mut tagged = job("boss-tags-1");
+        tagged.title = "Rust 核心研发".into();
+        tagged.company_name = "星辰科技".into();
+        tagged.tags = vec!["内推".into(), "高薪".into(), "核心组".into()];
+
+        let mut formula_tag = job("boss-tags-formula");
+        formula_tag.tags = vec!["=SUM(A1:A2)".into(), "外企".into()];
+
+        let items = build_job_list_items(vec![tagged.clone(), formula_tag], vec![]);
+        let scores = HashMap::new();
+
+        let csv = render_jobs_csv(&items, &scores);
+        assert!(csv.lines().next().unwrap().ends_with(",Offer方案,标签"));
+        assert!(csv.contains(",内推 / 高薪 / 核心组\n"));
+        assert!(csv.contains(",'=SUM(A1:A2) / 外企\n"));
+
+        let md = render_jobs_markdown(&items, &scores);
+        assert!(md.contains("- **标签**：内推 / 高薪 / 核心组\n"));
+
+        let cheat = render_job_interview_cheat_sheet(&tagged, None, &[], &HashMap::new());
+        assert!(cheat.contains("- **标签**：内推 / 高薪 / 核心组\n"));
     }
 }

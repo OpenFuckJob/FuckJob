@@ -1,5 +1,6 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Badge,
   Button,
   Checkbox,
   Drawer,
@@ -21,6 +22,7 @@ import {
 import type { InputRef, MenuProps } from "antd";
 import {
   BarChartOutlined,
+  BookOutlined,
   CalendarOutlined,
   CheckSquareOutlined,
   DeleteOutlined,
@@ -38,6 +40,7 @@ import {
   SearchOutlined,
   StopOutlined,
   SwapOutlined,
+  TagOutlined,
   ThunderboltOutlined,
 } from "@ant-design/icons";
 import { invoke } from "@tauri-apps/api/core";
@@ -67,12 +70,14 @@ import { DEFAULT_HIGH_MATCH_SCORE } from "../../types/app-config";
 import AnalysisReport, { type AnalysisReportTab } from "./AnalysisReport";
 import { ChatThreadPanel } from "./ChatThread";
 import ConversionInsightsDrawer from "./ConversionInsightsDrawer";
-import JobBrief from "./JobBrief";
+import JobBrief, { PRESET_JOB_TAGS } from "./JobBrief";
 import OfferComparisonDrawer, { hasOfferPackage } from "./OfferComparisonDrawer";
 import { useJobDataRefresh } from "../../hooks/useJobDataRefresh";
 import { IconRefreshSync, PlatformBadgeIcon } from "../../components/icons";
 import { isSafeExternalUrl, openExternalUrl } from "../../lib/external-link";
 import {
+  collectAllUpcomingInterviews,
+  detectAgendaConflicts,
   exportInterviewIcsFile,
   findNextInterviewForJob,
   findNextUpcomingInterview,
@@ -84,6 +89,8 @@ import {
 } from "../../lib/follow-up";
 import { detectJobRiskSignals } from "../../lib/blacklist-presets";
 import "./style.css";
+
+const LazyInterviewAgendaDrawer = lazy(() => import("./InterviewAgendaDrawer"));
 
 /** 与 Rust 侧 BatchAnalysisResult 对应 */
 interface BatchAnalysisResult {
@@ -104,6 +111,50 @@ type AnalysisFilter = "all" | "analyzed" | "not_analyzed" | "high_match";
 export type QuickFilter = "all" | "unread" | "silent" | "interview" | "high_match";
 type SilentThreshold = 24 | 48 | 72;
 type InspectorTab = "detail" | "chat" | "analysis";
+
+export interface SavedJobView {
+  id: string;
+  name: string;
+  search: string;
+  platformFilter: JobPlatform | "all";
+  profileFilter: string;
+  quickFilter: QuickFilter;
+  analysisFilter: AnalysisFilter;
+  tagFilter: string;
+  stageFilter?: JobPipelineStage | "all";
+  communicationStatusFilter?: CommunicationStatus | "all";
+}
+
+const SAVED_VIEWS_STORAGE_KEY = "offerflow.job_saved_views.v1";
+
+function loadSavedJobViews(): SavedJobView[] {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return [];
+    const raw = window.localStorage.getItem(SAVED_VIEWS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is SavedJobView =>
+        Boolean(item) &&
+        typeof item === "object" &&
+        typeof (item as SavedJobView).id === "string" &&
+        typeof (item as SavedJobView).name === "string" &&
+        (item as SavedJobView).name.trim().length > 0,
+    );
+  } catch {
+    return [];
+  }
+}
+
+function persistSavedJobViews(views: SavedJobView[]): void {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return;
+    window.localStorage.setItem(SAVED_VIEWS_STORAGE_KEY, JSON.stringify(views));
+  } catch {
+    // ignore storage quota/privacy mode failures
+  }
+}
 
 const FOCUSED_FILTERS: ReadonlySet<QuickFilter> = new Set([
   "unread",
@@ -590,7 +641,9 @@ function isJobDataManagedDrawerDialog(dialog: Element): boolean {
       dialog.querySelector(".job-inspector-drawer") ||
       dialog.closest(".job-insights-drawer") ||
       dialog.querySelector(".insights-drawer-body") ||
-      dialog.querySelector(".offer-compare-body"),
+      dialog.querySelector(".offer-compare-body") ||
+      dialog.closest(".interview-agenda-drawer") ||
+      dialog.querySelector(".interview-agenda-body"),
   );
 }
 
@@ -789,6 +842,23 @@ const JobKanbanCard = memo(function JobKanbanCard({
           <span className="job-card-chip" title={job.notes}>
             <FileTextOutlined /> 有笔记
           </span>
+        )}
+        {job.tags && job.tags.length > 0 && (
+          <>
+            {job.tags.slice(0, 2).map((tag) => (
+              <Tag key={tag} color="geekblue" className="job-card-custom-tag">
+                {tag}
+              </Tag>
+            ))}
+            {job.tags.length > 2 && (
+              <Tag
+                className="job-card-custom-tag is-overflow"
+                title={job.tags.slice(2).join("、")}
+              >
+                {`+${job.tags.length - 2}`}
+              </Tag>
+            )}
+          </>
         )}
       </div>
 
@@ -1150,6 +1220,8 @@ export interface JobDataPageProps {
   ) => void | boolean | { ok: boolean; warning?: string };
   /** 外部递增此 token 以打开转化复盘抽屉 */
   openInsightsToken?: number;
+  /** 外部递增此 token 以打开面试日程抽屉 */
+  openAgendaToken?: number;
   /** 从命令面板或外部跳转时打开岗位详情抽屉 */
   inspectJobId?: string | null;
   onInspectHandled?: () => void;
@@ -1180,6 +1252,7 @@ export interface JobDataPageProps {
 
 /** 跨 tab 卸载/重挂载记住已消费的 openInsightsToken，避免从工作台跳转首次不触发，也避免切回页签重复弹出 */
 let lastHandledInsightsToken = 0;
+let lastHandledAgendaToken = 0;
 
 const JobDataPage = ({
   aiConfigured,
@@ -1190,6 +1263,7 @@ const JobDataPage = ({
   highMatchScore = DEFAULT_HIGH_MATCH_SCORE,
   onBlacklistCompany,
   openInsightsToken,
+  openAgendaToken,
   inspectJobId,
   onInspectHandled,
   onJobsSummaryChange,
@@ -1236,6 +1310,11 @@ const JobDataPage = ({
   const [communicationStatusFilter, setCommunicationStatusFilter] =
     useState<CommunicationStatus | "all">("all");
   const [analysisFilter, setAnalysisFilter] = useState<AnalysisFilter>("all");
+  const [selectedTag, setSelectedTag] = useState<string>("all");
+  const [savedViews, setSavedViews] = useState<SavedJobView[]>(() => loadSavedJobViews());
+  const [activeSavedViewId, setActiveSavedViewId] = useState<string | null>(null);
+  const [savedViewsPopoverOpen, setSavedViewsPopoverOpen] = useState(false);
+  const [newViewName, setNewViewName] = useState("");
   const [inspectorJobId, setInspectorJobId] = useState<string | null>(null);
   const [focusedJobId, setFocusedJobId] = useState<string | null>(null);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("detail");
@@ -1244,6 +1323,7 @@ const JobDataPage = ({
     seq: number;
   } | null>(null);
   const [insightsOpen, setInsightsOpen] = useState(false);
+  const [agendaOpen, setAgendaOpen] = useState(false);
   const [internalOfferDrawerOpen, setInternalOfferDrawerOpen] = useState(false);
   const offerDrawerOpen = externalOfferDrawerOpen ?? internalOfferDrawerOpen;
   const setOfferDrawerOpen = useCallback(
@@ -1267,6 +1347,9 @@ const JobDataPage = ({
   const [selectedJobIds, setSelectedJobIds] = useState<React.Key[]>([]);
   const [batchAnalyzing, setBatchAnalyzing] = useState(false);
   const [batchUpdatingStage, setBatchUpdatingStage] = useState(false);
+  const [batchUpdatingTags, setBatchUpdatingTags] = useState(false);
+  const [batchTagPopoverOpen, setBatchTagPopoverOpen] = useState(false);
+  const [batchTagValues, setBatchTagValues] = useState<string[]>([]);
   const [batchBlacklisting, setBatchBlacklisting] = useState(false);
   const [batchDeleting, setBatchDeleting] = useState(false);
   const [archivingStale, setArchivingStale] = useState(false);
@@ -1459,6 +1542,18 @@ const JobDataPage = ({
     }
   }, [openInsightsToken]);
 
+  // External trigger for Interview Agenda drawer
+  useEffect(() => {
+    if (
+      typeof openAgendaToken === "number" &&
+      openAgendaToken > 0 &&
+      openAgendaToken !== lastHandledAgendaToken
+    ) {
+      lastHandledAgendaToken = openAgendaToken;
+      setAgendaOpen(true);
+    }
+  }, [openAgendaToken]);
+
   // External jump to chat tab
   useEffect(() => {
     if (!focusJobId || loading) return;
@@ -1627,6 +1722,54 @@ const JobDataPage = ({
     }
   }, [loadJobs, messageApi, onConfigRefresh, selectedJobIds]);
 
+  const handleBatchUpdateTags = useCallback(
+    async (mode: "add" | "remove") => {
+      const ids = selectedJobIds.map(String);
+      const normalized = Array.from(
+        new Set(batchTagValues.map((tag) => tag.trim()).filter(Boolean)),
+      );
+      if (ids.length === 0 || normalized.length === 0) return;
+      setBatchUpdatingTags(true);
+      try {
+        const result = await invoke<CommandResult<number>>("job_batch_update_tags", {
+          ids,
+          addTags: mode === "add" ? normalized : null,
+          removeTags: mode === "remove" ? normalized : null,
+        });
+        if (!result.success) {
+          messageApi.error(
+            commandErrorMessage(
+              result.error,
+              mode === "add" ? "批量添加标签失败" : "批量移除标签失败",
+            ),
+          );
+          return;
+        }
+        const count = result.data ?? ids.length;
+        messageApi.success(
+          mode === "add"
+            ? `已为 ${count} 条岗位添加标签`
+            : `已从 ${count} 条岗位移除标签`,
+        );
+        setBatchTagValues([]);
+        setBatchTagPopoverOpen(false);
+        setSelectedJobIds([]);
+        void loadJobs(false);
+      } catch (error: unknown) {
+        messageApi.error(
+          error instanceof Error
+            ? error.message
+            : mode === "add"
+              ? "批量添加标签失败"
+              : "批量移除标签失败",
+        );
+      } finally {
+        setBatchUpdatingTags(false);
+      }
+    },
+    [batchTagValues, loadJobs, messageApi, selectedJobIds],
+  );
+
   const handleArchiveStale = useCallback(async () => {
     setArchivingStale(true);
     try {
@@ -1759,6 +1902,7 @@ const JobDataPage = ({
     [setOfferDrawerOpen],
   );
   const handleCloseInsights = useCallback(() => setInsightsOpen(false), []);
+  const handleCloseAgenda = useCallback(() => setAgendaOpen(false), []);
   const handleOpenCard = useCallback((job: JobListItem) => openInspector(job), [openInspector]);
   const handleOpenChat = useCallback(
     (job: JobListItem) => openInspector(job, "chat"),
@@ -1782,6 +1926,13 @@ const JobDataPage = ({
       openInspector(job, "detail");
     },
     [openInspector, setOfferDrawerOpen],
+  );
+  const handleInspectAgendaJob = useCallback(
+    (job: JobListItem) => {
+      setAgendaOpen(false);
+      openInspector(job, "detail");
+    },
+    [openInspector],
   );
 
   const defaultSyncPlatform: "boss" | "liepin" | "51job" =
@@ -1877,13 +2028,96 @@ const JobDataPage = ({
     return count;
   }, [analysisFilter, communicationStatusFilter, platformFilter, stageFilter]);
 
+  const availableTags = useMemo(() => {
+    const tagSet = new Set<string>();
+    for (const job of jobs) {
+      for (const raw of job.tags ?? []) {
+        const trimmed = raw.trim();
+        if (trimmed) tagSet.add(trimmed);
+      }
+    }
+    return Array.from(tagSet).sort((a, b) => a.localeCompare(b, "zh-CN"));
+  }, [jobs]);
+
+  const batchTagOptions = useMemo(() => {
+    const merged = new Set<string>([...PRESET_JOB_TAGS, ...availableTags]);
+    return Array.from(merged).map((tag) => ({ label: tag, value: tag }));
+  }, [availableTags]);
+
+  const activeSavedView = useMemo(
+    () => (activeSavedViewId ? savedViews.find((v) => v.id === activeSavedViewId) ?? null : null),
+    [activeSavedViewId, savedViews],
+  );
+
+  const handleSaveCurrentView = useCallback(() => {
+    const trimmedName = newViewName.trim();
+    if (!trimmedName) return;
+    const id = `view-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const nextView: SavedJobView = {
+      id,
+      name: trimmedName,
+      search: keyword,
+      platformFilter,
+      profileFilter: "all",
+      quickFilter,
+      analysisFilter,
+      tagFilter: selectedTag,
+      stageFilter,
+      communicationStatusFilter,
+    };
+    setSavedViews((prev) => {
+      const next = [nextView, ...prev.filter((item) => item.name !== trimmedName)];
+      persistSavedJobViews(next);
+      return next;
+    });
+    setActiveSavedViewId(id);
+    setNewViewName("");
+    messageApi.success(`已保存视图 · ${trimmedName}`);
+  }, [
+    analysisFilter,
+    communicationStatusFilter,
+    keyword,
+    messageApi,
+    newViewName,
+    platformFilter,
+    quickFilter,
+    selectedTag,
+    stageFilter,
+  ]);
+
+  const handleApplySavedView = useCallback((view: SavedJobView) => {
+    setKeyword(view.search ?? "");
+    setPlatformFilter(view.platformFilter ?? "all");
+    setQuickFilter(view.quickFilter ?? "all");
+    setAnalysisFilter(view.analysisFilter ?? "all");
+    setSelectedTag(view.tagFilter ?? "all");
+    setStageFilter(view.stageFilter ?? "all");
+    setCommunicationStatusFilter(view.communicationStatusFilter ?? "all");
+    setActiveSavedViewId(view.id);
+    setSavedViewsPopoverOpen(false);
+  }, []);
+
+  const handleDeleteSavedView = useCallback(
+    (viewId: string) => {
+      setSavedViews((prev) => {
+        const next = prev.filter((item) => item.id !== viewId);
+        persistSavedJobViews(next);
+        return next;
+      });
+      setActiveSavedViewId((prev) => (prev === viewId ? null : prev));
+    },
+    [],
+  );
+
   const resetAllFilters = useCallback(() => {
     setQuickFilter("all");
     setPlatformFilter("all");
     setStageFilter("all");
     setCommunicationStatusFilter("all");
     setAnalysisFilter("all");
+    setSelectedTag("all");
     setKeyword("");
+    setActiveSavedViewId(null);
   }, []);
 
   const filteredJobs = useMemo(
@@ -1927,11 +2161,13 @@ const JobDataPage = ({
             job.company_name.toLowerCase().includes(normalizedKeyword) ||
             (job.notes ?? "").toLowerCase().includes(normalizedKeyword) ||
             (job.latest_message ?? "").toLowerCase().includes(normalizedKeyword) ||
+            (job.tags ?? []).some((tag) => tag.toLowerCase().includes(normalizedKeyword)) ||
             Boolean(activeWorkspaceHitsByJobId[job.id])) &&
           (platformFilter === "all" || getJobPlatform(job) === platformFilter) &&
           (stageFilter === "all" || effectiveStage === stageFilter) &&
           (communicationStatusFilter === "all" ||
             job.communication_status === communicationStatusFilter) &&
+          (selectedTag === "all" || (job.tags ?? []).includes(selectedTag)) &&
           matchesAnalysis
         );
       }),
@@ -1945,6 +2181,7 @@ const JobDataPage = ({
       normalizedKeyword,
       platformFilter,
       quickFilter,
+      selectedTag,
       silentHours,
       stageFilter,
     ],
@@ -1958,6 +2195,7 @@ const JobDataPage = ({
     normalizedKeyword,
     platformFilter,
     quickFilter,
+    selectedTag,
     silentHours,
     stageFilter,
   ]);
@@ -2051,7 +2289,9 @@ const JobDataPage = ({
 
       if (event.key === "Escape") {
         if (hasBlockingModalDialog()) return;
-        if (offerDrawerOpen) {
+        if (agendaOpen) {
+          setAgendaOpen(false);
+        } else if (offerDrawerOpen) {
           setOfferDrawerOpen(false);
         } else if (insightsOpen) {
           setInsightsOpen(false);
@@ -2062,7 +2302,7 @@ const JobDataPage = ({
       }
 
       if (isEditableElement(event.target)) return;
-      if (insightsOpen || offerDrawerOpen || hasBlockingModalDialog()) return;
+      if (insightsOpen || offerDrawerOpen || agendaOpen || hasBlockingModalDialog()) return;
 
       if (event.key === "/") {
         event.preventDefault();
@@ -2136,6 +2376,7 @@ const JobDataPage = ({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
+    agendaOpen,
     defaultSyncPlatform,
     filteredJobs,
     focusedJobId,
@@ -2152,6 +2393,12 @@ const JobDataPage = ({
     viewMode,
   ]);
 
+  const upcomingAgendaItems = useMemo(() => collectAllUpcomingInterviews(jobs), [jobs]);
+  const agendaConflicts = useMemo(
+    () => detectAgendaConflicts(upcomingAgendaItems, 60),
+    [upcomingAgendaItems],
+  );
+  const hasAgendaConflict = agendaConflicts.size > 0;
   const nextUpcomingInterview = useMemo(() => findNextUpcomingInterview(jobs), [jobs]);
   const hasBatchBar = selectedJobIds.length > 0;
   const hasInterviewBanner = Boolean(nextUpcomingInterview);
@@ -2658,6 +2905,67 @@ const JobDataPage = ({
     ],
   );
 
+  const savedViewsPopoverContent = useMemo(
+    () => (
+      <div className="job-saved-views-popover">
+        <div className="job-saved-views-save">
+          <Input
+            size="small"
+            placeholder="输入视图名称"
+            aria-label="视图名称"
+            value={newViewName}
+            onChange={(event) => setNewViewName(event.target.value)}
+            onPressEnter={handleSaveCurrentView}
+          />
+          <Button
+            size="small"
+            type="primary"
+            disabled={!newViewName.trim()}
+            onClick={handleSaveCurrentView}
+          >
+            保存
+          </Button>
+        </div>
+        {savedViews.length === 0 ? (
+          <div className="job-saved-views-empty">暂无已保存视图</div>
+        ) : (
+          <div className="job-saved-views-list">
+            {savedViews.map((view) => (
+              <div
+                key={view.id}
+                className={`job-saved-view-row${activeSavedViewId === view.id ? " is-active" : ""}`}
+              >
+                <button
+                  type="button"
+                  className="job-saved-view-apply"
+                  onClick={() => handleApplySavedView(view)}
+                >
+                  {view.name}
+                </button>
+                <Button
+                  size="small"
+                  type="text"
+                  danger
+                  icon={<DeleteOutlined />}
+                  aria-label={`删除视图 ${view.name}`}
+                  onClick={() => handleDeleteSavedView(view.id)}
+                />
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    ),
+    [
+      activeSavedViewId,
+      handleApplySavedView,
+      handleDeleteSavedView,
+      handleSaveCurrentView,
+      newViewName,
+      savedViews,
+    ],
+  );
+
   const quickPills: Array<{ key: QuickFilter; label: string; count: number; urgent?: boolean }> = [
     { key: "all", label: "全部", count: quickCounts.all },
     { key: "unread", label: "未读优先", count: quickCounts.unread, urgent: quickCounts.unread > 0 },
@@ -2844,6 +3152,42 @@ const JobDataPage = ({
             onChange={(e) => setKeyword(e.target.value)}
           />
 
+          {(availableTags.length > 0 || selectedTag !== "all") && (
+            <Select<string>
+              size="small"
+              aria-label="标签筛选"
+              className="job-tag-filter-select"
+              value={selectedTag}
+              onChange={(value) => {
+                setSelectedTag(value);
+                setActiveSavedViewId(null);
+              }}
+              options={[
+                { label: "全部标签", value: "all" },
+                ...availableTags.map((tag) => ({ label: tag, value: tag })),
+                ...(selectedTag !== "all" && !availableTags.includes(selectedTag)
+                  ? [{ label: selectedTag, value: selectedTag }]
+                  : []),
+              ]}
+            />
+          )}
+
+          <Popover
+            trigger="click"
+            placement="bottomRight"
+            open={savedViewsPopoverOpen}
+            onOpenChange={setSavedViewsPopoverOpen}
+            content={savedViewsPopoverContent}
+          >
+            <Button
+              size="small"
+              icon={<BookOutlined />}
+              className={activeSavedView ? "job-filter-btn is-active" : "job-filter-btn"}
+            >
+              {activeSavedView ? `已选视图 · ${activeSavedView.name}` : "视图"}
+            </Button>
+          </Popover>
+
           <Popover
             trigger="click"
             placement="bottomRight"
@@ -2858,6 +3202,19 @@ const JobDataPage = ({
               {activeSecondaryFilterCount > 0 && <span className="job-filter-dot" />}
             </Button>
           </Popover>
+
+          <Badge dot={hasAgendaConflict} offset={[-2, 2]}>
+            <Button
+              size="small"
+              icon={<CalendarOutlined />}
+              className={hasAgendaConflict ? "job-agenda-btn is-conflict" : "job-agenda-btn"}
+              onClick={() => setAgendaOpen(true)}
+            >
+              {upcomingAgendaItems.length > 0
+                ? `面试日程 · ${upcomingAgendaItems.length}`
+                : "面试日程"}
+            </Button>
+          </Badge>
 
           {viewMode === "kanban" && (
             <>
@@ -2981,6 +3338,50 @@ const JobDataPage = ({
                 批量改阶段 <DownOutlined />
               </Button>
             </Dropdown>
+            <Popover
+              trigger="click"
+              placement="bottomLeft"
+              open={batchTagPopoverOpen}
+              onOpenChange={setBatchTagPopoverOpen}
+              content={
+                <div className="job-batch-tag-popover">
+                  <Select
+                    mode="tags"
+                    size="small"
+                    aria-label="批量编辑标签"
+                    placeholder="输入标签或选择预设"
+                    style={{ width: 240 }}
+                    value={batchTagValues}
+                    options={batchTagOptions}
+                    onChange={setBatchTagValues}
+                  />
+                  <Space size={6}>
+                    <Button
+                      size="small"
+                      type="primary"
+                      loading={batchUpdatingTags}
+                      disabled={batchTagValues.length === 0}
+                      onClick={() => void handleBatchUpdateTags("add")}
+                    >
+                      添加标签
+                    </Button>
+                    <Button
+                      size="small"
+                      danger
+                      loading={batchUpdatingTags}
+                      disabled={batchTagValues.length === 0}
+                      onClick={() => void handleBatchUpdateTags("remove")}
+                    >
+                      移除标签
+                    </Button>
+                  </Space>
+                </div>
+              }
+            >
+              <Button size="small" icon={<TagOutlined />} loading={batchUpdatingTags}>
+                批量标签
+              </Button>
+            </Popover>
             <Button
               size="small"
               icon={<InboxOutlined />}
@@ -3135,7 +3536,14 @@ const JobDataPage = ({
             rowKey="id"
             columns={columns}
             dataSource={filteredJobs}
-            loading={loading || batchAnalyzing || batchDeleting || batchUpdatingStage || batchBlacklisting}
+            loading={
+              loading ||
+              batchAnalyzing ||
+              batchDeleting ||
+              batchUpdatingStage ||
+              batchUpdatingTags ||
+              batchBlacklisting
+            }
             rowSelection={{
               selectedRowKeys: selectedJobIds,
               onChange: setSelectedJobIds,
@@ -3271,6 +3679,7 @@ const JobDataPage = ({
                   <JobBrief
                     job={inspectorJob}
                     analysis={inspectorAnalysis}
+                    allJobs={jobs}
                     hideHeader
                     onDeliveryResolved={(updated) => {
                       handleJobBriefUpdated(updated);
@@ -3351,6 +3760,18 @@ const JobDataPage = ({
           analyses={analyses}
           onInspectJob={handleInspectOfferJob}
         />
+      )}
+
+      {/* ── Unified Interview Agenda Drawer ── */}
+      {agendaOpen && (
+        <Suspense fallback={null}>
+          <LazyInterviewAgendaDrawer
+            open={agendaOpen}
+            onClose={handleCloseAgenda}
+            jobs={jobs}
+            onInspectJob={handleInspectAgendaJob}
+          />
+        </Suspense>
       )}
     </div>
   );

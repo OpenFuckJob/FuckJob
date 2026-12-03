@@ -34,6 +34,7 @@ import OfferComparisonDrawer, {
   formatOfferComparisonMarkdown,
   getOfferDeadlineInfo,
   hasOfferPackage,
+  type OfferAdvisorReport,
 } from "./OfferComparisonDrawer";
 
 let backend: FakeTauriBackend;
@@ -489,5 +490,186 @@ describe("OfferComparisonDrawer component", () => {
     const copied = writeTextMock.mock.calls[0]?.[0] as string;
     expect(copied).toContain("排序方式：匹配优先");
     expect(copied.indexOf("星辰智能")).toBeLessThan(copied.indexOf("极光云"));
+  });
+
+  it("generates AI offer trade-off advice, copies counter-offer script, and switches target Offer", async () => {
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: writeTextMock },
+      configurable: true,
+    });
+
+    const jobA = makeJob({
+      id: "offer-ai-a",
+      company_name: "星辰智能",
+      title: "前端架构师",
+      offer_package: {
+        base_monthly_k: 32,
+        months: 15,
+        bonus_note: "2-4 个月绩效",
+        equity_note: "10 万 RSU",
+        deadline: "2026-12-20",
+      },
+    });
+    const jobB = makeJob({
+      id: "offer-ai-b",
+      company_name: "极光云",
+      title: "全栈专家",
+      offer_package: {
+        base_monthly_k: 40,
+        months: 16,
+        commute_note: "混合办公",
+        deadline: "2026-12-10",
+      },
+    });
+    const analyses = {
+      "offer-ai-a": makeAnalysis("offer-ai-a", 95),
+      "offer-ai-b": makeAnalysis("offer-ai-b", 82),
+    };
+
+    const customReport: OfferAdvisorReport = {
+      recommended_job_id: "offer-ai-b",
+      summary: "极光云现金总包更高，可作为锚点向星辰智能争取 Base 与签字费上浮。",
+      dimensions: [
+        {
+          dimension: "现金回报",
+          winner_company: "极光云",
+          analysis: "极光云年包 64.0 万领先星辰智能 16.0 万。",
+        },
+      ],
+      offer_assessments: [
+        {
+          job_id: "offer-ai-b",
+          company_name: "极光云",
+          pros: ["高现金年包", "混合办公弹性高"],
+          cons: ["暂无明确股票激励"],
+          risk_flags: ["2026-12-10 前需答复"],
+        },
+        {
+          job_id: "offer-ai-a",
+          company_name: "星辰智能",
+          pros: ["岗位匹配度 95 分"],
+          cons: ["现金年包偏低"],
+          risk_flags: ["RSU 需核实归属周期"],
+        },
+      ],
+      negotiation_strategy: [
+        "先确认极光云书面 Offer 细则再向目标公司发起复议",
+        "围绕高匹配度与即战力争取 Base 上调 10% 至 15%",
+      ],
+      counter_offer_script:
+        "您好，非常感谢团队认可，目前手上有 64W 年包的竞品方案，如果贵司能在 Base 或签字费上进一步对齐，我会优先考虑加入。",
+      deadline_reminders: ["极光云截止 2026-12-10，请至少提前 2 天完成谈薪确认"],
+    };
+
+    setupBackend({
+      jobs: [jobA, jobB],
+      analyses,
+      configOverrides: {
+        llm_config: {
+          provider: "deepseek",
+          base_url: "https://api.deepseek.com/v1",
+          model: "deepseek-chat",
+          insecure: false,
+        },
+      },
+      offerAdviceOverride: customReport,
+    });
+
+    render(
+      <OfferComparisonDrawer
+        open
+        onClose={() => {}}
+        jobs={[jobA, jobB]}
+        analyses={analyses}
+        onInspectJob={() => {}}
+      />,
+    );
+
+    // Default annual_desc order is [offer-ai-b (极光云), offer-ai-a (星辰智能)]
+    fireEvent.click(screen.getByRole("button", { name: /AI 权衡与谈薪建议/ }));
+
+    await waitFor(() =>
+      expect(
+        screen.getByText("极光云现金总包更高，可作为锚点向星辰智能争取 Base 与签字费上浮。"),
+      ).toBeInTheDocument(),
+    );
+
+    const calls = backend.commandCalls("job_generate_offer_advice");
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.args).toEqual({
+      jobIds: ["offer-ai-b", "offer-ai-a"],
+      targetJobId: "offer-ai-b",
+    });
+
+    // Structured advisor sections render cleanly
+    expect(screen.getByText("现金回报")).toBeInTheDocument();
+    expect(screen.getByText("极光云年包 64.0 万领先星辰智能 16.0 万。")).toBeInTheDocument();
+    expect(screen.getByText("高现金年包")).toBeInTheDocument();
+    expect(screen.getByText("RSU 需核实归属周期")).toBeInTheDocument();
+    expect(
+      screen.getByText("先确认极光云书面 Offer 细则再向目标公司发起复议"),
+    ).toBeInTheDocument();
+    expect(screen.getByText(customReport.counter_offer_script)).toBeInTheDocument();
+    expect(
+      screen.getByText("极光云截止 2026-12-10，请至少提前 2 天完成谈薪确认"),
+    ).toBeInTheDocument();
+
+    // Copy counter-offer script
+    fireEvent.click(screen.getByRole("button", { name: /复制话术/ }));
+    await waitFor(() => expect(writeTextMock).toHaveBeenCalledTimes(1));
+    expect(writeTextMock).toHaveBeenCalledWith(customReport.counter_offer_script);
+
+    // Switch target Offer to 星辰智能 and re-run
+    const targetSelect = screen.getByRole("combobox", { name: "目标谈薪 Offer" });
+    fireEvent.mouseDown(targetSelect);
+    await waitFor(() => {
+      const option = document.querySelector(
+        '.ant-select-item-option[title="星辰智能 · 前端架构师"]',
+      );
+      expect(option).not.toBeNull();
+      fireEvent.click(option!);
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /AI 权衡与谈薪建议/ }));
+    await waitFor(() =>
+      expect(backend.commandCalls("job_generate_offer_advice")).toHaveLength(2),
+    );
+    expect(backend.commandCalls("job_generate_offer_advice")[1]?.args).toEqual({
+      jobIds: ["offer-ai-b", "offer-ai-a"],
+      targetJobId: "offer-ai-a",
+    });
+  });
+
+  it("surfaces backend errors from job_generate_offer_advice cleanly without crashing", async () => {
+    const jobA = makeJob({
+      id: "offer-err-a",
+      company_name: "星辰智能",
+      title: "前端架构师",
+      offer_package: { base_monthly_k: 32, months: 15 },
+    });
+
+    // No LLM configured -> fake backend returns configuration error
+    setupBackend({ jobs: [jobA] });
+
+    render(
+      <OfferComparisonDrawer
+        open
+        onClose={() => {}}
+        jobs={[jobA]}
+        analyses={{}}
+        onInspectJob={() => {}}
+      />,
+    );
+
+    // Single offer hides target Select
+    expect(screen.queryByRole("combobox", { name: "目标谈薪 Offer" })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /AI 权衡与谈薪建议/ }));
+
+    await waitFor(() =>
+      expect(screen.getByText("请先配置大模型服务")).toBeInTheDocument(),
+    );
+    expect(screen.getByText("Offer 对比 · 1")).toBeInTheDocument();
   });
 });

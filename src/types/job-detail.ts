@@ -36,6 +36,7 @@ export interface JobCrmPatch {
   notes?: string | null;
   interview_rounds?: InterviewRound[];
   offer_package?: OfferPackage | null;
+  tags?: string[];
 }
 
 export interface ExtractedInterviewHint {
@@ -66,6 +67,7 @@ export interface JobDetail {
   interview_at?: string | null;
   interview_rounds?: InterviewRound[];
   offer_package?: OfferPackage | null;
+  tags?: string[];
   recruiter_active_time?: string | null;
   pre_match_score?: number | null;
   pre_match_reason?: string | null;
@@ -256,6 +258,46 @@ export interface JobSearchOverview {
   high_match_score: number;
 }
 
+export interface InterviewConflictSide {
+  job_id: string;
+  company_name: string;
+  job_title: string;
+  round_name: string;
+  starts_at: string;
+  starts_at_ms: number;
+  meeting_link?: string | null;
+}
+
+export interface InterviewConflictPair {
+  first: InterviewConflictSide;
+  second: InterviewConflictSide;
+  gap_minutes: number;
+}
+
+export interface OfferAdviceDimension {
+  dimension: string;
+  winner_company: string;
+  analysis: string;
+}
+
+export interface OfferAssessment {
+  job_id: string;
+  company_name: string;
+  pros: string[];
+  cons: string[];
+  risk_flags: string[];
+}
+
+export interface OfferAdvisorReport {
+  recommended_job_id: string;
+  summary: string;
+  dimensions: OfferAdviceDimension[];
+  offer_assessments: OfferAssessment[];
+  negotiation_strategy: string[];
+  counter_offer_script: string;
+  deadline_reminders: string[];
+}
+
 export interface WorkspaceSearchHit {
   job_id: string;
   title: string;
@@ -270,6 +312,7 @@ export interface WorkspaceSearchHit {
     | "chat"
     | "jd"
     | "analysis"
+    | "tags"
     | string;
   snippet: string;
   score: number;
@@ -285,6 +328,7 @@ const WORKSPACE_SEARCH_FIELD_LABELS: Record<string, string> = {
   chat: "聊天记录",
   jd: "岗位 JD",
   analysis: "AI 分析",
+  tags: "标签",
 };
 
 export function formatWorkspaceSearchField(field: string): string {

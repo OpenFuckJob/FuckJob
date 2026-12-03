@@ -1992,6 +1992,7 @@ fn build_job_detail(
         interview_at: None,
         interview_rounds: Vec::new(),
         offer_package: None,
+        tags: Vec::new(),
         search_query,
         greet_mode: Some(greet_mode_label(config)),
         greet_variant,

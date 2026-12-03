@@ -255,6 +255,9 @@ where
                 if incoming_item.offer_package.is_none() && items[idx].offer_package.is_some() {
                     incoming_item.offer_package = items[idx].offer_package.clone();
                 }
+                if incoming_item.tags.is_empty() && !items[idx].tags.is_empty() {
+                    incoming_item.tags = items[idx].tags.clone();
+                }
                 if incoming_item
                     .greet_variant
                     .as_deref()
@@ -330,6 +333,56 @@ pub fn batch_update_stage(
         super::notify_job_data_changed();
     }
     Ok(updated)
+}
+
+pub(crate) fn batch_update_tags_in<F>(
+    store: &JsonStore<JobDetail>,
+    ids: &[String],
+    updated_at: &str,
+    mut transform: F,
+) -> Result<usize>
+where
+    F: FnMut(&[String]) -> Vec<String>,
+{
+    let id_set: HashSet<&str> = ids
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .collect();
+    if id_set.is_empty() {
+        return Ok(0);
+    }
+    store.transaction(|jobs| {
+        let mut modified = 0usize;
+        for job in jobs.iter_mut() {
+            if id_set.contains(job.id.as_str()) {
+                let next_tags = transform(&job.tags);
+                if next_tags != job.tags {
+                    job.tags = next_tags;
+                    job.updated_at = updated_at.to_string();
+                    fill_source_url(job);
+                    modified += 1;
+                }
+            }
+        }
+        Ok((modified, modified > 0))
+    })
+}
+
+pub fn batch_update_tags<F>(
+    ids: &[String],
+    updated_at: &str,
+    transform: F,
+) -> Result<usize>
+where
+    F: FnMut(&[String]) -> Vec<String>,
+{
+    let modified = batch_update_tags_in(store(), ids, updated_at, transform)?;
+    if modified > 0 {
+        super::notify_job_data_changed();
+    }
+    Ok(modified)
 }
 
 pub fn replace_all(mut items: Vec<JobDetail>) -> Result<()> {
@@ -480,6 +533,7 @@ mod tests {
             months: Some(16.0),
             ..Default::default()
         });
+        existing.tags = vec!["内推".into(), "高薪".into()];
         existing.greet_variant = Some("成果导向".into());
 
         let mut incoming = job("boss-1", "boss");
@@ -497,6 +551,7 @@ mod tests {
             items[0].offer_package.as_ref().and_then(|o| o.base_monthly_k),
             Some(40.0)
         );
+        assert_eq!(items[0].tags, vec!["内推".to_string(), "高薪".to_string()]);
         assert_eq!(items[0].greet_variant.as_deref(), Some("成果导向"));
     }
 

@@ -128,6 +128,7 @@ mod tests {
             interview_at: None,
             interview_rounds: Vec::new(),
             offer_package: None,
+            tags: Vec::new(),
             created_at: String::new(),
             resume_sent_at: None,
             updated_at: String::new(),

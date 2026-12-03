@@ -1152,6 +1152,7 @@ mod tests {
             interview_at: None,
             interview_rounds: Vec::new(),
             offer_package: None,
+            tags: Vec::new(),
             recruiter_active_time: None,
             pre_match_score: None,
             pre_match_reason: None,

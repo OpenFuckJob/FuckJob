@@ -2236,3 +2236,239 @@
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
+
+/* ── Custom tags, saved views, batch tags & interview agenda ── */
+.job-tag-filter-select {
+  width: 112px;
+}
+
+.job-card-custom-tag {
+  margin: 0;
+  font-size: 11px;
+  line-height: 18px;
+}
+
+.job-card-custom-tag.is-overflow {
+  background: var(--of-surface-subtle, #f1f5f9);
+  border-color: var(--of-border, #e2e8f0);
+  color: var(--of-text-muted, #64748b);
+}
+
+.job-agenda-btn.is-conflict {
+  border-color: rgba(245, 158, 11, 0.55);
+  color: #b45309;
+}
+
+[data-theme="dark"] .job-agenda-btn.is-conflict {
+  color: #fbbf24;
+}
+
+.job-saved-views-popover {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 240px;
+}
+
+.job-saved-views-save {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.job-saved-views-empty {
+  padding: 6px 2px;
+  font-size: 12px;
+  color: var(--of-text-muted, #64748b);
+  text-align: center;
+}
+
+.job-saved-views-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.job-saved-view-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 2px 4px;
+  border-radius: 7px;
+  transition: background 0.15s ease;
+}
+
+.job-saved-view-row:hover {
+  background: var(--of-surface-subtle, #f1f5f9);
+}
+
+.job-saved-view-row.is-active {
+  background: var(--of-accent-soft, rgba(79, 70, 229, 0.1));
+}
+
+.job-saved-view-apply {
+  flex: 1;
+  min-width: 0;
+  padding: 3px 4px;
+  border: 0;
+  background: transparent;
+  color: var(--of-text, #0f172a);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.job-saved-view-row.is-active .job-saved-view-apply {
+  color: var(--of-accent, #4f46e5);
+  font-weight: 600;
+}
+
+.job-batch-tag-popover {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.brief-crm-tags {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.brief-conflict-alert {
+  margin-bottom: 4px;
+}
+
+.interview-agenda-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.interview-agenda-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.interview-agenda-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.interview-agenda-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.interview-agenda-group-title {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--of-text, #0f172a);
+}
+
+.interview-agenda-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.interview-agenda-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--of-border, #e2e8f0);
+  background: var(--of-surface, #ffffff);
+}
+
+.interview-agenda-card.is-conflict {
+  border-color: rgba(239, 68, 68, 0.45);
+  background: rgba(239, 68, 68, 0.04);
+}
+
+[data-theme="dark"] .interview-agenda-card {
+  background: var(--of-surface-subtle);
+}
+
+[data-theme="dark"] .interview-agenda-card.is-conflict {
+  background: rgba(239, 68, 68, 0.1);
+}
+
+.interview-agenda-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.interview-agenda-time {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--of-text, #0f172a);
+  font-variant-numeric: tabular-nums;
+}
+
+.interview-agenda-job {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.interview-agenda-company {
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--of-text, #0f172a);
+}
+
+.interview-agenda-sep {
+  color: var(--of-text-subtle, #94a3b8);
+}
+
+.interview-agenda-title {
+  font-size: 13px;
+  color: var(--of-text-secondary, #475569);
+}
+
+.interview-agenda-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--of-text-muted, #64748b);
+}
+
+.interview-agenda-conflict-detail {
+  font-size: 12px;
+  color: #dc2626;
+  font-weight: 500;
+}
+
+[data-theme="dark"] .interview-agenda-conflict-detail {
+  color: #fca5a5;
+}
+
+.interview-agenda-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding-top: 2px;
+}

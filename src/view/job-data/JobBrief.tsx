@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Alert,
   Button,
   DatePicker,
   Empty,
@@ -27,14 +28,18 @@ import {
   PlusOutlined,
   SaveOutlined,
   StopOutlined,
+  TagOutlined,
   UserOutlined,
 } from "@ant-design/icons";
 import { fetchJobDescription } from "../../lib/job-description";
 import { exportTextFile } from "../../lib/export-file";
 import { isSafeExternalUrl, openExternalUrl } from "../../lib/external-link";
 import {
+  collectAllUpcomingInterviews,
   combineInterviewAt,
+  detectAgendaConflicts,
   exportInterviewIcsFile,
+  formatInterviewDateTime,
   parseInterviewDateTime,
 } from "../../lib/ics";
 import type {
@@ -408,6 +413,35 @@ function normalizeOfferPackage(pkg?: OfferPackage | null): OfferPackage | null {
   };
 }
 
+export const PRESET_JOB_TAGS = [
+  "梦中情司",
+  "内推",
+  "重点跟进",
+  "已加微信",
+  "远程优先",
+] as const;
+
+const PRESET_JOB_TAG_OPTIONS: Array<{ value: string; label: string }> = PRESET_JOB_TAGS.map(
+  (tag) => ({ value: tag, label: tag }),
+);
+
+function normalizeTags(tags?: string[] | null): string[] {
+  if (!tags || tags.length === 0) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of tags) {
+    const trimmed = raw.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+function serializeTags(tags?: string[] | null): string {
+  return JSON.stringify(normalizeTags(tags));
+}
+
 function serializeRounds(rounds?: InterviewRound[] | null): string {
   return JSON.stringify(normalizeRounds(rounds));
 }
@@ -423,6 +457,7 @@ interface SavedCrmSnapshot {
   notes: string;
   rounds_json: string;
   offer_json: string;
+  tags_json: string;
 }
 
 interface PendingCrmPersist {
@@ -432,6 +467,7 @@ interface PendingCrmPersist {
   notes: string;
   interview_rounds: InterviewRound[];
   offer_package: OfferPackage | null;
+  tags: string[];
 }
 
 /**
@@ -456,6 +492,7 @@ type JobBriefInput = JobDetail &
 const JobBrief = ({
   job,
   analysis,
+  allJobs,
   hideHeader = false,
   onDeliveryResolved,
   onJobUpdated,
@@ -464,6 +501,7 @@ const JobBrief = ({
 }: {
   job: JobBriefInput;
   analysis?: InterviewJobAnalysis;
+  allJobs?: JobListItem[];
   /** 嵌入右侧详情抽屉时隐藏重复的标题与阶段栏 */
   hideHeader?: boolean;
   onDeliveryResolved?: (updated: JobDetail) => void;
@@ -487,6 +525,8 @@ const JobBrief = ({
   );
   const [roundsExpanded, setRoundsExpanded] = useState(false);
   const [offerDraft, setOfferDraft] = useState<OfferPackage>(() => job.offer_package ?? {});
+  const [tagsDraft, setTagsDraft] = useState<string[]>(() => normalizeTags(job.tags));
+  const [tagsExpanded, setTagsExpanded] = useState(false);
   const [saveState, setSaveState] = useState<"idle" | "saving" | "saved">("idle");
   const [exportingCheatSheet, setExportingCheatSheet] = useState(false);
   const [messageApi, messageContextHolder] = message.useMessage();
@@ -500,6 +540,7 @@ const JobBrief = ({
     notes: (job.notes ?? "").trim(),
     rounds_json: serializeRounds(job.interview_rounds),
     offer_json: serializeOfferPackage(job.offer_package),
+    tags_json: serializeTags(job.tags),
   });
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const prevJobIdRef = useRef(job.id);
@@ -516,8 +557,10 @@ const JobBrief = ({
 
   const normalizedRounds = useMemo(() => normalizeRounds(roundsDraft), [roundsDraft]);
   const normalizedOffer = useMemo(() => normalizeOfferPackage(offerDraft), [offerDraft]);
+  const normalizedTags = useMemo(() => normalizeTags(tagsDraft), [tagsDraft]);
   const roundsJson = useMemo(() => JSON.stringify(normalizedRounds), [normalizedRounds]);
   const offerJson = useMemo(() => JSON.stringify(normalizedOffer), [normalizedOffer]);
+  const tagsJson = useMemo(() => JSON.stringify(normalizedTags), [normalizedTags]);
 
   const resolvedInterview = useMemo(() => {
     if (interviewDateDraft && !Number.isNaN(interviewDateDraft.getTime())) {
@@ -532,8 +575,10 @@ const JobBrief = ({
     notesDraft,
     normalizedRounds,
     normalizedOffer,
+    normalizedTags,
     roundsJson,
     offerJson,
+    tagsJson,
   });
 
   // Only keep loadedJobRef / pendingPersistRef synced while rendering the same job;
@@ -547,8 +592,10 @@ const JobBrief = ({
       notesDraft,
       normalizedRounds,
       normalizedOffer,
+      normalizedTags,
       roundsJson,
       offerJson,
+      tagsJson,
     };
     const snap = savedSnapshotRef.current;
     const nextStage = stageDraft ?? null;
@@ -560,7 +607,8 @@ const JobBrief = ({
         snap.interview_at !== nextInterviewAt ||
         snap.notes !== nextNotes ||
         snap.rounds_json !== roundsJson ||
-        snap.offer_json !== offerJson)
+        snap.offer_json !== offerJson ||
+        snap.tags_json !== tagsJson)
     ) {
       pendingPersistRef.current = {
         job,
@@ -569,6 +617,7 @@ const JobBrief = ({
         notes: nextNotes,
         interview_rounds: normalizedRounds,
         offer_package: normalizedOffer,
+        tags: normalizedTags,
       };
     } else {
       pendingPersistRef.current = null;
@@ -582,7 +631,8 @@ const JobBrief = ({
       current.interviewAtCombined.trim() !== snapshot.interview_at ||
       current.notesDraft.trim() !== snapshot.notes ||
       current.roundsJson !== snapshot.rounds_json ||
-      current.offerJson !== snapshot.offer_json
+      current.offerJson !== snapshot.offer_json ||
+      current.tagsJson !== snapshot.tags_json
     );
   }, []);
 
@@ -609,8 +659,12 @@ const JobBrief = ({
       const nextOffer = explicitPending
         ? normalizeOfferPackage(explicitPending.offer_package)
         : draftRef.current.normalizedOffer;
+      const nextTags = explicitPending
+        ? normalizeTags(explicitPending.tags)
+        : draftRef.current.normalizedTags;
       const nextRoundsJson = JSON.stringify(nextRounds);
       const nextOfferJson = JSON.stringify(nextOffer);
+      const nextTagsJson = JSON.stringify(nextTags);
 
       const isCurrentJob = prevJobIdRef.current === targetJob.id;
       const snap = savedSnapshotRef.current;
@@ -623,6 +677,7 @@ const JobBrief = ({
             notes: (targetJob.notes ?? "").trim(),
             rounds_json: serializeRounds(targetJob.interview_rounds),
             offer_json: serializeOfferPackage(targetJob.offer_package),
+            tags_json: serializeTags(targetJob.tags),
           };
 
       const patch: JobCrmPatch = {};
@@ -647,6 +702,10 @@ const JobBrief = ({
         patch.offer_package = nextOffer;
         hasPatch = true;
       }
+      if (baseline.tags_json !== nextTagsJson) {
+        patch.tags = nextTags;
+        hasPatch = true;
+      }
 
       if (!hasPatch) {
         if (isCurrentJob) {
@@ -664,6 +723,7 @@ const JobBrief = ({
           notes: nextNotes,
           rounds_json: nextRoundsJson,
           offer_json: nextOfferJson,
+          tags_json: nextTagsJson,
         };
         pendingPersistRef.current = null;
         if (mountedRef.current) {
@@ -696,6 +756,7 @@ const JobBrief = ({
           notes: nextNotes || null,
           interview_rounds: nextRounds,
           offer_package: nextOffer,
+          tags: nextTags,
         };
         onJobUpdatedRef.current?.(authoritativeUpdated);
       } catch (error) {
@@ -731,6 +792,8 @@ const JobBrief = ({
       setRoundsDraft(job.interview_rounds ?? []);
       setRoundsExpanded(false);
       setOfferDraft(job.offer_package ?? {});
+      setTagsDraft(normalizeTags(job.tags));
+      setTagsExpanded(false);
       setSaveState("idle");
       savedSnapshotRef.current = {
         jobId: job.id,
@@ -739,6 +802,7 @@ const JobBrief = ({
         notes: (job.notes ?? "").trim(),
         rounds_json: serializeRounds(job.interview_rounds),
         offer_json: serializeOfferPackage(job.offer_package),
+        tags_json: serializeTags(job.tags),
       };
 
       if (pendingToFlush) {
@@ -760,6 +824,7 @@ const JobBrief = ({
       const incomingNotes = (job.notes ?? "").trim();
       const incomingRoundsJson = serializeRounds(job.interview_rounds);
       const incomingOfferJson = serializeOfferPackage(job.offer_package);
+      const incomingTagsJson = serializeTags(job.tags);
       if (incomingInterview !== savedSnapshotRef.current.interview_at) {
         const split = splitInterviewDraft(job.interview_at);
         setInterviewDateDraft(split.date);
@@ -790,6 +855,13 @@ const JobBrief = ({
           offer_json: incomingOfferJson,
         };
       }
+      if (incomingTagsJson !== savedSnapshotRef.current.tags_json) {
+        setTagsDraft(normalizeTags(job.tags));
+        savedSnapshotRef.current = {
+          ...savedSnapshotRef.current,
+          tags_json: incomingTagsJson,
+        };
+      }
     }
   }, [
     isDirtyAgainstSnapshot,
@@ -800,6 +872,7 @@ const JobBrief = ({
     job.notes,
     job.offer_package,
     job.pipeline_stage,
+    job.tags,
     persistCrm,
   ]);
 
@@ -809,7 +882,8 @@ const JobBrief = ({
       interviewAtCombined.trim() !== savedSnapshotRef.current.interview_at ||
       notesDraft.trim() !== savedSnapshotRef.current.notes ||
       roundsJson !== savedSnapshotRef.current.rounds_json ||
-      offerJson !== savedSnapshotRef.current.offer_json);
+      offerJson !== savedSnapshotRef.current.offer_json ||
+      tagsJson !== savedSnapshotRef.current.tags_json);
 
   // 600ms debounced auto-save for CRM fields
   useEffect(() => {
@@ -825,7 +899,7 @@ const JobBrief = ({
         debounceTimerRef.current = null;
       }
     };
-  }, [crmDirty, interviewAtCombined, notesDraft, offerJson, persistCrm, roundsJson, stageDraft]);
+  }, [crmDirty, interviewAtCombined, notesDraft, offerJson, persistCrm, roundsJson, stageDraft, tagsJson]);
 
   const activeStage = stageDraft ?? job.effective_stage ?? job.pipeline_stage ?? null;
   const isInterviewOrOfferStage =
@@ -937,8 +1011,64 @@ const JobBrief = ({
       notes: notesDraft.trim(),
       interview_rounds: normalizedNextRounds,
       offer_package: normalizedOffer,
+      tags: normalizedTags,
     });
   };
+
+  const handleTagsChange = (values: string[]) => {
+    const nextTags = normalizeTags(values);
+    const nextTagsJson = JSON.stringify(nextTags);
+    setTagsDraft(nextTags);
+    draftRef.current = {
+      ...draftRef.current,
+      normalizedTags: nextTags,
+      tagsJson: nextTagsJson,
+    };
+    void persistCrm(false, {
+      job: loadedJobRef.current,
+      pipeline_stage: draftRef.current.stageDraft ?? null,
+      interview_at: draftRef.current.interviewAtCombined.trim(),
+      notes: draftRef.current.notesDraft.trim(),
+      interview_rounds: draftRef.current.normalizedRounds,
+      offer_package: draftRef.current.normalizedOffer,
+      tags: nextTags,
+    });
+  };
+
+  const inlineConflictPeers = useMemo(() => {
+    if (!allJobs || allJobs.length === 0) return [];
+    const currentAsListItem: JobListItem = {
+      ...(job as JobListItem),
+      communication_status:
+        (job as Partial<JobListItem>).communication_status ?? "interview_invited",
+      pipeline_stage: stageDraft ?? null,
+      effective_stage: stageDraft ?? job.effective_stage,
+      interview_at: interviewAtCombined.trim() || null,
+      interview_rounds: normalizedRounds,
+    };
+    const hasCurrent = allJobs.some((item) => item.id === job.id);
+    const mergedJobs = hasCurrent
+      ? allJobs.map((item) => (item.id === job.id ? { ...item, ...currentAsListItem } : item))
+      : [...allJobs, currentAsListItem];
+    if (mergedJobs.length < 2) return [];
+
+    const agendaItems = collectAllUpcomingInterviews(mergedJobs);
+    const conflictMap = detectAgendaConflicts(agendaItems, 60);
+    const peerMap = new Map<string, { company: string; time: string }>();
+    for (const item of agendaItems) {
+      if (item.job.id !== job.id) continue;
+      for (const peer of conflictMap.get(item.key) ?? []) {
+        if (peer.job.id === job.id) continue;
+        if (!peerMap.has(peer.key)) {
+          peerMap.set(peer.key, {
+            company: peer.job.company_name || "未知公司",
+            time: formatInterviewDateTime(peer.date),
+          });
+        }
+      }
+    }
+    return Array.from(peerMap.values());
+  }, [allJobs, interviewAtCombined, job, normalizedRounds, stageDraft]);
 
   const handleAppendNoteTemplate = (templateBody: string) => {
     setNotesDraft((prev) => {
@@ -1214,6 +1344,23 @@ const JobBrief = ({
 
       {/* ── 面试进度与笔记（支持日期选择、.ics 导出与自动保存） ── */}
       <div className="brief-crm">
+        {inlineConflictPeers.length > 0 && (
+          <Alert
+            type="warning"
+            showIcon
+            className="brief-conflict-alert"
+            title={
+              inlineConflictPeers.length === 1
+                ? `面试时间冲突 · 与 ${inlineConflictPeers[0].company} ${inlineConflictPeers[0].time} 间隔不足 60 分钟`
+                : `面试时间冲突 · 与 ${inlineConflictPeers
+                    .slice(0, 2)
+                    .map((peer) => `${peer.company} ${peer.time}`)
+                    .join("、")}${
+                    inlineConflictPeers.length > 2 ? ` 等 ${inlineConflictPeers.length} 场` : ""
+                  } 间隔不足 60 分钟`
+            }
+          />
+        )}
         <div className="brief-crm-row">
           {!hideHeader && (
             <div className="brief-crm-field">
@@ -1279,6 +1426,35 @@ const JobBrief = ({
                 {extractedHint.suggested_time.trim() ? "填入面试时间" : "填入会议链接"}
               </Button>
             </div>
+          )}
+        </div>
+
+        <div className="brief-crm-tags">
+          <span className="brief-meta-label">
+            <TagOutlined /> 标签
+          </span>
+          {hideHeader || tagsDraft.length > 0 || tagsExpanded ? (
+            <Select
+              mode="tags"
+              size="small"
+              aria-label="岗位自定义标签"
+              placeholder="输入标签或选择预设，回车添加"
+              autoFocus={tagsExpanded && !hideHeader && tagsDraft.length === 0}
+              defaultOpen={tagsExpanded && !hideHeader && tagsDraft.length === 0}
+              value={tagsDraft}
+              options={PRESET_JOB_TAG_OPTIONS}
+              onChange={(values) => handleTagsChange(values)}
+              style={{ flex: 1, minWidth: 180 }}
+            />
+          ) : (
+            <Button
+              size="small"
+              type="dashed"
+              icon={<PlusOutlined />}
+              onClick={() => setTagsExpanded(true)}
+            >
+              添加标签
+            </Button>
           )}
         </div>
 

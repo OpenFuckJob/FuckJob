@@ -82,6 +82,7 @@ const sampleAnalysis: InterviewJobAnalysis = {
 describe("JobDataPage M2 UX, A11y, Countdown, Windowing & Offer Comparison", () => {
   beforeEach(() => {
     vi.mocked(invoke).mockReset();
+    window.localStorage.removeItem("offerflow.job_saved_views.v1");
   });
 
   it("看板卡片无嵌套交互控件，沉默卡片「跟进」直达沟通，表格「沟通状态」展示沉默徽章", async () => {
@@ -845,5 +846,139 @@ describe("JobDataPage M2 UX, A11y, Countdown, Windowing & Offer Comparison", () 
     expect(document.querySelector('[data-keyboard-focused="true"]')).toHaveTextContent(
       "表格岗位-05",
     );
+  });
+
+  it("支持自定义标签展示/筛选、保存与套用/删除筛选视图、批量标签操作以及 JobBrief 内联时间冲突告警", async () => {
+    const slotA = new Date(Date.now() + 2 * HOUR);
+    const slotB = new Date(slotA.getTime() + 30 * 60_000); // 30m gap -> conflict!
+
+    const dreamJob = makeJob({
+      id: "boss:tag-1",
+      title: "AI 基础设施专家",
+      company_name: "星河智能",
+      effective_stage: "interview_scheduled",
+      pipeline_stage: "interview_scheduled",
+      communication_status: "interview_invited",
+      is_reply: true,
+      tags: ["梦中情司", "内推", "远程优先"],
+      interview_rounds: [
+        {
+          id: "r1",
+          round_name: "一面",
+          scheduled_at: formatLocalDateTime(slotA),
+          outcome: "scheduled",
+        },
+      ],
+    });
+    const peerConflictJob = makeJob({
+      id: "boss:tag-2",
+      title: "平台后端工程师",
+      company_name: "极光数据",
+      effective_stage: "interview_scheduled",
+      pipeline_stage: "interview_scheduled",
+      communication_status: "interview_invited",
+      is_reply: true,
+      tags: ["重点跟进"],
+      interview_at: formatLocalDateTime(slotB),
+    });
+
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "job_list_with_status") {
+        return { success: true, data: [dreamJob, peerConflictJob], error: null };
+      }
+      if (command === "analysis_list" || command === "job_sync_status" || command === "chat_messages_by_job") {
+        return { success: true, data: [], error: null };
+      }
+      if (command === "job_description_view") {
+        return {
+          success: true,
+          data: { sections: [], highlights: [], workplace: null, recruiter: null, clean_text: "", empty: true },
+          error: null,
+        };
+      }
+      if (command === "job_batch_update_tags") {
+        return { success: true, data: (args as { ids: string[] }).ids.length, error: null };
+      }
+      return { success: true, data: null, error: null };
+    });
+
+    render(<JobDataPage aiConfigured llmConfigured onConfigureAi={() => {}} />);
+    await waitFor(() => expect(screen.getByText("AI 基础设施专家")).toBeInTheDocument());
+
+    // 1. Kanban card renders up to 2 custom tag pills + "+1" overflow badge
+    expect(screen.getByText("梦中情司")).toBeInTheDocument();
+    expect(screen.getByText("内推")).toBeInTheDocument();
+    expect(screen.getByText("+1")).toBeInTheDocument();
+
+    // 2. Toolbar 面试日程 button displays count and conflict dot
+    const agendaBtn = screen.getByRole("button", { name: /面试日程 · 2/ });
+    expect(agendaBtn).toHaveClass("is-conflict");
+
+    // 3. Tag filter filters jobs dynamically
+    const tagFilterEl = document.querySelector(".job-tag-filter-select") as HTMLElement;
+    expect(tagFilterEl).not.toBeNull();
+    fireEvent.mouseDown(tagFilterEl.querySelector(".ant-select-selector") ?? tagFilterEl);
+    const dreamOption = await screen.findByTitle("梦中情司");
+    fireEvent.click(dreamOption);
+
+    await waitFor(() => expect(screen.queryByText("平台后端工程师")).not.toBeInTheDocument());
+    expect(screen.getByText("AI 基础设施专家")).toBeInTheDocument();
+
+    // 4. Saved Filter Views: save current view -> reset -> apply saved view -> delete saved view
+    fireEvent.click(screen.getByText(/^视图$/));
+    const viewNameInput = await screen.findByPlaceholderText("输入视图名称");
+    fireEvent.change(viewNameInput, { target: { value: "重点冲刺" } });
+    fireEvent.click(screen.getByRole("button", { name: /保\s*存/ }));
+
+    await waitFor(() =>
+      expect(window.localStorage.getItem("offerflow.job_saved_views.v1")).toContain("重点冲刺"),
+    );
+    expect(screen.getByText("已选视图 · 重点冲刺")).toBeInTheDocument();
+    // Close popover before interacting with tag filter
+    fireEvent.click(screen.getByText("已选视图 · 重点冲刺"));
+
+    // Reset filter back to 全部标签 so both jobs show up
+    fireEvent.mouseDown(tagFilterEl.querySelector(".ant-select-selector") ?? tagFilterEl);
+    const allTagsOption = await screen.findByTitle("全部标签");
+    fireEvent.click(allTagsOption);
+    await waitFor(() => expect(screen.getByText("平台后端工程师")).toBeInTheDocument());
+
+    // Re-open 视图 popover and click 重点冲刺 to restore tagFilter
+    fireEvent.click(screen.getByText(/^视图$/));
+    fireEvent.click(await screen.findByRole("button", { name: "重点冲刺" }));
+    await waitFor(() => expect(screen.queryByText("平台后端工程师")).not.toBeInTheDocument());
+    expect(screen.getByText("已选视图 · 重点冲刺")).toBeInTheDocument();
+
+    // Delete saved view
+    fireEvent.click(screen.getByText("已选视图 · 重点冲刺"));
+    fireEvent.click(await screen.findByRole("button", { name: "删除视图 重点冲刺" }));
+    await waitFor(() => expect(screen.getByText("暂无已保存视图")).toBeInTheDocument());
+
+    // Close popover before batch actions & opening Inspector
+    fireEvent.click(screen.getByText(/^视图$/));
+
+    // 5. Batch tags action invokes job_batch_update_tags
+    fireEvent.click(screen.getByRole("button", { name: /批量选择/ }));
+    fireEvent.click(screen.getByLabelText("选择 AI 基础设施专家"));
+    fireEvent.click(screen.getByRole("button", { name: /批量标签/ }));
+    const batchTagSelect = await screen.findByRole("combobox", { name: "批量编辑标签" });
+    fireEvent.mouseDown(batchTagSelect);
+    fireEvent.click(await screen.findByTitle("已加微信"));
+    fireEvent.click(screen.getByRole("button", { name: "添加标签" }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("job_batch_update_tags", {
+        ids: ["boss:tag-1"],
+        addTags: ["已加微信"],
+        removeTags: null,
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /退出多选/ }));
+
+    // 6. Open Inspector Drawer on dreamJob -> JobBrief displays inline conflict alert naming 极光数据 & time
+    fireEvent.click(screen.getByText("AI 基础设施专家"));
+    await waitFor(() =>
+      expect(screen.getByText(/面试时间冲突 · 与 极光数据/)).toBeInTheDocument(),
+    );
+    expect(screen.getByText(new RegExp(formatLocalDateTime(slotB)))).toBeInTheDocument();
   });
 });

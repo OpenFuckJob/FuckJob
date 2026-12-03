@@ -1088,6 +1088,7 @@ mod communication_status_tests {
             interview_at: None,
             interview_rounds: Vec::new(),
             offer_package: None,
+            tags: Vec::new(),
             recruiter_active_time: None,
             pre_match_score: None,
             pre_match_reason: None,
@@ -2798,6 +2799,275 @@ mod communication_status_tests {
         assert!(jobs_store.get_by_id("missing:404").unwrap().is_none());
     }
 
+    #[test]
+    fn normalize_job_tags_strips_hash_dedups_truncates_utf8_and_caps_at_twelve() {
+        let long_cjk = "一二三四五六七八九十一二三四五六七八九十超长尾巴";
+        let raw: Vec<String> = vec![
+            "  #Rust  ".into(),
+            "rust".into(),
+            "###高薪".into(),
+            "  ".into(),
+            "###".into(),
+            long_cjk.into(),
+            "一二三四五六七八九十一二三四五六七八九十重复前缀".into(),
+            "tag-4".into(),
+            "tag-5".into(),
+            "tag-6".into(),
+            "tag-7".into(),
+            "tag-8".into(),
+            "tag-9".into(),
+            "tag-10".into(),
+            "tag-11".into(),
+            "tag-12".into(),
+            "tag-13".into(),
+            "tag-14".into(),
+        ];
+
+        let normalized = super::normalize_job_tags(&raw);
+        assert_eq!(normalized.len(), 12);
+        assert_eq!(normalized[0], "Rust");
+        assert_eq!(normalized[1], "高薪");
+        assert_eq!(normalized[2].chars().count(), 20);
+        assert_eq!(normalized[2], "一二三四五六七八九十一二三四五六七八九十");
+        assert_eq!(normalized[3], "tag-4");
+        assert_eq!(normalized[11], "tag-12");
+    }
+
+    #[test]
+    fn crm_patch_and_batch_update_tags_normalize_dedup_remove_and_count_only_modified_jobs() {
+        use crate::dao::company_history_dao::CompanyHistoryRecord;
+        use crate::dao::store::JsonStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let jobs_store = JsonStore::<JobDetail>::new(dir.path(), "job_details.json").unwrap();
+        let history_store =
+            JsonStore::<CompanyHistoryRecord>::new(dir.path(), "company_history.json").unwrap();
+
+        let mut j1 = job("tag-1");
+        j1.tags = vec!["Rust".into(), "内推".into()];
+        let mut j2 = job("tag-2");
+        j2.tags = vec!["高薪".into()];
+        let j3 = job("tag-3");
+
+        jobs_store.insert(j1).unwrap();
+        jobs_store.insert(j2).unwrap();
+        jobs_store.insert(j3).unwrap();
+
+        // CRM patch: omitted tags keeps existing; explicit tags normalizes; [] clears
+        let omitted: super::JobCrmPatch = serde_json::from_str("{}").unwrap();
+        assert_eq!(omitted.tags, None);
+        let unchanged = super::apply_crm_patch_in(
+            &jobs_store,
+            &history_store,
+            "tag-1",
+            omitted,
+            "2026-12-03 10:00:00",
+            1_760_000_000_000,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(unchanged.tags, vec!["Rust", "内推"]);
+
+        let patch_set: super::JobCrmPatch =
+            serde_json::from_str(r#"{"tags":[" #核心组 ","CORE","core",""]}"#).unwrap();
+        let updated = super::apply_crm_patch_in(
+            &jobs_store,
+            &history_store,
+            "tag-3",
+            patch_set,
+            "2026-12-03 10:01:00",
+            1_760_000_001_000,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(updated.tags, vec!["核心组", "CORE"]);
+
+        // Batch add + case-insensitive remove with duplicate & padded IDs
+        let modified = super::batch_update_tags_in_store(
+            &jobs_store,
+            &[
+                " tag-1 ".into(),
+                "tag-1".into(),
+                "tag-2".into(),
+                "missing".into(),
+            ],
+            Some(&["#高薪".into(), "优选".into()]),
+            Some(&["rust".into()]),
+            "2026-12-03 10:02:00",
+        )
+        .unwrap();
+        assert_eq!(modified, 2);
+        assert_eq!(
+            jobs_store.get_by_id("tag-1").unwrap().unwrap().tags,
+            vec!["内推", "高薪", "优选"]
+        );
+        assert_eq!(
+            jobs_store.get_by_id("tag-2").unwrap().unwrap().tags,
+            vec!["高薪", "优选"]
+        );
+        // Untouched job keeps its tags
+        assert_eq!(
+            jobs_store.get_by_id("tag-3").unwrap().unwrap().tags,
+            vec!["核心组", "CORE"]
+        );
+
+        // Re-running identical add/remove is a no-op -> modified == 0
+        let noop = super::batch_update_tags_in_store(
+            &jobs_store,
+            &["tag-1".into(), "tag-2".into()],
+            Some(&["高薪".into()]),
+            Some(&["不存在".into()]),
+            "2026-12-03 10:03:00",
+        )
+        .unwrap();
+        assert_eq!(noop, 0);
+
+        // Clear tags via CRM patch []
+        let patch_clear: super::JobCrmPatch = serde_json::from_str(r#"{"tags":[]}"#).unwrap();
+        let cleared = super::apply_crm_patch_in(
+            &jobs_store,
+            &history_store,
+            "tag-3",
+            patch_clear,
+            "2026-12-03 10:04:00",
+            1_760_000_004_000,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(cleared.tags.is_empty());
+    }
+
+    #[tokio::test]
+    async fn offer_advisor_validates_inputs_formats_offers_and_checks_llm_configuration() {
+        use crate::dao::model::{InterviewJobAnalysis, OfferPackage};
+
+        let mut offer_a = job("offer-a");
+        offer_a.company_name = "星辰科技".into();
+        offer_a.title = "Rust 架构师".into();
+        offer_a.salary = "40-50K".into();
+        offer_a.location = Some("上海".into());
+        offer_a.tags = vec!["核心组".into(), "内推".into()];
+        offer_a.notes = Some("团队技术氛围极好".into());
+        offer_a.offer_package = Some(OfferPackage {
+            base_monthly_k: Some(45.0),
+            months: Some(15.0),
+            bonus_note: Some("绩效 2-3 个月".into()),
+            equity_note: Some("RSU 15万/4年".into()),
+            sign_on_note: Some("5万".into()),
+            commute_note: Some("地铁25分钟".into()),
+            deadline: Some("2026-12-10".into()),
+        });
+
+        let mut offer_b = job("offer-b");
+        offer_b.company_name = "极光云".into();
+        offer_b.title = "分布式研发专家".into();
+        offer_b.offer_package = Some(OfferPackage {
+            base_monthly_k: Some(42.0),
+            months: Some(16.0),
+            deadline: Some("2026-12-12".into()),
+            ..Default::default()
+        });
+
+        let analyses = vec![InterviewJobAnalysis {
+            job_id: "offer-a".into(),
+            analyzed_at: "2026-12-03 10:00:00".into(),
+            fit_summary: "核心架构方向高度匹配".into(),
+            match_score: 92,
+            strengths: vec!["Rust 经验扎实".into()],
+            risks: vec!["跨地域协作较多".into()],
+            skill_matrix: vec![],
+            likely_questions: vec![],
+            questions_to_ask_interviewer: vec![],
+            search_summary: String::new(),
+            search_sources: vec![],
+            chat_context: String::new(),
+            raw_response: "{}".into(),
+            parse_error: None,
+            prep_pack: None,
+        }];
+
+        let jobs = vec![offer_a, offer_b];
+
+        // Context builder formats offer package, match score, tags, notes, and selects target
+        let (summary, target_company, target_job) = super::build_offer_advisor_context(
+            &jobs,
+            &analyses,
+            &["offer-a".into(), "offer-b".into()],
+            Some("offer-b"),
+        )
+        .unwrap();
+        assert_eq!(target_job.id, "offer-b");
+        assert!(target_company.contains("极光云"));
+        assert!(summary.contains("45.0K*15.0薪(约67.5万/年)"));
+        assert!(summary.contains("92 分"));
+        assert!(summary.contains("核心组 / 内推"));
+        assert!(summary.contains("团队技术氛围极好"));
+        assert!(summary.contains("42.0K*16.0薪(约67.2万/年)"));
+
+        // Empty or missing job_ids fail with validation error
+        let default_cfg = crate::config::default_app_config();
+        let empty_err = super::generate_offer_advice_with_config(
+            &jobs,
+            &analyses,
+            &[],
+            None,
+            &default_cfg,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(empty_err.code, crate::error::AppErrorCode::Validation);
+
+        let missing_err = super::generate_offer_advice_with_config(
+            &jobs,
+            &analyses,
+            &["missing-id".into()],
+            None,
+            &default_cfg,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(missing_err.code, crate::error::AppErrorCode::Validation);
+
+        // Unconfigured LLM returns configuration error
+        let unconfigured_err = super::generate_offer_advice_with_config(
+            &jobs,
+            &analyses,
+            &["offer-a".into()],
+            None,
+            &default_cfg,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            unconfigured_err.code,
+            crate::error::AppErrorCode::Configuration
+        );
+        assert!(unconfigured_err.message.contains("配置大模型"));
+
+        // Disabled LLM returns disabled configuration error
+        let mut disabled_cfg = crate::config::default_app_config();
+        disabled_cfg.llm_enabled = Some(false);
+        disabled_cfg.llm_config = Some(crate::config::LlmConfig {
+            provider: crate::config::LlmProviderPreset::OpenAi,
+            base_url: "https://api.example.com/v1".into(),
+            model: "gpt-4o-mini".into(),
+            insecure: false,
+            daily_budget_cny: None,
+            model_pricing: Vec::new(),
+        });
+        let disabled_err = super::generate_offer_advice_with_config(
+            &jobs,
+            &analyses,
+            &["offer-a".into()],
+            None,
+            &disabled_cfg,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(disabled_err.code, crate::error::AppErrorCode::Configuration);
+        assert!(disabled_err.message.contains("已停用"));
+    }
+
 }
 
 fn parse_local_datetime(value: &str) -> Option<chrono::DateTime<Local>> {
@@ -2826,6 +3096,55 @@ pub struct JobCrmPatch {
     pub interview_rounds: Option<Vec<InterviewRound>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub offer_package: Option<Option<OfferPackage>>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+}
+
+const MAX_JOB_TAGS: usize = 12;
+const MAX_JOB_TAG_CHARS: usize = 20;
+
+fn normalize_single_job_tag(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches('#').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let truncated: String = trimmed.chars().take(MAX_JOB_TAG_CHARS).collect();
+    let cleaned = truncated.trim();
+    (!cleaned.is_empty()).then(|| cleaned.to_string())
+}
+
+pub(crate) fn normalize_job_tags(raw: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut normalized = Vec::new();
+    for item in raw {
+        let Some(tag) = normalize_single_job_tag(item) else {
+            continue;
+        };
+        if seen.insert(tag.to_lowercase()) {
+            normalized.push(tag);
+            if normalized.len() >= MAX_JOB_TAGS {
+                break;
+            }
+        }
+    }
+    normalized
+}
+
+fn apply_batch_tag_mutation(
+    existing: &[String],
+    add_tags: &[String],
+    remove_keys: &HashSet<String>,
+) -> Vec<String> {
+    let mut combined: Vec<String> = existing
+        .iter()
+        .filter(|tag| {
+            normalize_single_job_tag(tag)
+                .is_none_or(|cleaned| !remove_keys.contains(&cleaned.to_lowercase()))
+        })
+        .cloned()
+        .collect();
+    combined.extend(add_tags.iter().cloned());
+    normalize_job_tags(&combined)
 }
 
 fn normalize_crm_text(value: Option<String>) -> Option<String> {
@@ -2921,6 +3240,13 @@ pub(crate) fn apply_crm_patch_to_job(
             changed = true;
         }
     }
+    if let Some(ref tags) = patch.tags {
+        let normalized_tags = normalize_job_tags(tags);
+        if job.tags != normalized_tags {
+            job.tags = normalized_tags;
+            changed = true;
+        }
+    }
     if changed {
         job.updated_at = now_str.to_string();
     }
@@ -2982,6 +3308,7 @@ pub fn job_update(id: String, mut job: JobDetail) -> CommandResult<()> {
     let now = Local::now();
     job.updated_at = now.format("%Y-%m-%d %H:%M:%S").to_string();
     normalize_job_relative_interview_times(&mut job, now);
+    job.tags = normalize_job_tags(&job.tags);
     let mark_rejected_payload = (job.pipeline_stage == Some(JobPipelineStage::Rejected)).then(|| {
         (
             job.company_name.clone(),
@@ -3310,6 +3637,72 @@ pub fn job_batch_blacklist_companies(
         Ok(count) => CommandResult::ok(count),
         Err(error) => CommandResult::err(error.to_string()),
     }
+}
+
+#[cfg(test)]
+fn batch_update_tags_in_store(
+    jobs_store: &crate::dao::store::JsonStore<JobDetail>,
+    ids: &[String],
+    add_tags: Option<&[String]>,
+    remove_tags: Option<&[String]>,
+    now_str: &str,
+) -> anyhow::Result<usize> {
+    let normalized_add = add_tags.map(normalize_job_tags).unwrap_or_default();
+    let remove_keys: HashSet<String> = remove_tags
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|tag| normalize_single_job_tag(tag).map(|cleaned| cleaned.to_lowercase()))
+        .collect();
+    if ids.is_empty() || (normalized_add.is_empty() && remove_keys.is_empty()) {
+        return Ok(0);
+    }
+    job_detail_dao::batch_update_tags_in(jobs_store, ids, now_str, |existing| {
+        apply_batch_tag_mutation(existing, &normalized_add, &remove_keys)
+    })
+}
+
+/// 批量为选中岗位新增或移除自定义标签（去重、单标签最多 20 字、单岗位上限 12 个），返回实际发生变更的岗位数。
+#[tauri::command]
+pub fn job_batch_update_tags(
+    ids: Vec<String>,
+    add_tags: Option<Vec<String>>,
+    remove_tags: Option<Vec<String>>,
+) -> CommandResult<usize> {
+    let normalized_add = add_tags
+        .as_deref()
+        .map(normalize_job_tags)
+        .unwrap_or_default();
+    let remove_keys: HashSet<String> = remove_tags
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|tag| normalize_single_job_tag(tag).map(|cleaned| cleaned.to_lowercase()))
+        .collect();
+    if ids.is_empty() || (normalized_add.is_empty() && remove_keys.is_empty()) {
+        return CommandResult::ok(0);
+    }
+    let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    match job_detail_dao::batch_update_tags(&ids, &now, |existing| {
+        apply_batch_tag_mutation(existing, &normalized_add, &remove_keys)
+    }) {
+        Ok(modified) => CommandResult::ok(modified),
+        Err(error) => CommandResult::err(error.to_string()),
+    }
+}
+
+/// 扫描跨岗位活跃/即将开始面试之间的时间冲突（默认缓冲 60 分钟）。
+#[tauri::command]
+pub fn list_interview_conflicts(
+    buffer_minutes: Option<u32>,
+) -> CommandResult<Vec<crate::reminder::InterviewConflictPair>> {
+    let jobs = job_detail_dao::try_list_shared();
+    let buffer =
+        buffer_minutes.unwrap_or(crate::reminder::DEFAULT_INTERVIEW_CONFLICT_BUFFER_MINUTES);
+    CommandResult::ok(crate::reminder::detect_interview_conflicts(
+        &jobs,
+        Local::now(),
+        buffer,
+    ))
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -3742,6 +4135,232 @@ pub async fn job_generate_interview_prep(
     }
 
     CommandResult::ok(pack)
+}
+
+const MAX_OFFER_ADVISOR_JOBS: usize = 8;
+const OFFER_ADVISOR_RESUME_MAX_CHARS: usize = 2_500;
+
+fn build_offer_advisor_context(
+    jobs: &[JobDetail],
+    analyses: &[InterviewJobAnalysis],
+    job_ids: &[String],
+    target_job_id: Option<&str>,
+) -> Result<(String, String, JobDetail), crate::error::AppError> {
+    let mut seen = HashSet::new();
+    let mut ordered_ids = Vec::new();
+    for raw in job_ids {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            ordered_ids.push(trimmed.to_string());
+            if ordered_ids.len() >= MAX_OFFER_ADVISOR_JOBS {
+                break;
+            }
+        }
+    }
+    if ordered_ids.is_empty() {
+        return Err(crate::error::AppError::validation(
+            "请至少选择 1 个 Offer 岗位进行对比分析",
+        ));
+    }
+
+    let jobs_by_id: HashMap<&str, &JobDetail> =
+        jobs.iter().map(|job| (job.id.as_str(), job)).collect();
+    let analyses_by_id: HashMap<&str, &InterviewJobAnalysis> = analyses
+        .iter()
+        .filter(|analysis| {
+            analysis.parse_error.is_none() && !analysis.fit_summary.trim().is_empty()
+        })
+        .map(|analysis| (analysis.job_id.as_str(), analysis))
+        .collect();
+
+    let selected: Vec<&JobDetail> = ordered_ids
+        .iter()
+        .filter_map(|id| jobs_by_id.get(id.as_str()).copied())
+        .collect();
+    if selected.is_empty() {
+        return Err(crate::error::AppError::validation(
+            "未找到可对比的 Offer 岗位",
+        ));
+    }
+
+    let target_job = target_job_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .and_then(|tid| selected.iter().copied().find(|job| job.id == tid))
+        .unwrap_or(selected[0]);
+
+    let target_company_name = if target_job.company_name.trim().is_empty() {
+        "目标公司"
+    } else {
+        target_job.company_name.trim()
+    };
+    let target_company = if target_job.title.trim().is_empty() {
+        format!("{target_company_name}（job_id: {}）", target_job.id)
+    } else {
+        format!(
+            "{target_company_name} · {}（job_id: {}）",
+            target_job.title.trim(),
+            target_job.id
+        )
+    };
+
+    let mut sections = Vec::with_capacity(selected.len());
+    for (idx, job) in selected.iter().enumerate() {
+        let company = if job.company_name.trim().is_empty() {
+            "未命名公司"
+        } else {
+            job.company_name.trim()
+        };
+        let title = if job.title.trim().is_empty() {
+            "未命名岗位"
+        } else {
+            job.title.trim()
+        };
+        let mut lines = vec![format!(
+            "### Offer {}: {} — {}（job_id: {}）",
+            idx + 1,
+            company,
+            title,
+            job.id
+        )];
+        if !job.salary.trim().is_empty() {
+            lines.push(format!("- JD 标示薪资：{}", job.salary.trim()));
+        }
+        if let Some(loc) = job
+            .location
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            lines.push(format!("- 工作地点：{loc}"));
+        }
+        if let Some(offer) = job.offer_package.as_ref() {
+            let summary = export::format_offer_package_summary(offer);
+            if !summary.is_empty() {
+                lines.push(format!("- Offer 方案：{summary}"));
+            }
+        } else {
+            lines.push("- Offer 方案：尚未录入详细薪资结构".to_string());
+        }
+        if let Some(analysis) = analyses_by_id.get(job.id.as_str()) {
+            lines.push(format!(
+                "- AI 匹配度：{} 分｜结论：{}",
+                analysis.match_score,
+                analysis.fit_summary.trim()
+            ));
+            let strengths: Vec<&str> = analysis
+                .strengths
+                .iter()
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .take(4)
+                .collect();
+            if !strengths.is_empty() {
+                lines.push(format!("- 岗位优势：{}", strengths.join("；")));
+            }
+            let risks: Vec<&str> = analysis
+                .risks
+                .iter()
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .take(4)
+                .collect();
+            if !risks.is_empty() {
+                lines.push(format!("- 潜在风险：{}", risks.join("；")));
+            }
+        }
+        let tags: Vec<&str> = job
+            .tags
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .collect();
+        if !tags.is_empty() {
+            lines.push(format!("- 自定义标签：{}", tags.join(" / ")));
+        }
+        if let Some(notes) = job
+            .notes
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            lines.push(format!("- 个人备注：{notes}"));
+        }
+        sections.push(lines.join("\n"));
+    }
+
+    Ok((sections.join("\n\n"), target_company, target_job.clone()))
+}
+
+async fn generate_offer_advice_with_config(
+    jobs: &[JobDetail],
+    analyses: &[InterviewJobAnalysis],
+    job_ids: &[String],
+    target_job_id: Option<&str>,
+    cfg: &config::AppRuntimeConfig,
+) -> Result<crate::agent::tasks::OfferAdvisorReport, crate::error::AppError> {
+    let (offers_summary, target_company, target_job) =
+        build_offer_advisor_context(jobs, analyses, job_ids, target_job_id)?;
+
+    if cfg.llm_chain().is_empty() {
+        return Err(if cfg.llm_configured() && !cfg.llm_active() {
+            crate::error::AppError::configuration("大模型已停用，请先启用模型服务")
+        } else {
+            crate::error::AppError::configuration("请先配置大模型服务")
+        });
+    }
+
+    let (resume_config, _) = resolve_job_profile_configs(&target_job, cfg);
+    let resume_excerpt: String = resume_config
+        .resume_content
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default()
+        .chars()
+        .take(OFFER_ADVISOR_RESUME_MAX_CHARS)
+        .collect();
+
+    let task = crate::agent::tasks::OfferAdvisorTask::new(
+        &offers_summary,
+        &target_company,
+        &resume_excerpt,
+    );
+    let outcome = crate::llm::service::with_task_kind(
+        "offer_advisor",
+        crate::agent::AgentRunner::new(cfg).run(&task),
+    )
+    .await?;
+    Ok(outcome.output)
+}
+
+/// 按需对选中的多个 Offer 进行综合权衡分析，并针对目标公司生成只读谈薪话术。
+#[tauri::command]
+pub async fn job_generate_offer_advice(
+    app_handle: tauri::AppHandle,
+    job_ids: Vec<String>,
+    target_job_id: Option<String>,
+) -> CommandResult<crate::agent::tasks::OfferAdvisorReport> {
+    let jobs = job_detail_dao::try_list_shared();
+    let analyses = analysis_dao::try_list_shared();
+    let cfg = match config::load_app_config_inner(app_handle) {
+        Ok(cfg) => cfg,
+        Err(error) => return CommandResult::err(error),
+    };
+    match generate_offer_advice_with_config(
+        &jobs,
+        &analyses,
+        &job_ids,
+        target_job_id.as_deref(),
+        &cfg,
+    )
+    .await
+    {
+        Ok(report) => CommandResult::ok(report),
+        Err(error) => CommandResult::err(error),
+    }
 }
 
 fn followup_style_instruction(style: &str) -> (&'static str, &'static str) {

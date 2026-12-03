@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
 use regex::{Captures, Regex};
+use serde::{Deserialize, Serialize};
 
 use crate::command::base::CommandResult;
 use crate::config::{normalize_daily_digest_time, AppRuntimeConfig};
@@ -388,6 +389,30 @@ pub struct UpcomingInterviewItem {
     pub meeting_link: Option<String>,
 }
 
+pub const DEFAULT_INTERVIEW_CONFLICT_BUFFER_MINUTES: u32 = 60;
+const MIN_INTERVIEW_CONFLICT_BUFFER_MINUTES: u32 = 15;
+const MAX_INTERVIEW_CONFLICT_BUFFER_MINUTES: u32 = 240;
+const ACTIVE_CONFLICT_LOOKBACK_MINUTES: i64 = 30;
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct InterviewConflictSide {
+    pub job_id: String,
+    pub company_name: String,
+    pub job_title: String,
+    pub round_name: String,
+    pub starts_at: String,
+    pub starts_at_ms: i64,
+    #[serde(default)]
+    pub meeting_link: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct InterviewConflictPair {
+    pub first: InterviewConflictSide,
+    pub second: InterviewConflictSide,
+    pub gap_minutes: i64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct DailyDigestReport {
     pub date: String,
@@ -593,6 +618,98 @@ pub fn collect_due_interview_reminders(
             .then_with(|| a.dedup_key.cmp(&b.dedup_key))
     });
     results
+}
+
+struct ConflictCandidate {
+    dedup_key: String,
+    job_id: String,
+    company_name: String,
+    job_title: String,
+    round_name: String,
+    starts_at: DateTime<Local>,
+    meeting_link: Option<String>,
+}
+
+impl ConflictCandidate {
+    fn to_side(&self) -> InterviewConflictSide {
+        InterviewConflictSide {
+            job_id: self.job_id.clone(),
+            company_name: self.company_name.clone(),
+            job_title: self.job_title.clone(),
+            round_name: self.round_name.clone(),
+            starts_at: self.starts_at.format("%Y-%m-%d %H:%M").to_string(),
+            starts_at_ms: self.starts_at.timestamp_millis(),
+            meeting_link: self.meeting_link.clone(),
+        }
+    }
+}
+
+/// 检测活跃/即将开始的面试中时间间隔小于 `buffer_minutes` 的冲突组合（默认 60 分钟，边界限幅 15..=240）。
+pub fn detect_interview_conflicts(
+    jobs: &[JobDetail],
+    now: DateTime<Local>,
+    buffer_minutes: u32,
+) -> Vec<InterviewConflictPair> {
+    let buffer = i64::from(buffer_minutes.clamp(
+        MIN_INTERVIEW_CONFLICT_BUFFER_MINUTES,
+        MAX_INTERVIEW_CONFLICT_BUFFER_MINUTES,
+    ));
+    let active_cutoff = now - Duration::minutes(ACTIVE_CONFLICT_LOOKBACK_MINUTES);
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut candidates: Vec<ConflictCandidate> = Vec::new();
+
+    for job in jobs {
+        let entries = extract_active_interview_entries(job, now);
+        if entries.is_empty() {
+            continue;
+        }
+        let company_name = format_display_company(job);
+        let job_title = format_display_title(job);
+
+        for entry in entries {
+            if entry.starts_at < active_cutoff {
+                continue;
+            }
+            if !seen_keys.insert(entry.dedup_key.clone()) {
+                continue;
+            }
+            candidates.push(ConflictCandidate {
+                dedup_key: entry.dedup_key,
+                job_id: job.id.clone(),
+                company_name: company_name.clone(),
+                job_title: job_title.clone(),
+                round_name: entry.round_name,
+                starts_at: entry.starts_at,
+                meeting_link: entry.meeting_link,
+            });
+        }
+    }
+
+    candidates.sort_by(|a, b| {
+        a.starts_at
+            .cmp(&b.starts_at)
+            .then_with(|| a.job_id.cmp(&b.job_id))
+            .then_with(|| a.dedup_key.cmp(&b.dedup_key))
+    });
+
+    let mut conflicts = Vec::new();
+    for i in 0..candidates.len() {
+        let a = &candidates[i];
+        for b in &candidates[(i + 1)..] {
+            let gap_minutes = (b.starts_at - a.starts_at).num_minutes().abs();
+            if gap_minutes < buffer {
+                conflicts.push(InterviewConflictPair {
+                    first: a.to_side(),
+                    second: b.to_side(),
+                    gap_minutes,
+                });
+            } else {
+                break;
+            }
+        }
+    }
+
+    conflicts
 }
 
 fn format_digest_interview_time(starts_at: DateTime<Local>, now: DateTime<Local>) -> String {
@@ -1568,5 +1685,104 @@ mod tests {
         let tick_end = source[tick_start..].find("pub fn start_scheduler").unwrap() + tick_start;
         let tick_body = &source[tick_start..tick_end];
         assert!(tick_body.contains("sync_state_dao::load_reminder_watermarks()"));
+    }
+
+    #[test]
+    fn detect_interview_conflicts_finds_overlaps_respects_buffer_and_filters_inactive_or_past() {
+        let now = local_dt(2026, 12, 3, 13, 0);
+
+        // Two cross-job interviews 30 minutes apart -> conflicts under default 60m buffer
+        let mut job_a = sample_job("boss:a", "boss", "星辰科技", "Rust 架构师");
+        job_a.interview_rounds = vec![InterviewRound {
+            id: "r1".into(),
+            round_name: "技术二面".into(),
+            scheduled_at: Some("2026-12-03 14:00".into()),
+            meeting_link: Some("https://meeting.tencent.com/dm/a".into()),
+            outcome: Some("scheduled".into()),
+            ..Default::default()
+        }];
+
+        let mut job_b = sample_job("liepin:b", "liepin", "极光云", "后端专家");
+        job_b.interview_at = Some("2026-12-03 14:30".into());
+
+        // Exactly 60 minutes after job_b (15:30) and 90m after job_a -> no conflict under 60m buffer
+        let mut job_c = sample_job("51job:c", "51job", "远航科技", "基础设施研发");
+        job_c.interview_at = Some("2026-12-03 15:30".into());
+
+        // Rejected & Archived jobs at 14:15 -> must be ignored
+        let mut rejected = sample_job("boss:rej", "boss", "已拒公司", "开发");
+        rejected.pipeline_stage = Some(JobPipelineStage::Rejected);
+        rejected.interview_at = Some("2026-12-03 14:15".into());
+
+        let mut archived = sample_job("boss:arc", "boss", "归档公司", "开发");
+        archived.pipeline_stage = Some(JobPipelineStage::Archived);
+        archived.interview_at = Some("2026-12-03 14:15".into());
+
+        // Past interview >30m ago (12:00) & another past interview (12:15) -> must be ignored
+        let mut past_1 = sample_job("boss:past1", "boss", "过去公司A", "开发");
+        past_1.interview_at = Some("2026-12-03 12:00".into());
+        let mut past_2 = sample_job("boss:past2", "boss", "过去公司B", "开发");
+        past_2.interview_at = Some("2026-12-03 12:15".into());
+
+        // Finished round at 14:10 -> must be ignored
+        let mut finished = sample_job("boss:done", "boss", "已通过公司", "开发");
+        finished.interview_rounds = vec![InterviewRound {
+            id: "rd".into(),
+            round_name: "一面".into(),
+            scheduled_at: Some("2026-12-03 14:10".into()),
+            outcome: Some("passed".into()),
+            ..Default::default()
+        }];
+
+        let jobs = vec![
+            job_c, job_b, job_a, rejected, archived, past_1, past_2, finished,
+        ];
+
+        // Default 60m buffer: only (boss:a @ 14:00, liepin:b @ 14:30) conflicts with gap 30
+        let conflicts_60 =
+            detect_interview_conflicts(&jobs, now, DEFAULT_INTERVIEW_CONFLICT_BUFFER_MINUTES);
+        assert_eq!(conflicts_60.len(), 1);
+        assert_eq!(conflicts_60[0].first.job_id, "boss:a");
+        assert_eq!(conflicts_60[0].first.round_name, "技术二面");
+        assert_eq!(conflicts_60[0].first.starts_at, "2026-12-03 14:00");
+        assert_eq!(
+            conflicts_60[0].first.starts_at_ms,
+            local_dt(2026, 12, 3, 14, 0).timestamp_millis()
+        );
+        assert_eq!(
+            conflicts_60[0].first.meeting_link.as_deref(),
+            Some("https://meeting.tencent.com/dm/a")
+        );
+        assert_eq!(conflicts_60[0].second.job_id, "liepin:b");
+        assert_eq!(conflicts_60[0].second.starts_at, "2026-12-03 14:30");
+        assert_eq!(conflicts_60[0].gap_minutes, 30);
+
+        // Custom 30m buffer: 30m gap is >= 30 so no conflict
+        let conflicts_30 = detect_interview_conflicts(&jobs, now, 30);
+        assert!(conflicts_30.is_empty());
+
+        // Custom 100m buffer: (a,b)=30m, (a,c)=90m, (b,c)=60m all conflict
+        let conflicts_100 = detect_interview_conflicts(&jobs, now, 100);
+        assert_eq!(conflicts_100.len(), 3);
+        assert_eq!(conflicts_100[0].gap_minutes, 30);
+        assert_eq!(conflicts_100[1].gap_minutes, 90);
+        assert_eq!(conflicts_100[2].gap_minutes, 60);
+
+        // Buffer lower bound clamps 5 -> 15m; upper bound clamps 999 -> 240m
+        let mut overlap_10m_1 = sample_job("boss:c1", "boss", "甲", "研发");
+        overlap_10m_1.interview_at = Some("2026-12-03 14:00".into());
+        let mut overlap_10m_2 = sample_job("boss:c2", "boss", "乙", "研发");
+        overlap_10m_2.interview_at = Some("2026-12-03 14:10".into());
+        let mut far_5h = sample_job("boss:c3", "boss", "丙", "研发");
+        far_5h.interview_at = Some("2026-12-03 19:00".into());
+        assert_eq!(
+            detect_interview_conflicts(&[overlap_10m_1.clone(), overlap_10m_2.clone()], now, 5)
+                .len(),
+            1
+        );
+        assert_eq!(
+            detect_interview_conflicts(&[overlap_10m_1, far_5h], now, 999).len(),
+            0
+        );
     }
 }
