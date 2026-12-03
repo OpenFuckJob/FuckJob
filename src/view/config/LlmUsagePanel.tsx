@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Button,
+  Collapse,
   Empty,
+  Input,
   InputNumber,
   Popconfirm,
   Segmented,
@@ -11,8 +13,14 @@ import {
   Typography,
   message,
 } from "antd";
-import { DeleteOutlined, ReloadOutlined, WarningOutlined } from "@ant-design/icons";
+import {
+  DeleteOutlined,
+  PlusOutlined,
+  ReloadOutlined,
+  WarningOutlined,
+} from "@ant-design/icons";
 import { invoke } from "@tauri-apps/api/core";
+import type { ModelPricingEntry } from "@/types/app-config";
 import { commandErrorMessage, type CommandResult } from "@/types/command";
 import {
   formatCny,
@@ -26,6 +34,8 @@ export type UsageRangeDays = 7 | 30 | 0;
 export interface LlmUsagePanelProps {
   dailyBudgetCny?: number | null;
   onDailyBudgetChange?: (next: number | null) => void;
+  modelPricing?: ModelPricingEntry[];
+  onUpdatePricing?: (next: ModelPricingEntry[]) => void;
 }
 
 const RANGE_OPTIONS: Array<{ label: string; value: UsageRangeDays }> = [
@@ -138,6 +148,8 @@ function UsageBreakdownList({
 export function LlmUsagePanel({
   dailyBudgetCny,
   onDailyBudgetChange,
+  modelPricing,
+  onUpdatePricing,
 }: LlmUsagePanelProps) {
   const [days, setDays] = useState<UsageRangeDays>(7);
   const [summary, setSummary] = useState<LlmUsageSummary | null>(null);
@@ -146,6 +158,37 @@ export function LlmUsagePanel({
   const [errorText, setErrorText] = useState<string | null>(null);
   const [messageApi, contextHolder] = message.useMessage();
   const reqSeqRef = useRef(0);
+
+  const pricingEntries = modelPricing ?? [];
+
+  const handleAddPricingEntry = () => {
+    if (!onUpdatePricing) return;
+    onUpdatePricing([
+      ...pricingEntries,
+      {
+        model_pattern: "",
+        input_per_million_cny: 1,
+        output_per_million_cny: 2,
+      },
+    ]);
+  };
+
+  const handleUpdatePricingEntry = (
+    index: number,
+    patch: Partial<ModelPricingEntry>,
+  ) => {
+    if (!onUpdatePricing) return;
+    onUpdatePricing(
+      pricingEntries.map((entry, idx) =>
+        idx === index ? { ...entry, ...patch } : entry,
+      ),
+    );
+  };
+
+  const handleRemovePricingEntry = (index: number) => {
+    if (!onUpdatePricing) return;
+    onUpdatePricing(pricingEntries.filter((_, idx) => idx !== index));
+  };
 
   const loadSummary = useCallback(async (targetDays: UsageRangeDays) => {
     const seq = ++reqSeqRef.current;
@@ -208,6 +251,20 @@ export function LlmUsagePanel({
         effectiveBudget > 0 &&
         summary != null &&
         summary.today_cost_cny >= effectiveBudget),
+  );
+
+  const dailyRows = useMemo(() => {
+    if (!summary) return [];
+    return [...summary.daily].sort((a, b) => a.date.localeCompare(b.date));
+  }, [summary]);
+
+  const maxDailyCost = useMemo(
+    () => dailyRows.reduce((max, row) => Math.max(max, row.estimated_cost_cny), 0),
+    [dailyRows],
+  );
+  const maxDailyTokens = useMemo(
+    () => dailyRows.reduce((max, row) => Math.max(max, row.total_tokens), 0),
+    [dailyRows],
   );
 
   const taskRows: BreakdownRow[] = useMemo(() => {
@@ -368,11 +425,165 @@ export function LlmUsagePanel({
             </div>
           </div>
 
+          {dailyRows.length > 0 && (
+            <div className="rounded-lg border border-[var(--of-border)] bg-[var(--of-surface-subtle)] p-3">
+              <div className="mb-2.5 flex items-center justify-between">
+                <Typography.Text strong className="text-xs">
+                  每日趋势
+                </Typography.Text>
+                <Typography.Text type="secondary" className="text-[11px] tabular-nums">
+                  {dailyRows.length} 天
+                </Typography.Text>
+              </div>
+              <div className="flex flex-col gap-2">
+                {dailyRows.map((row) => {
+                  const pct =
+                    maxDailyCost > 0
+                      ? computeBarPercent(row.estimated_cost_cny, maxDailyCost)
+                      : computeBarPercent(row.total_tokens, maxDailyTokens);
+                  return (
+                    <div key={row.date} className="flex flex-col gap-1">
+                      <div className="flex items-baseline justify-between gap-2 text-xs">
+                        <span className="font-mono text-[11.5px] font-medium text-[var(--of-text)] tabular-nums">
+                          {row.date}
+                        </span>
+                        <span className="shrink-0 whitespace-nowrap text-[11px] tabular-nums text-[var(--of-text-muted)]">
+                          {row.calls} 次 · {formatTokenCount(row.total_tokens)} ·{" "}
+                          {formatCny(row.estimated_cost_cny)}
+                        </span>
+                      </div>
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--of-border)]">
+                        <div
+                          className="h-full rounded-full bg-emerald-500 transition-all"
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
             <UsageBreakdownList title="任务类型" rows={taskRows} />
             <UsageBreakdownList title="模型" rows={modelRows} />
           </div>
         </>
+      )}
+
+      {onUpdatePricing && (
+        <div className="rounded-lg border border-[var(--of-border)] bg-[var(--of-surface-subtle)]">
+          <Collapse
+            size="small"
+            bordered={false}
+            className="!bg-transparent"
+            items={[
+              {
+                key: "custom-pricing",
+                label: (
+                  <Typography.Text strong className="text-xs">
+                    {pricingEntries.length > 0
+                      ? `自定义模型单价 · ${pricingEntries.length}`
+                      : "自定义模型单价"}
+                  </Typography.Text>
+                ),
+                children: (
+                  <div className="flex flex-col gap-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <Typography.Text type="secondary" className="text-[11px]">
+                        单位 ¥ / 百万 Token
+                      </Typography.Text>
+                      <Button
+                        size="small"
+                        type="dashed"
+                        icon={<PlusOutlined />}
+                        onClick={handleAddPricingEntry}
+                      >
+                        新增单价
+                      </Button>
+                    </div>
+
+                    {pricingEntries.length === 0 ? (
+                      <Empty
+                        image={Empty.PRESENTED_IMAGE_SIMPLE}
+                        description="暂未配置自定义单价"
+                        className="!my-2"
+                      />
+                    ) : (
+                      <div className="flex flex-col gap-2">
+                        {pricingEntries.map((entry, idx) => (
+                          <div
+                            key={idx}
+                            className="grid grid-cols-1 gap-2 rounded-lg border border-[var(--of-border)] bg-[var(--of-surface)] p-2.5 md:grid-cols-[minmax(0,1.4fr)_120px_120px_32px] md:items-center"
+                          >
+                            <Input
+                              size="small"
+                              aria-label={`模型匹配 ${idx + 1}`}
+                              placeholder="模型名称前缀，如 deepseek-chat"
+                              value={entry.model_pattern}
+                              onChange={(event) =>
+                                handleUpdatePricingEntry(idx, {
+                                  model_pattern: event.target.value,
+                                })
+                              }
+                            />
+                            <InputNumber<number>
+                              size="small"
+                              aria-label={`输入单价 ${idx + 1}`}
+                              prefix="¥"
+                              min={0}
+                              step={0.5}
+                              precision={2}
+                              placeholder="输入单价"
+                              className="!w-full"
+                              value={entry.input_per_million_cny}
+                              onChange={(value) =>
+                                handleUpdatePricingEntry(idx, {
+                                  input_per_million_cny:
+                                    typeof value === "number" && Number.isFinite(value)
+                                      ? value
+                                      : 0,
+                                })
+                              }
+                            />
+                            <InputNumber<number>
+                              size="small"
+                              aria-label={`输出单价 ${idx + 1}`}
+                              prefix="¥"
+                              min={0}
+                              step={0.5}
+                              precision={2}
+                              placeholder="输出单价"
+                              className="!w-full"
+                              value={entry.output_per_million_cny}
+                              onChange={(value) =>
+                                handleUpdatePricingEntry(idx, {
+                                  output_per_million_cny:
+                                    typeof value === "number" && Number.isFinite(value)
+                                      ? value
+                                      : 0,
+                                })
+                              }
+                            />
+                            <Button
+                              size="small"
+                              type="text"
+                              danger
+                              aria-label={`删除单价 ${idx + 1}`}
+                              icon={<DeleteOutlined />}
+                              onClick={() => handleRemovePricingEntry(idx)}
+                            />
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ),
+              },
+            ]}
+          />
+        </div>
       )}
     </div>
   );

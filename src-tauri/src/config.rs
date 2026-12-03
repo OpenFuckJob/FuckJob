@@ -32,6 +32,7 @@ fn default_greet_config() -> GreetConfig {
         enable_llm: false,
         reply_prompt: None,
         default_template: Vec::new(),
+        variants: Vec::new(),
     }
 }
 
@@ -1497,6 +1498,22 @@ pub struct MatchResult {
     pub reject_reason: Option<String>,
 }
 
+fn default_greet_variant_enabled() -> bool {
+    true
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct GreetVariant {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_greet_variant_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub reply_prompt: Option<String>,
+    #[serde(default)]
+    pub template_text: Option<String>,
+}
+
 // ================================
 // 主动沟通配置 优先级：LLM > Regex > default
 // ================================
@@ -1511,13 +1528,38 @@ pub struct GreetConfig {
 
     // 默认模板
     pub default_template: Vec<GreetResource>,
+
+    /// 打招呼 A/B 变体列表（轮询分流测试不同开场白 / 提示词转化率）
+    #[serde(default)]
+    pub variants: Vec<GreetVariant>,
 }
 
 impl GreetConfig {
+    pub fn has_enabled_variant_prompt(&self) -> bool {
+        self.variants.iter().any(|variant| {
+            variant.enabled
+                && variant
+                    .reply_prompt
+                    .as_deref()
+                    .is_some_and(|prompt| !prompt.trim().is_empty())
+        })
+    }
+
+    pub fn has_enabled_variant_template(&self) -> bool {
+        self.variants.iter().any(|variant| {
+            variant.enabled
+                && variant
+                    .template_text
+                    .as_deref()
+                    .is_some_and(|text| !text.trim().is_empty())
+        })
+    }
+
     pub fn prompt_ready(&self) -> bool {
         self.reply_prompt
             .as_deref()
             .is_some_and(|prompt| !prompt.trim().is_empty())
+            || self.has_enabled_variant_prompt()
     }
 
     pub fn has_enabled_llm_resource(&self) -> bool {
@@ -1537,7 +1579,7 @@ impl GreetConfig {
                     ReplayResourceType::LLM => self.llm_resource_ready(),
                     _ => !resource.content.trim().is_empty(),
                 }
-        })
+        }) || self.has_enabled_variant_template()
     }
 }
 
@@ -2375,6 +2417,13 @@ mod tests {
         config.job_profiles[0].platform_filter_config.liepin.exclude_headhunter_jobs = true;
         config.job_profiles[0].platform_filter_config.job51.issuedate = Some("2".to_string());
         config.job_profiles[0].resume_config.job51_resume_name = Some("Rust主简历".to_string());
+        config.job_profiles[0].greet_config.variants = vec![GreetVariant {
+            id: "v-metrics".to_string(),
+            name: "成果导向".to_string(),
+            enabled: true,
+            reply_prompt: Some("优先突出核心指标和落地成果".to_string()),
+            template_text: Some("您好，我有5年高并发系统经验".to_string()),
+        }];
         config.job_filter_config.query = Some("Rust 后端".to_string());
         config.greet_config.enable_llm = true;
         config.greet_config.reply_prompt = Some("打招呼提示词".to_string());
@@ -2419,6 +2468,13 @@ mod tests {
             profile.resume_config.inject_llm_context = true;
             profile.greet_config.enable_llm = true;
             profile.greet_config.reply_prompt = Some("打招呼提示词".to_string());
+            profile.greet_config.variants = vec![GreetVariant {
+                id: "v-1".to_string(),
+                name: "直奔主题".to_string(),
+                enabled: true,
+                reply_prompt: Some("第一句直奔主题".to_string()),
+                template_text: None,
+            }];
             profile.replay_config.max_reply_chars = 321;
             profile.analysis_config.high_match_score = 88;
         }
@@ -3181,6 +3237,64 @@ greet_config:
 
         let error = validate_and_normalize(&mut config).unwrap_err();
         assert!(error.contains("最多只能包含一条 LLM"));
+    }
+
+    #[test]
+    fn greet_variants_serde_defaults_and_readiness_helpers_recognize_enabled_variants() {
+        let legacy: GreetConfig = serde_yaml::from_str(
+            r#"
+enable_llm: false
+reply_prompt: null
+default_template: []
+"#,
+        )
+        .unwrap();
+        assert!(legacy.variants.is_empty());
+        assert!(!legacy.llm_resource_ready());
+        assert!(!legacy.has_sendable_resource());
+
+        let with_variant: GreetConfig = serde_yaml::from_str(
+            r#"
+enable_llm: true
+reply_prompt: null
+default_template:
+  - resource_type: LLM
+    content: ""
+variants:
+  - id: v1
+    name: 成果导向
+    reply_prompt: "突出可量化成果"
+"#,
+        )
+        .unwrap();
+        assert_eq!(with_variant.variants.len(), 1);
+        assert!(with_variant.variants[0].enabled);
+        assert!(with_variant.prompt_ready());
+        assert!(with_variant.llm_resource_ready());
+        assert!(with_variant.has_sendable_resource());
+
+        // 停用变体不应使 LLM 或静态资源就绪
+        let mut disabled_only = with_variant.clone();
+        disabled_only.variants[0].enabled = false;
+        assert!(!disabled_only.prompt_ready());
+        assert!(!disabled_only.llm_resource_ready());
+        assert!(!disabled_only.has_sendable_resource());
+
+        // 静态模式下启用带 template_text 的变体即视为可发送
+        let static_variant = GreetConfig {
+            enable_llm: false,
+            reply_prompt: None,
+            default_template: Vec::new(),
+            variants: vec![GreetVariant {
+                id: "v2".to_string(),
+                name: "直白开场".to_string(),
+                enabled: true,
+                reply_prompt: None,
+                template_text: Some("您好，我在高并发后端方向有多年经验".to_string()),
+            }],
+        };
+        assert!(!static_variant.llm_resource_ready());
+        assert!(static_variant.has_sendable_resource());
     }
 
     #[test]

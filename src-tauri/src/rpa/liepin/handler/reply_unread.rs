@@ -1158,6 +1158,7 @@ mod tests {
             pre_match_reason: None,
             search_query: None,
             greet_mode: None,
+            greet_variant: None,
             created_at: String::new(),
             resume_sent_at: None,
             updated_at: String::new(),

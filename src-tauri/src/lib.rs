@@ -66,6 +66,7 @@ pub fn run() {
             command::config::import_app_config,
             command::config::export_app_config,
             command::config::parse_resume_pdf,
+            command::config::bootstrap_profile_from_resume,
             command::config::check_browser_env,
             command::rpa::run_flow::check_env,
             command::rpa::run_flow::get_readiness_report,
@@ -128,7 +129,9 @@ pub fn run() {
             command::audit::get_llm_usage_summary,
             command::audit::clear_llm_usage_ledger,
             command::audit::list_agent_traces,
-            command::audit::clear_agent_traces
+            command::audit::clear_agent_traces,
+            command::audit::preview_greet_prompt,
+            command::audit::preview_reply_prompt
         ])
         .build(app_context())
         .expect("error while building tauri application");

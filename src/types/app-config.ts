@@ -216,10 +216,19 @@ export interface ReplyTemplate {
   content: ReplyResource[];
 }
 
+export interface GreetVariant {
+  id: string;
+  name: string;
+  enabled: boolean;
+  reply_prompt?: string | null;
+  template_text?: string | null;
+}
+
 export interface GreetConfig {
   enable_llm: boolean;
   reply_prompt: string | null;
   default_template: GreetResource[];
+  variants?: GreetVariant[];
 }
 
 export interface ReplayConfig {

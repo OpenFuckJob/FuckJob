@@ -41,6 +41,7 @@ pub fn canonical_task_kind(task_name: &str) -> &str {
         "附件简历匹配" | "resume_match" => "resume_match",
         "51job直接投递决策" | "job51_apply" => "job51_apply",
         "简历解析" | "resume_parse" => "resume_parse",
+        "简历生成方案" | "resume_bootstrap" => "resume_bootstrap",
         other if !other.is_empty() => other,
         _ => "other",
     }
@@ -2156,6 +2157,8 @@ mod tests {
         assert_eq!(super::canonical_task_kind("生成跟进草稿"), "followup_draft");
         assert_eq!(super::canonical_task_kind("岗位筛选规则生成"), "job_filter_rules");
         assert_eq!(super::canonical_task_kind("筛选关键词提取"), "keyword_filter");
+        assert_eq!(super::canonical_task_kind("resume_bootstrap"), "resume_bootstrap");
+        assert_eq!(super::canonical_task_kind("简历生成方案"), "resume_bootstrap");
         assert_eq!(super::canonical_task_kind(""), "other");
 
         tauri::async_runtime::block_on(async {

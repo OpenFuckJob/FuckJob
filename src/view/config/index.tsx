@@ -72,6 +72,8 @@ import {
   type StatusKind,
 } from "@/types/app-config";
 import { commandErrorMessage, type CommandResult } from "@/types/command";
+import type { ResumeBootstrapSuggestion } from "@/types/audit";
+import { mergeUniqueKeywords } from "@/lib/blacklist-presets";
 import { industryTreeOptions } from "@/lib/constants";
 import { AboutPanel } from "./AboutPanel";
 import { AnalysisConfigSection } from "./AnalysisConfigSection";
@@ -493,6 +495,61 @@ export function ConfigPage(props: ConfigPageProps) {
     }
   };
 
+  const applyBootstrapSuggestion = (suggestion: ResumeBootstrapSuggestion) => {
+    const queries = suggestion.target_queries
+      .map((item) => item.trim())
+      .filter(Boolean);
+    const nextFilterPatch: Partial<JobFilterConfig> = {};
+    if (queries.length > 0) {
+      nextFilterPatch.query = queries.join("、");
+    }
+    if (suggestion.include_keywords.length > 0) {
+      nextFilterPatch.keywords = mergeUniqueKeywords(
+        props.config.job_filter_config.keywords,
+        suggestion.include_keywords,
+      );
+    }
+    if (suggestion.exclude_keywords.length > 0) {
+      nextFilterPatch.exclude_keywords = mergeUniqueKeywords(
+        props.config.job_filter_config.exclude_keywords,
+        suggestion.exclude_keywords,
+      );
+    }
+    if (suggestion.min_salary_k != null && suggestion.min_salary_k > 0) {
+      nextFilterPatch.min_salary_k = suggestion.min_salary_k;
+    }
+    if (suggestion.semantic_filter_intent?.trim()) {
+      nextFilterPatch.enable_semantic_filter = true;
+      nextFilterPatch.semantic_filter_intent =
+        suggestion.semantic_filter_intent.trim();
+    }
+    if (Object.keys(nextFilterPatch).length > 0) {
+      props.updateJobFilter(nextFilterPatch);
+    }
+
+    const greetingText = suggestion.greeting_template?.trim();
+    if (greetingText) {
+      const existing = props.config.greet_config.default_template ?? [];
+      const textIdx = existing.findIndex((item) => item.resource_type === "Text");
+      const nextTemplate: GreetResource[] =
+        textIdx >= 0
+          ? existing.map((item, idx) =>
+              idx === textIdx
+                ? { ...item, content: greetingText, enabled: true }
+                : item,
+            )
+          : [
+              ...existing,
+              { resource_type: "Text", content: greetingText, enabled: true },
+            ];
+      props.updateGreet({ default_template: nextTemplate });
+    }
+
+    if (!props.config.resume_config.inject_llm_context) {
+      props.updateResume({ inject_llm_context: true });
+    }
+  };
+
   const renderContent = () => {
     switch (activeGroup) {
       case "runtime":
@@ -573,6 +630,7 @@ export function ConfigPage(props: ConfigPageProps) {
         return (
           <GreetConfigSection
             config={props.config.greet_config}
+            activeProfileId={props.activeProfileId}
             resumeContextEnabled={props.config.resume_config.inject_llm_context}
             llmActive={llmActive}
             llmConfigured={llmConfigured}
@@ -598,6 +656,7 @@ export function ConfigPage(props: ConfigPageProps) {
         return (
           <ReplyConfigSection
             config={props.config.replay_config}
+            activeProfileId={props.activeProfileId}
             resumeContextEnabled={props.config.resume_config.inject_llm_context}
             llmActive={llmActive}
             llmConfigured={llmConfigured}
@@ -628,6 +687,7 @@ export function ConfigPage(props: ConfigPageProps) {
             onOpenLlmConfig={props.onOpenLlmConfig}
             onSelectResumePdf={selectResumePdf}
             onChange={props.updateResume}
+            onApplyBootstrapSuggestion={applyBootstrapSuggestion}
           />
         );
       case "about":

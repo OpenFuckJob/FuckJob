@@ -15,7 +15,7 @@ import {
   type FakeTauriBackend,
 } from "@/test/fakeTauriBackend";
 import { mergeUniqueKeywords } from "@/lib/blacklist-presets";
-import type { DecisionAuditRecord } from "../../types/audit";
+import type { AgentTrace, DecisionAuditRecord } from "../../types/audit";
 import type { CommandResult } from "../../types/command";
 
 function setupBackend(init: FakeBackendInit = {}): FakeTauriBackend {
@@ -347,5 +347,109 @@ describe("DecisionAuditDrawer", () => {
     // Idempotent backend call on already-empty ledger succeeds with 0 errors
     const idempotentRes = await invoke<CommandResult<null>>("clear_decision_audit");
     expect(idempotentRes.success).toBe(true);
+  });
+
+  it("switches to AI 轨迹 tab, loads list_agent_traces, inspects round details, and clears via clear_agent_traces", async () => {
+    const traces: AgentTrace[] = [
+      {
+        id: "trace-101",
+        task_name: "interview_prep",
+        started_at: new Date(Date.now() - 60_000).toISOString(),
+        duration_ms: 420,
+        rounds: [
+          {
+            round: 1,
+            prompt: "生成面试冲刺包提示词内容",
+            raw: "{\"invalid\":true}",
+            model: "deepseek-chat",
+            usage: {
+              prompt_tokens: 300,
+              completion_tokens: 50,
+              total_tokens: 350,
+              estimated: false,
+            },
+            duration_ms: 180,
+            verdict: { kind: "rejected", reason: "缺少必填字段 pitch_2min" },
+          },
+          {
+            round: 2,
+            prompt: "重试生成面试冲刺包提示词内容",
+            raw: "{\"ok\":true,\"pitch_2min\":\"亮点总结\"}",
+            model: "deepseek-chat",
+            usage: {
+              prompt_tokens: 350,
+              completion_tokens: 100,
+              total_tokens: 450,
+              estimated: false,
+            },
+            duration_ms: 240,
+            verdict: { kind: "passed" },
+          },
+        ],
+        stop: "recovered",
+        error: null,
+      },
+      {
+        id: "trace-102",
+        task_name: "resume_bootstrap",
+        started_at: new Date(Date.now() - 120_000).toISOString(),
+        duration_ms: 190,
+        rounds: [
+          {
+            round: 1,
+            prompt: "根据简历生成方案",
+            raw: "",
+            model: "gpt-4o-mini",
+            usage: null,
+            duration_ms: 190,
+            verdict: { kind: "failed", reason: "请求超时" },
+          },
+        ],
+        stop: null,
+        error: "全链降级耗尽",
+      },
+    ];
+
+    const backend = setupBackend({ agentTraces: traces });
+
+    render(<DecisionAuditDrawer open onClose={vi.fn()} />);
+
+    // Switch to AI 轨迹 tab
+    fireEvent.click(screen.getByText("AI 轨迹"));
+
+    await waitFor(() =>
+      expect(backend.commandCalls("list_agent_traces")).toEqual([
+        expect.objectContaining({ args: { limit: 80 } }),
+      ]),
+    );
+
+    expect(await screen.findByText("AI 调用轨迹 · 2")).toBeInTheDocument();
+    expect(screen.getByText("面试冲刺")).toBeInTheDocument();
+    expect(screen.getByText("方案生成")).toBeInTheDocument();
+    expect(screen.getByText("重试通过")).toBeInTheDocument();
+    expect(screen.getByText("未通过")).toBeInTheDocument();
+    expect(screen.getByText("2 轮")).toBeInTheDocument();
+    expect(screen.getByText("420 ms")).toBeInTheDocument();
+    expect(screen.getByText("800 tok")).toBeInTheDocument();
+    expect(screen.getByText("全链降级耗尽")).toBeInTheDocument();
+
+    // Expand round 1 of trace-101 to inspect prompt, raw output, and rejection reason
+    const round1Headers = screen.getAllByText("第 1 轮");
+    fireEvent.click(round1Headers[0]);
+    expect(await screen.findByText("缺少必填字段 pitch_2min")).toBeInTheDocument();
+    expect(screen.getByText("生成面试冲刺包提示词内容")).toBeInTheDocument();
+    expect(screen.getByText("{\"invalid\":true}")).toBeInTheDocument();
+
+    // Clear all AI traces via Popconfirm
+    const drawerExtra = document.querySelector(".ant-drawer-extra") as HTMLElement;
+    fireEvent.click(within(drawerExtra).getByRole("button", { name: /清\s*空/ }));
+    expect(await screen.findByText("清空全部 AI 轨迹？")).toBeInTheDocument();
+    const confirmButtons = screen.getAllByRole("button", { name: /清\s*空/ });
+    fireEvent.click(confirmButtons[confirmButtons.length - 1]);
+
+    await waitFor(() =>
+      expect(backend.commandCalls("clear_agent_traces")).toHaveLength(1),
+    );
+    expect(await screen.findByText("暂无 AI 调用轨迹")).toBeInTheDocument();
   });
 });

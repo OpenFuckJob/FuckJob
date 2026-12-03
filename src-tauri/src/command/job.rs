@@ -6,8 +6,8 @@ use crate::dao::model::{
 };
 use crate::dao::sync_state_dao::{self, PlatformSyncMeta, SyncedJobSignal};
 use crate::dao::{
-    analysis_dao, auto_reply_log_dao, chat_message_dao, job_detail_dao, manual_review_dao,
-    processed_job_dao,
+    analysis_dao, auto_reply_log_dao, chat_message_dao, decision_audit_dao, job_detail_dao,
+    manual_review_dao, processed_job_dao,
 };
 use crate::error::AppError;
 use crate::job_description::ParsedJobDescription;
@@ -1069,6 +1069,7 @@ mod communication_status_tests {
             profile_snapshot_id: None,
             search_query: None,
             greet_mode: None,
+            greet_variant: None,
             title: format!("{id} title"),
             company_name: format!("{id} company"),
             detail: String::new(),
@@ -3531,6 +3532,291 @@ mod communication_status_tests {
             now,
         );
         assert_eq!(ov_large.metrics.total_jobs, 3);
+        assert!(ov_large.greet_variant_attribution.is_empty());
+    }
+
+    fn audit_record(id: &str, outcome: &str, category: &str) -> crate::dao::decision_audit_dao::DecisionAuditRecord {
+        crate::dao::decision_audit_dao::DecisionAuditRecord {
+            id: id.into(),
+            job_id: format!("job-{id}"),
+            platform: "boss".into(),
+            title: "Rust 工程师".into(),
+            company_name: "示例科技".into(),
+            salary: "25-35K".into(),
+            location: Some("上海".into()),
+            source_url: None,
+            profile_id: Some("default".into()),
+            task_id: Some("task-1".into()),
+            outcome: outcome.into(),
+            category: category.into(),
+            reason: "测试审计".into(),
+            matched_rule: None,
+            ai_score: if category == "ai" { Some(58) } else { None },
+            created_at: 1_760_000_000_000,
+        }
+    }
+
+    #[test]
+    fn overview_greet_variant_attribution_separates_default_and_triggers_promote_variant() {
+        let now = super::parse_local_datetime("2026-12-02 15:00:00").unwrap();
+        let ts = super::parse_local_datetime("2026-12-02 11:00:00")
+            .unwrap()
+            .timestamp_millis();
+
+        let mut jobs = Vec::new();
+        let mut messages = Vec::new();
+        let mut mid = 1i64;
+
+        // 变体 A「成果导向」：4 次沟通，3 次回复（75%）
+        for i in 0..4 {
+            let mut item = job(&format!("va-{i}"));
+            item.created_at = "2026-12-02 10:00:00".into();
+            item.updated_at = "2026-12-02 10:00:00".into();
+            item.greet_variant = Some("成果导向".into());
+            item.search_query = Some("Rust 后端".into());
+            messages.push(message(&item.id, mid, false, "打招呼", ts));
+            mid += 1;
+            if i < 3 {
+                item.is_reply = true;
+                messages.push(message(&item.id, mid, true, "欢迎沟通", ts + 1000));
+                mid += 1;
+            }
+            jobs.push(item);
+        }
+
+        // 变体 B「技术细节」：4 次沟通，1 次回复（25%）
+        for i in 0..4 {
+            let mut item = job(&format!("vb-{i}"));
+            item.created_at = "2026-12-02 10:00:00".into();
+            item.updated_at = "2026-12-02 10:00:00".into();
+            item.greet_variant = Some("技术细节".into());
+            item.search_query = Some("Rust 后端".into());
+            messages.push(message(&item.id, mid, false, "打招呼", ts));
+            mid += 1;
+            if i == 0 {
+                item.is_reply = true;
+                messages.push(message(&item.id, mid, true, "发份简历", ts + 1000));
+                mid += 1;
+            }
+            jobs.push(item);
+        }
+
+        // 历史未标记变体的岗位（即使数量最多，也应归到末尾「默认开场白」且不参与优胜晋级）
+        for i in 0..6 {
+            let mut item = job(&format!("legacy-{i}"));
+            item.created_at = "2026-12-02 10:00:00".into();
+            item.updated_at = "2026-12-02 10:00:00".into();
+            item.greet_variant = None;
+            item.search_query = Some("Rust 后端".into());
+            item.is_reply = true;
+            messages.push(message(&item.id, mid, true, "回复", ts + 1000));
+            mid += 1;
+            jobs.push(item);
+        }
+
+        let overview = super::build_job_search_overview_from_with_audit(
+            &jobs,
+            &messages,
+            &[],
+            &std::collections::HashMap::new(),
+            &[],
+            30,
+            80,
+            now,
+        );
+
+        let labels: Vec<&str> = overview
+            .greet_variant_attribution
+            .iter()
+            .map(|row| row.label.as_str())
+            .collect();
+        assert_eq!(labels, vec!["成果导向", "技术细节", "默认开场白"]);
+
+        let top = overview
+            .greet_variant_attribution
+            .iter()
+            .find(|row| row.label == "成果导向")
+            .unwrap();
+        assert_eq!(top.communicated_jobs, 4);
+        assert_eq!(top.replied_jobs, 3);
+        assert!((top.reply_rate - 75.0).abs() < 1e-6);
+
+        let promote = overview
+            .recommendations
+            .iter()
+            .find(|rec| rec.kind == "promote_variant")
+            .expect("应触发 promote_variant 建议");
+        assert_eq!(promote.action_label.as_deref(), Some("优先使用该变体"));
+        assert_eq!(promote.action_payload.as_deref(), Some("成果导向"));
+    }
+
+    #[test]
+    fn overview_recommendations_trigger_pause_query_lower_threshold_and_raise_threshold() {
+        let now = super::parse_local_datetime("2026-12-02 15:00:00").unwrap();
+        let ts = super::parse_local_datetime("2026-12-02 11:00:00")
+            .unwrap()
+            .timestamp_millis();
+
+        // 场景一：pause_query + lower_threshold（且同时触发 promote_variant 验证上限 3 条）
+        let mut jobs = Vec::new();
+        let mut messages = Vec::new();
+        let mut mid = 1i64;
+
+        // 5 个「冷门词」沟通且 0 回复
+        for i in 0..5 {
+            let mut item = job(&format!("cold-{i}"));
+            item.created_at = "2026-12-02 10:00:00".into();
+            item.updated_at = "2026-12-02 10:00:00".into();
+            item.search_query = Some("冷门词".into());
+            item.greet_variant = Some("保守版".into());
+            messages.push(message(&item.id, mid, false, "打招呼", ts));
+            mid += 1;
+            jobs.push(item);
+        }
+        // 另一个零回复冷词（用于验证最多 3 条建议的上限）
+        for i in 0..5 {
+            let mut item = job(&format!("cold2-{i}"));
+            item.created_at = "2026-12-02 10:00:00".into();
+            item.updated_at = "2026-12-02 10:00:00".into();
+            item.search_query = Some("次冷门词".into());
+            messages.push(message(&item.id, mid, false, "打招呼", ts));
+            mid += 1;
+            jobs.push(item);
+        }
+        // 3 个「Rust 架构」沟通且全部回复（同时作为变体「直击痛点」优胜组）
+        for i in 0..3 {
+            let mut item = job(&format!("hot-{i}"));
+            item.created_at = "2026-12-02 10:00:00".into();
+            item.updated_at = "2026-12-02 10:00:00".into();
+            item.search_query = Some("Rust 架构".into());
+            item.greet_variant = Some("直击痛点".into());
+            item.is_reply = true;
+            messages.push(message(&item.id, mid, true, "约个时间聊", ts + 1000));
+            mid += 1;
+            jobs.push(item);
+        }
+
+        // 10 条跳过审计中有 5 条 AI 跳过（50% >= 45%），外加 4 条 greeted 不应干扰分母
+        let mut audit_high_ai = Vec::new();
+        for i in 0..5 {
+            audit_high_ai.push(audit_record(&format!("ai-{i}"), "skipped", "ai"));
+        }
+        for i in 0..5 {
+            audit_high_ai.push(audit_record(&format!("kw-{i}"), "skipped", "keyword"));
+        }
+        for i in 0..4 {
+            audit_high_ai.push(audit_record(&format!("gr-{i}"), "greeted", "greeted"));
+        }
+
+        let ov_lower = super::build_job_search_overview_from_with_audit(
+            &jobs,
+            &messages,
+            &[],
+            &std::collections::HashMap::new(),
+            &audit_high_ai,
+            30,
+            80,
+            now,
+        );
+        assert_eq!(ov_lower.recommendations.len(), 3);
+        let kinds: Vec<&str> = ov_lower
+            .recommendations
+            .iter()
+            .map(|r| r.kind.as_str())
+            .collect();
+        assert_eq!(
+            kinds,
+            vec!["promote_variant", "pause_query", "lower_threshold"]
+        );
+
+        let pause_rec = ov_lower
+            .recommendations
+            .iter()
+            .find(|r| r.kind == "pause_query")
+            .unwrap();
+        assert_eq!(pause_rec.action_label.as_deref(), Some("移出搜索词"));
+        assert!(matches!(
+            pause_rec.action_payload.as_deref(),
+            Some("冷门词" | "次冷门词")
+        ));
+
+        let lower_rec = ov_lower
+            .recommendations
+            .iter()
+            .find(|r| r.kind == "lower_threshold")
+            .unwrap();
+        assert_eq!(lower_rec.action_label.as_deref(), Some("调低语义通过分"));
+
+        // 场景二：communicated_jobs >= 10、reply_rate < 8% 且 AI 跳过偏低 -> 触发 raise_threshold
+        let mut low_reply_jobs = Vec::new();
+        let mut low_reply_msgs = Vec::new();
+        for i in 0..15 {
+            let mut item = job(&format!("low-{i}"));
+            item.created_at = "2026-12-02 10:00:00".into();
+            item.updated_at = "2026-12-02 10:00:00".into();
+            item.search_query = Some("泛匹配词".into());
+            low_reply_msgs.push(message(&item.id, (i + 1) as i64, false, "您好", ts));
+            if i == 0 {
+                // 1/15 = 6.67% < 8%
+                item.is_reply = true;
+                low_reply_msgs.push(message(&item.id, 100, true, "收到", ts + 1000));
+            }
+            low_reply_jobs.push(item);
+        }
+        let audit_low_ai: Vec<_> = (0..10)
+            .map(|i| {
+                audit_record(
+                    &format!("s-{i}"),
+                    "skipped",
+                    if i == 0 { "ai" } else { "keyword" },
+                )
+            })
+            .collect();
+
+        let ov_raise = super::build_job_search_overview_from_with_audit(
+            &low_reply_jobs,
+            &low_reply_msgs,
+            &[],
+            &std::collections::HashMap::new(),
+            &audit_low_ai,
+            30,
+            80,
+            now,
+        );
+        let raise_rec = ov_raise
+            .recommendations
+            .iter()
+            .find(|r| r.kind == "raise_threshold")
+            .expect("低回复率且 AI 跳过偏低时应触发 raise_threshold");
+        assert_eq!(raise_rec.action_label.as_deref(), Some("调高筛选阈值"));
+        assert!(ov_raise
+            .recommendations
+            .iter()
+            .all(|r| r.kind != "lower_threshold"));
+
+        // 场景三：无任何回复时不误触 pause_query，变体差距不足 10 个百分点不误触 promote_variant
+        let mut no_reply_jobs = Vec::new();
+        let mut no_reply_msgs = Vec::new();
+        for i in 0..5 {
+            let mut item = job(&format!("nr-{i}"));
+            item.created_at = "2026-12-02 10:00:00".into();
+            item.updated_at = "2026-12-02 10:00:00".into();
+            item.search_query = Some("唯一词".into());
+            item.greet_variant = Some(if i < 3 { "A版" } else { "B版" }.into());
+            no_reply_msgs.push(message(&item.id, (i + 1) as i64, false, "您好", ts));
+            no_reply_jobs.push(item);
+        }
+        let ov_quiet = super::build_job_search_overview_from_with_audit(
+            &no_reply_jobs,
+            &no_reply_msgs,
+            &[],
+            &std::collections::HashMap::new(),
+            &audit_high_ai[..5], // 仅 5 条跳过 (< 10)，不应触发 lower_threshold
+            30,
+            80,
+            now,
+        );
+        assert!(ov_quiet.recommendations.is_empty());
     }
 }
 
@@ -3592,6 +3878,18 @@ pub struct OverviewConversation {
     pub message_count: usize,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct OverviewRecommendation {
+    pub id: String,
+    pub kind: String, // "promote_variant" | "pause_query" | "raise_threshold" | "lower_threshold" | "info"
+    pub title: String,
+    pub detail: String,
+    #[serde(default)]
+    pub action_label: Option<String>,
+    #[serde(default)]
+    pub action_payload: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct JobSearchOverview {
     pub days: u32,
@@ -3609,10 +3907,16 @@ pub struct JobSearchOverview {
     pub query_attribution: Vec<OverviewAttribution>,
     /// 按打招呼模式聚合的转化对比
     pub greet_mode_attribution: Vec<OverviewAttribution>,
+    /// 按打招呼 A/B 变体聚合的转化对比
+    #[serde(default)]
+    pub greet_variant_attribution: Vec<OverviewAttribution>,
     /// 按薪资区间聚合的转化对比
     pub salary_band_attribution: Vec<OverviewAttribution>,
     /// 对比不同策略高/低转化的一句话可行动洞察
     pub insight_summary: Option<String>,
+    /// 可执行的高信号转化优化建议（最多 3 条）
+    #[serde(default)]
+    pub recommendations: Vec<OverviewRecommendation>,
     /// 高匹配的判定分数线，取自默认求职方案的岗位分析配置
     pub high_match_score: u8,
 }
@@ -4139,8 +4443,14 @@ fn greet_mode_display_label(mode: Option<&str>) -> String {
     }
 }
 
+const DEFAULT_GREET_VARIANT_LABEL: &str = "默认开场白";
+const MAX_OVERVIEW_RECOMMENDATIONS: usize = 3;
+
 fn is_unattributed_label(label: &str) -> bool {
-    matches!(label, "历史 / 未归属" | "历史 / 未记录")
+    matches!(
+        label,
+        "历史 / 未归属" | "历史 / 未记录" | DEFAULT_GREET_VARIANT_LABEL
+    )
 }
 
 fn best_vs_worst_pair(
@@ -4213,6 +4523,144 @@ fn build_insight_summary(
         .into_iter()
         .max_by(|a, b| a.0.total_cmp(&b.0))
         .map(|(_, text)| text)
+}
+
+fn build_overview_recommendations(
+    metrics: &OverviewMetrics,
+    greet_variant_attribution: &[OverviewAttribution],
+    query_attribution: &[OverviewAttribution],
+    audit_records: &[decision_audit_dao::DecisionAuditRecord],
+) -> Vec<OverviewRecommendation> {
+    let mut recommendations: Vec<OverviewRecommendation> = Vec::new();
+
+    let mut eligible_variants: Vec<&OverviewAttribution> = greet_variant_attribution
+        .iter()
+        .filter(|row| !is_unattributed_label(&row.label) && row.communicated_jobs >= 3)
+        .collect();
+    if eligible_variants.len() >= 2 {
+        eligible_variants.sort_by(|left, right| {
+            right
+                .reply_rate
+                .total_cmp(&left.reply_rate)
+                .then_with(|| right.interview_rate.total_cmp(&left.interview_rate))
+                .then_with(|| right.communicated_jobs.cmp(&left.communicated_jobs))
+                .then_with(|| left.label.cmp(&right.label))
+        });
+        let top = eligible_variants[0];
+        let runner_up = eligible_variants[1];
+        let gap = top.reply_rate - runner_up.reply_rate;
+        if gap + 1e-9 >= 10.0 {
+            recommendations.push(OverviewRecommendation {
+                id: format!("promote_variant:{}", top.label),
+                kind: "promote_variant".to_string(),
+                title: format!("优先使用开场白「{}」", top.label),
+                detail: format!(
+                    "回复率 {:.0}% · {} 次沟通，领先「{}」{:.0} 个百分点",
+                    top.reply_rate, top.communicated_jobs, runner_up.label, gap
+                ),
+                action_label: Some("优先使用该变体".to_string()),
+                action_payload: Some(top.label.clone()),
+            });
+        }
+    }
+
+    let has_other_replies =
+        metrics.reply_rate > 0.0 || query_attribution.iter().any(|row| row.replied_jobs > 0);
+    let mut zero_reply_queries: Vec<&OverviewAttribution> = if has_other_replies {
+        let mut rows: Vec<&OverviewAttribution> = query_attribution
+            .iter()
+            .filter(|row| {
+                !is_unattributed_label(&row.label)
+                    && row.communicated_jobs >= 5
+                    && row.replied_jobs == 0
+            })
+            .collect();
+        rows.sort_by(|left, right| {
+            right
+                .communicated_jobs
+                .cmp(&left.communicated_jobs)
+                .then_with(|| right.total_jobs.cmp(&left.total_jobs))
+                .then_with(|| left.label.cmp(&right.label))
+        });
+        rows
+    } else {
+        Vec::new()
+    };
+    if let Some(worst_query) = zero_reply_queries.first().copied() {
+        recommendations.push(OverviewRecommendation {
+            id: format!("pause_query:{}", worst_query.label),
+            kind: "pause_query".to_string(),
+            title: format!("暂停搜索词「{}」", worst_query.label),
+            detail: format!(
+                "已沟通 {} 个岗位暂无回复，建议移出该词聚焦高回复方向",
+                worst_query.communicated_jobs
+            ),
+            action_label: Some("移出搜索词".to_string()),
+            action_payload: Some(worst_query.label.clone()),
+        });
+        zero_reply_queries.remove(0);
+    }
+
+    let mut total_skips = 0usize;
+    let mut ai_skips = 0usize;
+    for record in audit_records {
+        if record.outcome.eq_ignore_ascii_case("skipped") {
+            total_skips += 1;
+            if record.category.eq_ignore_ascii_case("ai") {
+                ai_skips += 1;
+            }
+        }
+    }
+    let ai_skips_low = ai_skips == 0 || (total_skips > 0 && ai_skips * 100 < total_skips * 25);
+    if total_skips >= 10 && ai_skips * 100 >= total_skips * 45 {
+        let ai_skip_pct = ai_skips as f64 * 100.0 / total_skips as f64;
+        recommendations.push(OverviewRecommendation {
+            id: "lower_threshold".to_string(),
+            kind: "lower_threshold".to_string(),
+            title: "调低语义筛选通过分".to_string(),
+            detail: format!(
+                "近期 {} 条跳过中 {:.0}% 来自 AI 语义复核，适当放宽可减少误杀",
+                total_skips, ai_skip_pct
+            ),
+            action_label: Some("调低语义通过分".to_string()),
+            action_payload: None,
+        });
+    } else if metrics.communicated_jobs >= 10
+        && metrics.replied_jobs * 100 < metrics.communicated_jobs * 8
+        && ai_skips_low
+    {
+        recommendations.push(OverviewRecommendation {
+            id: "raise_threshold".to_string(),
+            kind: "raise_threshold".to_string(),
+            title: "调高岗位筛选阈值".to_string(),
+            detail: format!(
+                "近周期沟通 {} 个岗位回复率仅 {:.1}%，提高门槛可聚焦高契合岗位",
+                metrics.communicated_jobs, metrics.reply_rate
+            ),
+            action_label: Some("调高筛选阈值".to_string()),
+            action_payload: None,
+        });
+    }
+
+    for extra_query in zero_reply_queries {
+        if recommendations.len() >= MAX_OVERVIEW_RECOMMENDATIONS {
+            break;
+        }
+        recommendations.push(OverviewRecommendation {
+            id: format!("pause_query:{}", extra_query.label),
+            kind: "pause_query".to_string(),
+            title: format!("暂停搜索词「{}」", extra_query.label),
+            detail: format!(
+                "已沟通 {} 个岗位暂无回复，建议移出该词聚焦高回复方向",
+                extra_query.communicated_jobs
+            ),
+            action_label: Some("移出搜索词".to_string()),
+            action_payload: Some(extra_query.label.clone()),
+        });
+    }
+
+    recommendations.truncate(MAX_OVERVIEW_RECOMMENDATIONS);
+    recommendations
 }
 
 fn build_attribution<F>(
@@ -4316,22 +4764,48 @@ fn build_job_search_overview(
     let messages = chat_message_dao::list()?;
     let analyses = analysis_dao::list()?;
     let signals = sync_state_dao::list_signals();
-    Ok(build_job_search_overview_from(
+    let audit_records = decision_audit_dao::list_all().unwrap_or_default();
+    Ok(build_job_search_overview_from_with_audit(
         &jobs,
         &messages,
         &analyses,
         &signals,
+        &audit_records,
         days,
         high_match_score,
         Local::now(),
     ))
 }
 
+#[cfg(test)]
 fn build_job_search_overview_from(
     jobs: &[JobDetail],
     messages: &[ChatMessageRecord],
     analyses: &[InterviewJobAnalysis],
     signals: &HashMap<String, SyncedJobSignal>,
+    days: u32,
+    high_match_score: u8,
+    now: chrono::DateTime<Local>,
+) -> JobSearchOverview {
+    build_job_search_overview_from_with_audit(
+        jobs,
+        messages,
+        analyses,
+        signals,
+        &[],
+        days,
+        high_match_score,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_job_search_overview_from_with_audit(
+    jobs: &[JobDetail],
+    messages: &[ChatMessageRecord],
+    analyses: &[InterviewJobAnalysis],
+    signals: &HashMap<String, SyncedJobSignal>,
+    audit_records: &[decision_audit_dao::DecisionAuditRecord],
     days: u32,
     high_match_score: u8,
     now: chrono::DateTime<Local>,
@@ -4455,6 +4929,36 @@ fn build_job_search_overview_from(
         &current.effective_stages,
         |job| greet_mode_display_label(job.greet_mode.as_deref()),
     );
+    let has_named_greet_variant = current.jobs.iter().any(|job| {
+        job.greet_variant
+            .as_deref()
+            .is_some_and(|variant| !variant.trim().is_empty())
+    });
+    let mut greet_variant_attribution = if has_named_greet_variant {
+        build_attribution(
+            &current.jobs,
+            &current.messages,
+            &current.signals,
+            &current.effective_stages,
+            |job| {
+                job.greet_variant
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|variant| !variant.is_empty())
+                    .unwrap_or(DEFAULT_GREET_VARIANT_LABEL)
+                    .to_string()
+            },
+        )
+    } else {
+        Vec::new()
+    };
+    greet_variant_attribution.sort_by(|left, right| {
+        let rank = |row: &OverviewAttribution| u8::from(row.label == DEFAULT_GREET_VARIANT_LABEL);
+        rank(left)
+            .cmp(&rank(right))
+            .then_with(|| right.total_jobs.cmp(&left.total_jobs))
+            .then_with(|| left.label.cmp(&right.label))
+    });
     let mut salary_band_attribution = build_attribution(
         &current.jobs,
         &current.messages,
@@ -4472,6 +4976,12 @@ fn build_job_search_overview_from(
         &profile_attribution,
         &query_attribution,
         &greet_mode_attribution,
+    );
+    let recommendations = build_overview_recommendations(
+        &current.metrics,
+        &greet_variant_attribution,
+        &query_attribution,
+        audit_records,
     );
 
     // 趋势图独立于统计窗口取全量数据，「全部」视图默认展示近 30 天走势
@@ -4652,8 +5162,10 @@ fn build_job_search_overview_from(
         platform_attribution,
         query_attribution,
         greet_mode_attribution,
+        greet_variant_attribution,
         salary_band_attribution,
         insight_summary,
+        recommendations,
         high_match_score,
     }
 }

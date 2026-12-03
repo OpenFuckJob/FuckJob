@@ -9,6 +9,7 @@ import {
   Collapse,
   Image,
   Input,
+  Segmented,
   Space,
   Steps,
   Tag,
@@ -18,22 +19,30 @@ import {
   CheckCircleOutlined,
   FilePdfOutlined,
   LoadingOutlined,
+  ThunderboltOutlined,
 } from "@ant-design/icons";
 import { IconFilterSlash, IconShieldCheck, OfferFlowLogo } from "@/components/icons";
 import {
   getDefaultJobProfile,
+  getEffectiveCities,
   getJobProfiles,
   isLlmServiceUsable,
   type AppRuntimeConfig,
   type GreetConfig,
+  type GreetResource,
   type JobFilterConfig,
   type ReplayConfig,
   type ResumeConfig,
 } from "@/types/app-config";
-import type { BrowserEnvStatus, EnvCheckResult } from "@/types/rpa";
+import type { ResumeBootstrapSuggestion } from "@/types/audit";
+import type { BrowserEnvStatus, EnvCheckResult, RpaPlatform } from "@/types/rpa";
 import type { CommandResult } from "@/types/command";
 import { BLACKLIST_PRESETS, mergeUniqueKeywords } from "@/lib/blacklist-presets";
-import { cityTreeOptions, findCityPath } from "@/lib/constants";
+import {
+  cityTreeOptions,
+  findCityPaths,
+  normalizeCityCascaderChange,
+} from "@/lib/constants";
 import { setLlmApiKey } from "@/lib/llmConfig";
 import {
   buildSafetyPresetPatch,
@@ -85,11 +94,37 @@ function disableLlmOnReplay(replay?: ReplayConfig): ReplayConfig {
   };
 }
 
+const ONBOARDING_PLATFORMS: Array<{
+  value: RpaPlatform;
+  label: string;
+  shortLabel: string;
+  appName: string;
+}> = [
+  { value: "boss", label: "BOSS 直聘", shortLabel: "BOSS", appName: "BOSS 直聘" },
+  { value: "liepin", label: "猎聘", shortLabel: "猎聘", appName: "猎聘" },
+  { value: "51job", label: "前程无忧", shortLabel: "前程无忧", appName: "前程无忧" },
+];
+
+function applyGreetingText(
+  existing: GreetResource[] | undefined,
+  text: string,
+): GreetResource[] {
+  const list = existing ?? [];
+  const textIdx = list.findIndex((item) => item.resource_type === "Text");
+  if (textIdx >= 0) {
+    return list.map((item, idx) =>
+      idx === textIdx ? { ...item, content: text, enabled: true } : item,
+    );
+  }
+  return [...list, { resource_type: "Text", content: text, enabled: true }];
+}
+
 function applyProfilePatch(
   draft: AppRuntimeConfig,
   patch: {
     jobFilter?: Partial<JobFilterConfig>;
     resume?: Partial<ResumeConfig>;
+    greet?: Partial<GreetConfig>;
   },
 ): AppRuntimeConfig {
   const nextTopFilter: JobFilterConfig | undefined = draft.job_filter_config
@@ -98,12 +133,16 @@ function applyProfilePatch(
   const nextTopResume: ResumeConfig | undefined = draft.resume_config
     ? { ...draft.resume_config, ...(patch.resume ?? {}) }
     : undefined;
+  const nextTopGreet: GreetConfig | undefined = draft.greet_config
+    ? { ...draft.greet_config, ...(patch.greet ?? {}) }
+    : undefined;
 
   if (!draft.job_profiles?.length) {
     return {
       ...draft,
       ...(nextTopFilter ? { job_filter_config: nextTopFilter } : {}),
       ...(nextTopResume ? { resume_config: nextTopResume } : {}),
+      ...(nextTopGreet ? { greet_config: nextTopGreet } : {}),
     };
   }
 
@@ -114,6 +153,7 @@ function applyProfilePatch(
           ...profile,
           job_filter_config: { ...profile.job_filter_config, ...(patch.jobFilter ?? {}) },
           resume_config: { ...profile.resume_config, ...(patch.resume ?? {}) },
+          greet_config: { ...profile.greet_config, ...(patch.greet ?? {}) },
         }
       : profile,
   );
@@ -121,6 +161,7 @@ function applyProfilePatch(
     ...draft,
     ...(nextTopFilter ? { job_filter_config: nextTopFilter } : {}),
     ...(nextTopResume ? { resume_config: nextTopResume } : {}),
+    ...(nextTopGreet ? { greet_config: nextTopGreet } : {}),
     job_profiles: nextProfiles,
   };
 }
@@ -144,11 +185,19 @@ export function Onboarding({
   ]);
   const [browser, setBrowser] = useState<BrowserEnvStatus | null>(null);
   const [browserError, setBrowserError] = useState("");
-  const [bossCheckLoading, setBossCheckLoading] = useState(false);
-  const [bossEnv, setBossEnv] = useState<EnvCheckResult | null>(null);
-  const [bossCheckError, setBossCheckError] = useState("");
+  const [selectedPlatform, setSelectedPlatform] = useState<RpaPlatform>("boss");
+  const [platformCheckLoading, setPlatformCheckLoading] = useState(false);
+  const [envByPlatform, setEnvByPlatform] = useState<
+    Partial<Record<RpaPlatform, EnvCheckResult>>
+  >({});
+  const [checkErrorByPlatform, setCheckErrorByPlatform] = useState<
+    Partial<Record<RpaPlatform, string>>
+  >({});
   const [parsingResume, setParsingResume] = useState(false);
   const [resumeError, setResumeError] = useState("");
+  const [bootstrapping, setBootstrapping] = useState(false);
+  const [bootstrapError, setBootstrapError] = useState("");
+  const [bootstrapNotice, setBootstrapNotice] = useState("");
   const [pendingApiKey, setPendingApiKey] = useState("");
   const [finishing, setFinishing] = useState(false);
   const [finishError, setFinishError] = useState("");
@@ -159,6 +208,18 @@ export function Onboarding({
   const activeResume: Partial<ResumeConfig> =
     (draft.job_profiles?.length ? getDefaultJobProfile(draft).resume_config : draft.resume_config) ??
     {};
+  const activeGreet: Partial<GreetConfig> =
+    (draft.job_profiles?.length ? getDefaultJobProfile(draft).greet_config : draft.greet_config) ??
+    {};
+  const selectedCities = getEffectiveCities({
+    city: activeFilter.city ?? null,
+    cities: activeFilter.cities,
+  });
+  const activePlatformMeta =
+    ONBOARDING_PLATFORMS.find((item) => item.value === selectedPlatform) ??
+    ONBOARDING_PLATFORMS[0];
+  const currentPlatformEnv = envByPlatform[selectedPlatform] ?? null;
+  const currentPlatformError = checkErrorByPlatform[selectedPlatform] ?? "";
 
   useEffect(() => {
     if (step !== 1) return;
@@ -202,20 +263,125 @@ export function Onboarding({
     }
   };
 
-  const handleCheckBossLogin = async () => {
-    setBossCheckLoading(true);
-    setBossCheckError("");
+  const handleCheckPlatformLogin = async () => {
+    const target = selectedPlatform;
+    const meta =
+      ONBOARDING_PLATFORMS.find((item) => item.value === target) ??
+      ONBOARDING_PLATFORMS[0];
+    setPlatformCheckLoading(true);
+    setCheckErrorByPlatform((prev) => ({ ...prev, [target]: "" }));
     try {
-      const result = await invoke<CommandResult<EnvCheckResult>>("check_env", { platform: "boss" });
+      const result = await invoke<CommandResult<EnvCheckResult>>("check_env", {
+        platform: target,
+      });
       if (!result.success || !result.data) {
-        setBossCheckError(result.error?.message ?? "检查 BOSS 登录状态失败");
+        setCheckErrorByPlatform((prev) => ({
+          ...prev,
+          [target]: result.error?.message ?? `检查 ${meta.shortLabel} 登录状态失败`,
+        }));
         return;
       }
-      setBossEnv(result.data);
+      const envData = result.data;
+      setEnvByPlatform((prev) => ({ ...prev, [target]: envData }));
     } catch (error) {
-      setBossCheckError(error instanceof Error ? error.message : "检查 BOSS 登录状态失败");
+      setCheckErrorByPlatform((prev) => ({
+        ...prev,
+        [target]:
+          error instanceof Error
+            ? error.message
+            : `检查 ${meta.shortLabel} 登录状态失败`,
+      }));
     } finally {
-      setBossCheckLoading(false);
+      setPlatformCheckLoading(false);
+    }
+  };
+
+  const handleBootstrapStrategy = async () => {
+    const resumeText = activeResume.resume_content?.trim();
+    if (!resumeText || !draft.llm_config || !isValidLlmConfig(draft.llm_config)) {
+      return;
+    }
+    setBootstrapping(true);
+    setBootstrapError("");
+    setBootstrapNotice("");
+    try {
+      if (pendingApiKey.trim()) {
+        const credentialResult = await setLlmApiKey(pendingApiKey.trim());
+        if (!credentialResult.success) {
+          setBootstrapError(credentialResult.error?.message ?? "API Key 保存失败");
+          return;
+        }
+        setPendingApiKey("");
+      }
+      const result = await invoke<CommandResult<ResumeBootstrapSuggestion>>(
+        "bootstrap_profile_from_resume",
+        { resumeContent: resumeText },
+      );
+      if (!result.success || !result.data) {
+        setBootstrapError(result.error?.message ?? "生成投递策略失败");
+        return;
+      }
+      const suggestion = result.data;
+      const queries = suggestion.target_queries.map((q) => q.trim()).filter(Boolean);
+      const nextFilterPatch: Partial<JobFilterConfig> = {};
+      if (queries.length > 0) {
+        nextFilterPatch.query = queries.join("、");
+      }
+      if (suggestion.include_keywords.length > 0) {
+        nextFilterPatch.keywords = mergeUniqueKeywords(
+          activeFilter.keywords,
+          suggestion.include_keywords,
+        );
+      }
+      if (suggestion.exclude_keywords.length > 0) {
+        nextFilterPatch.exclude_keywords = mergeUniqueKeywords(
+          activeFilter.exclude_keywords,
+          suggestion.exclude_keywords,
+        );
+      }
+      if (suggestion.min_salary_k != null && suggestion.min_salary_k > 0) {
+        nextFilterPatch.min_salary_k = suggestion.min_salary_k;
+      }
+      if (suggestion.semantic_filter_intent?.trim()) {
+        nextFilterPatch.enable_semantic_filter = true;
+        nextFilterPatch.semantic_filter_intent =
+          suggestion.semantic_filter_intent.trim();
+      }
+      const greetingText = suggestion.greeting_template?.trim();
+      const nextGreetPatch: Partial<GreetConfig> | undefined = greetingText
+        ? {
+            default_template: applyGreetingText(
+              activeGreet.default_template,
+              greetingText,
+            ),
+          }
+        : undefined;
+
+      setDraft((prev) =>
+        applyProfilePatch(prev, {
+          jobFilter: nextFilterPatch,
+          greet: nextGreetPatch,
+        }),
+      );
+      const summaryParts = [
+        queries.length > 0 ? `岗位词 ${queries.length}` : null,
+        suggestion.include_keywords.length > 0
+          ? `关键词 ${suggestion.include_keywords.length}`
+          : null,
+        suggestion.min_salary_k ? `月薪 ≥ ${suggestion.min_salary_k}K` : null,
+      ].filter(Boolean);
+      setBootstrapNotice(
+        suggestion.summary?.trim() ||
+          (summaryParts.length > 0
+            ? `已填充 · ${summaryParts.join(" · ")}`
+            : "已按简历填充投递策略"),
+      );
+    } catch (error) {
+      setBootstrapError(
+        error instanceof Error ? error.message : "生成投递策略失败",
+      );
+    } finally {
+      setBootstrapping(false);
     }
   };
 
@@ -317,8 +483,13 @@ export function Onboarding({
   };
 
   const llmDraftIncomplete = draft.llm_config !== null && !isValidLlmConfig(draft.llm_config);
-  const bossQrSrc = bossEnv?.qr_code_base64
-    ? `data:image/png;base64,${bossEnv.qr_code_base64}`
+  const canBootstrapStrategy = Boolean(
+    draft.llm_config !== null &&
+      isValidLlmConfig(draft.llm_config) &&
+      activeResume.resume_content?.trim(),
+  );
+  const platformQrSrc = currentPlatformEnv?.qr_code_base64
+    ? `data:image/png;base64,${currentPlatformEnv.qr_code_base64}`
     : null;
 
   return (
@@ -366,22 +537,29 @@ export function Onboarding({
                     目标城市
                   </Typography.Text>
                   <Cascader
+                    multiple
                     style={{ width: "100%" }}
                     options={cityTreeOptions}
                     placeholder="默认全国"
                     showSearch
                     expandTrigger="hover"
-                    value={findCityPath(activeFilter.city)}
-                    displayRender={(labels) => labels[labels.length - 1]}
-                    onChange={(values) =>
+                    maxTagCount="responsive"
+                    showCheckedStrategy={Cascader.SHOW_CHILD}
+                    value={findCityPaths(selectedCities)}
+                    onChange={(values) => {
+                      const nextCities = normalizeCityCascaderChange(
+                        values as Array<Array<string | number>>,
+                        selectedCities,
+                      );
                       setDraft((prev) =>
                         applyProfilePatch(prev, {
                           jobFilter: {
-                            city: (values?.[values.length - 1] as number) || null,
+                            cities: nextCities,
+                            city: nextCities[0] ?? null,
                           },
                         }),
-                      )
-                    }
+                      );
+                    }}
                   />
                 </div>
               </div>
@@ -487,37 +665,50 @@ export function Onboarding({
               )}
 
               <Card size="small">
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
-                  <Typography.Text strong>
-                    BOSS 登录检测
-                  </Typography.Text>
-                  <Button
-                    loading={bossCheckLoading}
-                    icon={bossCheckLoading ? <LoadingOutlined /> : <CheckCircleOutlined />}
-                    onClick={() => void handleCheckBossLogin()}
-                  >
-                    检查 BOSS 登录
-                  </Button>
-                </div>
-                {bossCheckError && (
-                  <Alert style={{ marginTop: 10 }} type="warning" showIcon title={bossCheckError} />
-                )}
-                {bossEnv && (
-                  <Alert
-                    style={{ marginTop: 10 }}
-                    type={bossEnv.status === "completed" ? "success" : "info"}
-                    showIcon
-                    title={bossEnv.message}
-                  />
-                )}
-                {bossQrSrc && (
-                  <div style={{ display: "flex", alignItems: "center", gap: 12, marginTop: 10 }}>
-                    <Image src={bossQrSrc} width={108} height={108} preview={false} alt="BOSS 直聘登录二维码" />
-                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                      请使用 BOSS 直聘 App 扫码确认登录。
-                    </Typography.Text>
+                <Space orientation="vertical" size={12} style={{ width: "100%" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+                    <Segmented<RpaPlatform>
+                      size="small"
+                      value={selectedPlatform}
+                      onChange={setSelectedPlatform}
+                      options={ONBOARDING_PLATFORMS.map((item) => ({
+                        value: item.value,
+                        label: item.label,
+                      }))}
+                    />
+                    <Button
+                      loading={platformCheckLoading}
+                      icon={platformCheckLoading ? <LoadingOutlined /> : <CheckCircleOutlined />}
+                      onClick={() => void handleCheckPlatformLogin()}
+                    >
+                      检查 {activePlatformMeta.shortLabel} 登录
+                    </Button>
                   </div>
-                )}
+                  {currentPlatformError && (
+                    <Alert type="warning" showIcon title={currentPlatformError} />
+                  )}
+                  {currentPlatformEnv && (
+                    <Alert
+                      type={currentPlatformEnv.status === "completed" ? "success" : "info"}
+                      showIcon
+                      title={currentPlatformEnv.message}
+                    />
+                  )}
+                  {platformQrSrc && (
+                    <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+                      <Image
+                        src={platformQrSrc}
+                        width={108}
+                        height={108}
+                        preview={false}
+                        alt={`${activePlatformMeta.appName}登录二维码`}
+                      />
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                        请使用 {activePlatformMeta.appName} App 扫码确认登录
+                      </Typography.Text>
+                    </div>
+                  )}
+                </Space>
               </Card>
 
               <div style={{ display: "flex", justifyContent: "space-between", paddingTop: 6 }}>
@@ -593,6 +784,39 @@ export function Onboarding({
                   },
                 ]}
               />
+
+              {canBootstrapStrategy && (
+                <Card size="small">
+                  <Space orientation="vertical" size={10} style={{ width: "100%" }}>
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        gap: 12,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <Typography.Text strong>AI 简历策略生成</Typography.Text>
+                      <Button
+                        type="primary"
+                        size="small"
+                        icon={<ThunderboltOutlined />}
+                        loading={bootstrapping}
+                        onClick={() => void handleBootstrapStrategy()}
+                      >
+                        按简历生成投递策略
+                      </Button>
+                    </div>
+                    {bootstrapError && (
+                      <Alert type="warning" showIcon title={bootstrapError} />
+                    )}
+                    {bootstrapNotice && (
+                      <Alert type="success" showIcon title={bootstrapNotice} />
+                    )}
+                  </Space>
+                </Card>
+              )}
 
               <div style={{ display: "flex", justifyContent: "space-between", paddingTop: 6 }}>
                 <Button onClick={() => setStep(1)}>上一步</Button>

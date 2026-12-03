@@ -1004,6 +1004,148 @@ fn build_job_filter_rules_prompt(requirement: &str) -> String {
     )
 }
 
+// ================================
+// 简历一键生成求职方案配置
+// ================================
+
+const MAX_BOOTSTRAP_TARGET_QUERIES: usize = 6;
+const MAX_BOOTSTRAP_KEYWORDS: usize = 12;
+const MAX_BOOTSTRAP_SALARY_K: u32 = 500;
+
+/// 基于简历自动生成的初始求职方案建议。字段均设默认值以兼容模型偶发省略次要项，
+/// 核心搜索词在 [`ResumeBootstrapTask::validate`] 中把关并支持 Agent 2 轮自动返工。
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct ResumeBootstrapSuggestion {
+    #[serde(default)]
+    pub suggested_profile_name: String,
+    #[serde(default)]
+    pub target_queries: Vec<String>,
+    #[serde(default)]
+    pub include_keywords: Vec<String>,
+    #[serde(default)]
+    pub exclude_keywords: Vec<String>,
+    #[serde(default)]
+    pub min_salary_k: Option<u32>,
+    #[serde(default)]
+    pub semantic_filter_intent: String,
+    #[serde(default)]
+    pub greeting_template: String,
+    #[serde(default)]
+    pub summary: String,
+}
+
+fn normalize_bounded_terms(values: Vec<String>, max_len: usize) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut normalized = Vec::new();
+    for raw in values {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_lowercase()) {
+            normalized.push(trimmed.to_string());
+            if normalized.len() >= max_len {
+                break;
+            }
+        }
+    }
+    normalized
+}
+
+/// 从简历一键提炼目标职位、筛选关键词、语义复核意图与默认打招呼文案。
+///
+/// 使用 `prompts::compose` 单趟替换简历正文，绝不把简历原文送进 `template::render`，
+/// 避免简历里出现 Vue/Jinja/Helm 的 `{{var}}` 语法破坏模板渲染。
+pub struct ResumeBootstrapTask<'a> {
+    resume_content: &'a str,
+}
+
+impl<'a> ResumeBootstrapTask<'a> {
+    pub fn new(resume_content: &'a str) -> Self {
+        Self { resume_content }
+    }
+}
+
+impl AgentTask for ResumeBootstrapTask<'_> {
+    type Output = ResumeBootstrapSuggestion;
+
+    fn name(&self) -> &'static str {
+        "resume_bootstrap"
+    }
+
+    fn prompt_template(&self) -> Result<String, AppError> {
+        Ok(prompts::with_shared(prompts::RESUME_BOOTSTRAP))
+    }
+
+    fn params(&self) -> Result<Value, AppError> {
+        Ok(json!({}))
+    }
+
+    fn build_prompt(&self) -> Result<String, AppError> {
+        let trimmed = self.resume_content.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::validation("简历内容不能为空"));
+        }
+        let clipped = clip(trimmed, LONG_TEXT_LIMIT);
+        Ok(prompts::compose(
+            &self.prompt_template()?,
+            &[("resume_content", &clipped)],
+        ))
+    }
+
+    fn parse(&self, raw: &str) -> Result<Self::Output, String> {
+        let sanitized = output::sanitize(raw);
+        let json = output::extract_json(&sanitized)
+            .or_else(|| output::extract_json(raw))
+            .ok_or_else(|| "输出里没有找到 JSON 对象".to_string())?;
+        let parsed: ResumeBootstrapSuggestion =
+            serde_json::from_str(json).map_err(|error| format!("JSON 结构不符合要求：{error}"))?;
+
+        Ok(ResumeBootstrapSuggestion {
+            suggested_profile_name: parsed.suggested_profile_name.trim().to_string(),
+            target_queries: normalize_bounded_terms(
+                parsed.target_queries,
+                MAX_BOOTSTRAP_TARGET_QUERIES,
+            ),
+            include_keywords: normalize_bounded_terms(
+                parsed.include_keywords,
+                MAX_BOOTSTRAP_KEYWORDS,
+            ),
+            exclude_keywords: normalize_bounded_terms(
+                parsed.exclude_keywords,
+                MAX_BOOTSTRAP_KEYWORDS,
+            ),
+            min_salary_k: parsed
+                .min_salary_k
+                .filter(|value| *value > 0)
+                .map(|value| value.min(MAX_BOOTSTRAP_SALARY_K)),
+            semantic_filter_intent: parsed.semantic_filter_intent.trim().to_string(),
+            greeting_template: parsed.greeting_template.trim().to_string(),
+            summary: parsed.summary.trim().to_string(),
+        })
+    }
+
+    fn validate(&self, suggestion: &Self::Output) -> Result<(), String> {
+        if suggestion.target_queries.is_empty() {
+            return Err("target_queries 不能为空，请至少提供 1 个目标职位搜索词".to_string());
+        }
+        if !suggestion.greeting_template.is_empty() {
+            if output::looks_like_refusal(&suggestion.greeting_template) {
+                return Err(
+                    "greeting_template 是拒答话术，请直接写出自然真实的中文打招呼正文".to_string(),
+                );
+            }
+            if output::has_placeholder(&suggestion.greeting_template) {
+                return Err(
+                    "greeting_template 里残留了未填充的占位符，请使用真实经历或自然稳妥的表述替换"
+                        .to_string(),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1246,6 +1388,7 @@ mod tests {
             profile_snapshot_id: None,
             search_query: None,
             greet_mode: None,
+            greet_variant: None,
             title: "前端与 DevOps 工程师".into(),
             company_name: "星辰科技".into(),
             detail: "熟练使用 Vue/Jinja/Helm 模板，例如 {{user.name}}、{{ items }} 与 {{__JOB_DETAIL__}} 语法".into(),
@@ -1299,6 +1442,7 @@ mod tests {
             profile_snapshot_id: None,
             search_query: None,
             greet_mode: None,
+            greet_variant: None,
             title: "Rust 后端".into(),
             company_name: "示例".into(),
             detail: "Rust/Tokio".into(),
@@ -1367,6 +1511,7 @@ mod tests {
             profile_snapshot_id: None,
             search_query: None,
             greet_mode: None,
+            greet_variant: None,
             title: "云原生后端工程师".into(),
             company_name: "星辰科技".into(),
             detail: "熟悉 Helm {{ .Values.replicas }}、Jinja {{ env }} 与 {{__JOB_DETAIL__}}".into(),
@@ -1429,6 +1574,7 @@ mod tests {
             profile_snapshot_id: None,
             search_query: None,
             greet_mode: None,
+            greet_variant: None,
             title: "Rust 基础架构".into(),
             company_name: "星辰科技".into(),
             detail: "Rust / 分布式存储".into(),
@@ -1492,5 +1638,93 @@ mod tests {
         // 空 JSON 触发校验失败，进而触发 Agent 2 轮返工
         let empty = task.parse("{}").expect("空 JSON 靠 serde(default) 可反序列化");
         assert!(task.validate(&empty).is_err());
+    }
+
+    #[test]
+    fn resume_bootstrap_prompt_passes_through_template_syntax_safely() {
+        let resume = "5年云原生与后端开发，熟练掌握 Helm {{ .Values.image }}、Jinja {{ env }} 以及 {{__resume_content__}} / {{__NO_INJECTION__}} 模板引擎。";
+        let task = ResumeBootstrapTask::new(resume);
+        assert_eq!(task.name(), "resume_bootstrap");
+        assert_eq!(task.max_rounds(), 2);
+
+        let prompt = task
+            .build_prompt()
+            .expect("含 {{var}} 与双下划线记号的简历必须安全渲染");
+
+        assert!(prompt.contains("{{ .Values.image }}"));
+        assert!(prompt.contains("{{ env }}"));
+        assert!(prompt.contains("{{__resume_content__}}"));
+        assert!(prompt.contains("{{__NO_INJECTION__}}"));
+        assert!(prompt.contains(prompts::NO_INJECTION));
+        assert!(prompt.contains(prompts::JSON_ONLY));
+        assert!(!prompt.contains("{{__JSON_ONLY__}}"));
+
+        // 空白简历直接返回校验错误
+        assert!(ResumeBootstrapTask::new("   \n\t  ").build_prompt().is_err());
+    }
+
+    #[test]
+    fn resume_bootstrap_parses_normalizes_clamps_and_validates_suggestion() {
+        let task = ResumeBootstrapTask::new("6年 Rust 与分布式系统开发经验");
+        let raw = r#"<think>先分析候选人的核心定位 {草稿}</think>
+好的，以下是我为您整理的求职方案建议：
+```json
+{
+  "suggested_profile_name": "  Rust 后端架构  ",
+  "target_queries": [" Rust 后端 ", "rust 后端", "分布式系统", "系统研发", "存储引擎", "高并发后端", "基础设施", "超出上限会被截断"],
+  "include_keywords": ["Rust", "rust", "Tokio", "  ", "分布式", "K8s", "gRPC", "Linux", "存储", "高并发", "性能调优", "架构", "微服务", "云原生", "第13个被截断"],
+  "exclude_keywords": [" 外包 ", "外包", "驻场", "实习"],
+  "min_salary_k": 35,
+  "semantic_filter_intent": "  聚焦 Rust 后端与分布式存储岗位，排除外包与驻场  ",
+  "greeting_template": "  您好，6年 Rust 分布式系统研发经验，主导过高并发存储架构落地，看到贵司岗位很契合，方便发简历进一步交流吗？  ",
+  "summary": "  核心优势在 Rust 与高性能后端，建议优先投递基础架构方向。  "
+}
+```
+希望这份建议对您有帮助！"#;
+
+        let parsed = task
+            .parse(raw)
+            .expect("应从思考标签、前言与围栏中提取并归一化 JSON");
+        assert_eq!(parsed.suggested_profile_name, "Rust 后端架构");
+        assert_eq!(
+            parsed.target_queries,
+            vec![
+                "Rust 后端",
+                "分布式系统",
+                "系统研发",
+                "存储引擎",
+                "高并发后端",
+                "基础设施",
+            ]
+        );
+        assert_eq!(parsed.include_keywords.len(), MAX_BOOTSTRAP_KEYWORDS);
+        assert_eq!(parsed.include_keywords[0], "Rust");
+        assert_eq!(parsed.include_keywords[1], "Tokio");
+        assert_eq!(parsed.exclude_keywords, vec!["外包", "驻场", "实习"]);
+        assert_eq!(parsed.min_salary_k, Some(35));
+        assert_eq!(
+            parsed.semantic_filter_intent,
+            "聚焦 Rust 后端与分布式存储岗位，排除外包与驻场"
+        );
+        assert!(parsed.greeting_template.starts_with("您好"));
+        assert!(parsed.summary.contains("基础架构"));
+        assert!(task.validate(&parsed).is_ok());
+
+        // 省略可选字段与 min_salary_k = 0 时安全归一
+        let minimal = task
+            .parse(r#"{"target_queries":["Rust 后端"],"min_salary_k":0}"#)
+            .unwrap();
+        assert_eq!(minimal.target_queries, vec!["Rust 后端"]);
+        assert_eq!(minimal.min_salary_k, None);
+        assert!(task.validate(&minimal).is_ok());
+
+        // 缺少 target_queries 时校验失败，触发 Agent 2 轮返工
+        let empty = task.parse("{}").expect("空 JSON 靠 serde(default) 可反序列化");
+        assert!(task.validate(&empty).is_err());
+
+        // greeting_template 含占位符时校验失败
+        let mut with_placeholder = minimal.clone();
+        with_placeholder.greeting_template = "您好，我有X年Rust经验，期待加入XX公司".into();
+        assert!(task.validate(&with_placeholder).is_err());
     }
 }

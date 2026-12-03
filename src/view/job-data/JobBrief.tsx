@@ -1528,6 +1528,12 @@ const JobBrief = ({
         {job.recruiter_active_time?.trim() && (
           <MetaItem label="招聘者活跃" value={job.recruiter_active_time.trim()} />
         )}
+        {job.search_query?.trim() && (
+          <MetaItem label="搜索词" value={job.search_query.trim()} />
+        )}
+        {job.greet_variant?.trim() && (
+          <MetaItem label="开场白变体" value={job.greet_variant.trim()} />
+        )}
         {parsed && parsed.highlights.length > 0 && (
           <MetaItem
             label="岗位条件"

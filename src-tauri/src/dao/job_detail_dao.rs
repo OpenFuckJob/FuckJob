@@ -255,6 +255,15 @@ where
                 if incoming_item.offer_package.is_none() && items[idx].offer_package.is_some() {
                     incoming_item.offer_package = items[idx].offer_package.clone();
                 }
+                if incoming_item
+                    .greet_variant
+                    .as_deref()
+                    .map(str::trim)
+                    .is_none_or(str::is_empty)
+                    && items[idx].greet_variant.is_some()
+                {
+                    incoming_item.greet_variant = items[idx].greet_variant.clone();
+                }
                 items[idx] = incoming_item;
                 result.updated += 1;
             }
@@ -471,6 +480,7 @@ mod tests {
             months: Some(16.0),
             ..Default::default()
         });
+        existing.greet_variant = Some("成果导向".into());
 
         let mut incoming = job("boss-1", "boss");
         incoming.is_reply = true;
@@ -487,6 +497,7 @@ mod tests {
             items[0].offer_package.as_ref().and_then(|o| o.base_monthly_k),
             Some(40.0)
         );
+        assert_eq!(items[0].greet_variant.as_deref(), Some("成果导向"));
     }
 
     #[test]

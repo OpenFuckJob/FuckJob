@@ -1047,4 +1047,19 @@ describe("JobBrief", () => {
     await waitFor(() => expect(screen.getByText("初筛 88")).toBeInTheDocument());
     expect(screen.queryByText(/匹配 0 分/)).not.toBeInTheDocument();
   });
+
+  it("displays search_query and greet_variant in job metadata cleanly", async () => {
+    const jobWithAttribution: JobDetail = {
+      ...baseJob,
+      search_query: "Rust 后端工程师",
+      greet_variant: "技术栈直入",
+    };
+
+    render(<JobBrief job={jobWithAttribution} />);
+
+    expect(await screen.findByText("搜索词")).toBeInTheDocument();
+    expect(screen.getByText("Rust 后端工程师")).toBeInTheDocument();
+    expect(screen.getByText("开场白变体")).toBeInTheDocument();
+    expect(screen.getByText("技术栈直入")).toBeInTheDocument();
+  });
 });

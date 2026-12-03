@@ -741,4 +741,31 @@ describe("AnalysisReport", () => {
     expect(screen.queryByText("STALE JOB A ANALYZE")).not.toBeInTheDocument();
     expect(onAnalyzed).not.toHaveBeenCalled();
   });
+
+  it("does not render removed dead 联网搜索资料 card even if legacy search_summary exists", async () => {
+    const legacyAnalysis: InterviewJobAnalysis = {
+      ...sampleAnalysis,
+      search_summary: "历史遗留联网摘要",
+      search_sources: [
+        { title: "旧来源", url: "https://example.com", snippet: "片段" },
+      ],
+    };
+    setupBackend({
+      jobs: [{ ...job, communication_status: "no_reply" }],
+      analyses: { [job.id]: legacyAnalysis },
+    });
+
+    render(
+      <AnalysisReport
+        job={job}
+        aiConfigured
+        llmConfigured
+        onConfigureAi={() => {}}
+      />,
+    );
+
+    expect(await screen.findByText(sampleAnalysis.fit_summary)).toBeInTheDocument();
+    expect(screen.queryByText("联网搜索资料")).not.toBeInTheDocument();
+    expect(screen.queryByText("历史遗留联网摘要")).not.toBeInTheDocument();
+  });
 });
