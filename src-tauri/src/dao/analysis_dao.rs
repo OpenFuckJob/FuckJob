@@ -2,7 +2,7 @@ use crate::dao::model::{InterviewJobAnalysis, InterviewPrepPack};
 use crate::dao::store::{BatchResult, JsonStore};
 use anyhow::Result;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 static STORE: OnceLock<JsonStore<InterviewJobAnalysis>> = OnceLock::new();
 
@@ -20,6 +20,14 @@ fn store() -> &'static JsonStore<InterviewJobAnalysis> {
 
 pub fn list() -> Result<Vec<InterviewJobAnalysis>> {
     store().load_all()
+}
+
+/// 在初始化前也能安全调用的零拷贝只读列表（供工作台全文检索等只读扫描使用）。
+pub fn try_list_shared() -> Arc<Vec<InterviewJobAnalysis>> {
+    STORE
+        .get()
+        .and_then(|store| store.load_all_shared().ok())
+        .unwrap_or_else(|| Arc::new(Vec::new()))
 }
 
 pub fn get_by_job_id(job_id: &str) -> Result<Option<InterviewJobAnalysis>> {

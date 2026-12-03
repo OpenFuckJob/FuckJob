@@ -1,10 +1,51 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("@tauri-apps/api/core", async () => {
+  const { tauriCoreMock } = await import("@/test/fakeTauriBackend");
+  return {
+    invoke: vi.fn((cmd: string, args?: unknown) =>
+      tauriCoreMock.invoke(cmd, args as Record<string, unknown>),
+    ),
+    isTauri: () => tauriCoreMock.isTauri(),
+  };
+});
+
+vi.mock("@tauri-apps/plugin-dialog", async () => {
+  const { tauriDialogMock } = await import("@/test/fakeTauriBackend");
+  return tauriDialogMock;
+});
+
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { invoke } from "@tauri-apps/api/core";
+import {
+  bindFakeTauriBackend,
+  createFakeTauriBackend,
+  tauriCoreMock,
+  type FakeBackendInit,
+  type FakeTauriBackend,
+} from "@/test/fakeTauriBackend";
 import CommandPalette, { fuzzyScore, type CommandPaletteProps } from "./CommandPalette";
 import type { JobProfile } from "@/types/app-config";
 import type { JobListItem } from "@/types/job-detail";
 
-afterEach(cleanup);
+let backend: FakeTauriBackend;
+
+function setupBackend(init: FakeBackendInit = {}): FakeTauriBackend {
+  backend = bindFakeTauriBackend(createFakeTauriBackend(init));
+  vi.mocked(invoke).mockImplementation((cmd, args) =>
+    tauriCoreMock.invoke(cmd, args as Record<string, unknown>),
+  );
+  return backend;
+}
+
+beforeEach(() => {
+  setupBackend();
+});
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
 
 function makeProfile(id: string, name: string, query = "前端开发", archived = false): JobProfile {
   return {
@@ -148,6 +189,7 @@ describe("CommandPalette", () => {
     expect(screen.getByText("打开 Offer 对比")).toBeInTheDocument();
     expect(screen.getByText("打开决策记录")).toBeInTheDocument();
     expect(screen.getByText("立即发送今日日报")).toBeInTheDocument();
+    expect(screen.getByText("导出求职周报")).toBeInTheDocument();
     expect(screen.getByText("停止全部运行任务")).toBeInTheDocument();
     expect(screen.getByText("切换外观主题")).toBeInTheDocument();
     expect(screen.getByText("跳转自动投递")).toBeInTheDocument();
@@ -494,5 +536,151 @@ describe("CommandPalette", () => {
       window.removeEventListener("keydown", windowKeyDownListener);
       trigger.remove();
     }
+  });
+
+  it("matches notes/latest_message locally, debounces search_job_workspace for chat/JD hits, and jumps on click", async () => {
+    const deepJob = makeJob(9, {
+      id: "boss:deep-9",
+      company_name: "月之暗面",
+      title: "推理引擎工程师",
+      notes: "重点准备 KV Cache 显存优化",
+      latest_message: "周四下午聊聊推理吞吐",
+    });
+    const jdOnlyJob = makeJob(10, {
+      id: "liepin:jd-10",
+      platform: "liepin",
+      company_name: "星海算力",
+      title: "基础架构专家",
+      detail: "要求精通 CUDA Graph 与分布式调度",
+    });
+    setupBackend({
+      jobs: [deepJob, jdOnlyJob],
+      chatsByJob: {
+        "boss:deep-9": [
+          {
+            id: "m1",
+            job_id: "boss:deep-9",
+            mid: 1,
+            received: true,
+            text: "一面会重点考察 Speculative Decoding 推理加速方案",
+            time: Date.now() - 3600_000,
+            from_name: "林HR",
+          },
+        ],
+      },
+    });
+
+    const props = createProps({ jobs: [deepJob, jdOnlyJob] });
+    render(<CommandPalette {...props} />);
+    const input = screen.getByRole("textbox", { name: "搜索命令或岗位" });
+
+    // Immediate local match on job.notes before debounce fires
+    fireEvent.change(input, { target: { value: "显存优化" } });
+    expect(screen.getByText("推理引擎工程师")).toBeInTheDocument();
+    expect(screen.getByText("个人备注")).toBeInTheDocument();
+
+    // Debounced remote full-text search surfaces chat-only hit
+    fireEvent.change(input, { target: { value: "Speculative" } });
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("search_job_workspace", {
+        query: "Speculative",
+        limit: 18,
+      }),
+    );
+    expect(await screen.findByText("聊天记录")).toBeInTheDocument();
+    expect(screen.getByText(/Speculative Decoding/)).toBeInTheDocument();
+
+    // Debounced remote full-text search surfaces JD-only hit and jumps on click
+    fireEvent.change(input, { target: { value: "CUDA Graph" } });
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("search_job_workspace", {
+        query: "CUDA Graph",
+        limit: 18,
+      }),
+    );
+    expect(await screen.findByText("岗位 JD")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("基础架构专家"));
+    expect(props.onInspectJob).toHaveBeenCalledWith("liepin:jd-10");
+    expect(props.onClose).toHaveBeenCalled();
+  });
+
+  it("ignores stale search_job_workspace responses when query changes mid-flight", async () => {
+    let resolveFirst: ((value: { success: true; data: unknown; error: null }) => void) | null = null;
+    backend.setCommandOverride("search_job_workspace", (args) => {
+      if (args.query === "旧查询") {
+        return new Promise<{ success: true; data: unknown; error: null }>((resolve) => {
+          resolveFirst = resolve;
+        });
+      }
+      return {
+        success: true,
+        data: [
+          {
+            job_id: "boss:fresh",
+            title: "最新命中岗位",
+            company_name: "新锐科技",
+            platform: "boss",
+            match_field: "chat",
+            snippet: "最新查询聊天片段",
+            score: 90,
+            updated_at: "2026-12-03 10:00:00",
+          },
+        ],
+        error: null,
+      };
+    });
+
+    const props = createProps({ jobs: [] });
+    render(<CommandPalette {...props} />);
+    const input = screen.getByRole("textbox", { name: "搜索命令或岗位" });
+
+    fireEvent.change(input, { target: { value: "旧查询" } });
+    await waitFor(() => expect(resolveFirst).not.toBeNull());
+
+    fireEvent.change(input, { target: { value: "新查询" } });
+    expect(await screen.findByText("最新命中岗位")).toBeInTheDocument();
+
+    // Late resolution of first request must not clobber newer results
+    resolveFirst!({
+      success: true,
+      data: [
+        {
+          job_id: "boss:stale",
+          title: "过期命中岗位",
+          company_name: "旧公司",
+          platform: "boss",
+          match_field: "jd",
+          snippet: "过期片段",
+          score: 99,
+          updated_at: "2026-12-01 10:00:00",
+        },
+      ],
+      error: null,
+    });
+    await Promise.resolve();
+    expect(screen.getByText("最新命中岗位")).toBeInTheDocument();
+    expect(screen.queryByText("过期命中岗位")).not.toBeInTheDocument();
+  });
+
+  it("executes 导出求职周报 quick action via export_weekly_review_markdown(7) + exportTextFile", async () => {
+    setupBackend({
+      isTauri: true,
+      nextSavePath: "/tmp/weekly-review.md",
+      jobs: [makeJob(1, { company_name: "字节跳动", title: "前端架构师", is_reply: true })],
+    });
+    const props = createProps();
+    render(<CommandPalette {...props} />);
+
+    fireEvent.click(screen.getByText("导出求职周报"));
+
+    expect(props.onClose).toHaveBeenCalledTimes(1);
+    await waitFor(() =>
+      expect(backend.commandCalls("export_weekly_review_markdown")).toHaveLength(1),
+    );
+    expect(backend.commandCalls("export_weekly_review_markdown")[0]?.args).toEqual({ days: 7 });
+    await waitFor(() =>
+      expect(backend.commandCalls("write_export_text_file")).toHaveLength(1),
+    );
+    expect(backend.state.writtenFiles["/tmp/weekly-review.md"]).toContain("求职转化复盘周报");
   });
 });

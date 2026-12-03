@@ -38,6 +38,7 @@ import type {
   ParsedJobDescription,
   PlatformSyncMeta,
   SyncStatusSummary,
+  WorkspaceSearchHit,
 } from "@/types/job-detail";
 import type { LlmConnectionReport, LlmCredentialStatus } from "@/types/llm";
 import type { ManualReviewRecord } from "@/types/manual-review";
@@ -1747,6 +1748,29 @@ export class FakeTauriBackend {
         return ok(null);
       }
 
+      case "search_job_workspace": {
+        const query = String(args.query ?? "").trim();
+        const limit =
+          typeof args.limit === "number" && args.limit > 0
+            ? Math.min(200, Math.floor(args.limit))
+            : 20;
+        return ok(this.searchWorkspace(query, limit));
+      }
+
+      case "export_weekly_review_markdown": {
+        const days = typeof args.days === "number" ? args.days : 7;
+        return ok(this.buildWeeklyReviewMarkdown(days));
+      }
+
+      case "export_job_interview_cheat_sheet": {
+        const jobId = String(args.jobId ?? "");
+        const markdown = this.buildInterviewCheatSheetMarkdown(jobId);
+        if (markdown === null) {
+          return err(`岗位不存在: ${jobId}`, "validation");
+        }
+        return ok(markdown);
+      }
+
       default:
         return ok(null);
     }
@@ -1853,6 +1877,185 @@ export class FakeTauriBackend {
       insight_summary: null,
       high_match_score: highMatchScore,
     };
+  }
+
+  private searchWorkspace(query: string, limit: number): WorkspaceSearchHit[] {
+    if (!query) return [];
+    const tokens = query
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean);
+    if (tokens.length === 0) return [];
+
+    const matchesTokens = (text: string): boolean => {
+      const lower = text.toLowerCase();
+      return tokens.every((token) => lower.includes(token));
+    };
+
+    const makeSnippet = (text: string): string => {
+      const compact = text.replace(/\s+/g, " ").trim();
+      if (compact.length <= 90) return compact;
+      const lower = compact.toLowerCase();
+      const firstPos = lower.indexOf(tokens[0]);
+      if (firstPos < 0) return `${compact.slice(0, 88)}…`;
+      const start = Math.max(0, firstPos - 24);
+      const end = Math.min(compact.length, firstPos + tokens[0].length + 56);
+      const prefix = start > 0 ? "…" : "";
+      const suffix = end < compact.length ? "…" : "";
+      return `${prefix}${compact.slice(start, end)}${suffix}`;
+    };
+
+    const hits: WorkspaceSearchHit[] = [];
+
+    for (const job of this.state.jobs) {
+      const candidates: Array<{ field: WorkspaceSearchHit["match_field"]; text: string; score: number }> = [];
+
+      if (job.title && matchesTokens(job.title)) {
+        candidates.push({ field: "title", text: job.title, score: 100 });
+      }
+      if (job.company_name && matchesTokens(job.company_name)) {
+        candidates.push({ field: "company", text: job.company_name, score: 95 });
+      }
+      if (job.notes && matchesTokens(job.notes)) {
+        candidates.push({ field: "notes", text: job.notes, score: 88 });
+      }
+      const roundText = (job.interview_rounds ?? [])
+        .map((r) => [r.round_name, r.interviewer, r.scheduled_at, r.notes].filter(Boolean).join(" "))
+        .filter(Boolean)
+        .join(" | ");
+      if (roundText && matchesTokens(roundText)) {
+        candidates.push({ field: "round_notes", text: roundText, score: 84 });
+      }
+      const offerText = job.offer_package
+        ? [
+            job.offer_package.bonus_note,
+            job.offer_package.equity_note,
+            job.offer_package.sign_on_note,
+            job.offer_package.commute_note,
+            job.offer_package.deadline,
+          ]
+            .filter(Boolean)
+            .join(" | ")
+        : "";
+      if (offerText && matchesTokens(offerText)) {
+        candidates.push({ field: "offer", text: offerText, score: 82 });
+      }
+
+      const chatMessages = this.state.chatsByJob[job.id] ?? [];
+      const matchedChat = chatMessages.find((m) => matchesTokens(m.text));
+      if (matchedChat) {
+        candidates.push({ field: "chat", text: matchedChat.text, score: 80 });
+      } else if (job.latest_message && matchesTokens(job.latest_message)) {
+        candidates.push({ field: "chat", text: job.latest_message, score: 78 });
+      }
+
+      const jdText = this.state.jobDescriptions[job.id]?.clean_text || job.detail || "";
+      if (jdText && matchesTokens(jdText)) {
+        candidates.push({ field: "jd", text: jdText, score: 72 });
+      }
+
+      const analysis = this.state.analyses[job.id];
+      if (analysis) {
+        const analysisText = [
+          analysis.fit_summary,
+          ...analysis.strengths,
+          ...analysis.risks,
+          ...analysis.likely_questions.map((q) => `${q.question} ${q.answer_outline}`),
+          analysis.prep_pack?.salary_anchor ?? "",
+          ...(analysis.prep_pack?.next_round_focus ?? []),
+        ]
+          .filter(Boolean)
+          .join(" | ");
+        if (analysisText && matchesTokens(analysisText)) {
+          candidates.push({ field: "analysis", text: analysisText, score: 70 });
+        }
+      }
+
+      if (candidates.length === 0) continue;
+      candidates.sort((a, b) => b.score - a.score);
+      const best = candidates[0];
+      const platform =
+        job.platform ||
+        (job.id.startsWith("liepin:") ? "liepin" : job.id.startsWith("51job:") ? "51job" : "boss");
+
+      hits.push({
+        job_id: job.id,
+        title: job.title,
+        company_name: job.company_name,
+        platform,
+        match_field: best.field,
+        snippet: makeSnippet(best.text),
+        score: best.score,
+        updated_at: job.updated_at || job.created_at,
+      });
+    }
+
+    hits.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      return b.updated_at.localeCompare(a.updated_at);
+    });
+    return hits.slice(0, limit);
+  }
+
+  private buildWeeklyReviewMarkdown(days: number): string {
+    const highMatchScore = this.state.config.analysis_config?.high_match_score ?? 80;
+    const overview = this.computeOverview(days, highMatchScore);
+    const rangeLabel = days > 0 ? `近 ${days} 天` : "全部周期";
+    const lines = [
+      `# 求职转化复盘周报 · ${rangeLabel}`,
+      "",
+      "## 核心转化指标",
+      `- 投递岗位：${overview.metrics.total_jobs}`,
+      `- 已建联：${overview.metrics.communicated_jobs}`,
+      `- 已回复：${overview.metrics.replied_jobs}`,
+      `- 约面数：${overview.metrics.interview_jobs}`,
+      `- 已分析：${overview.metrics.analyzed_jobs ?? 0} · 高匹配：${overview.metrics.high_match_jobs}`,
+    ];
+    if (this.state.jobs.length > 0) {
+      lines.push("", "## 重点推进岗位");
+      for (const job of this.state.jobs.slice(0, 5)) {
+        lines.push(`- ${job.company_name} · ${job.title} · ${computeEffectiveStage(job)}`);
+      }
+    }
+    return lines.join("\n");
+  }
+
+  private buildInterviewCheatSheetMarkdown(jobId: string): string | null {
+    const job = this.state.jobs.find((item) => item.id === jobId);
+    if (!job) return null;
+    const analysis = this.state.analyses[jobId];
+    const chats = this.state.chatsByJob[jobId] ?? [];
+    const lines = [
+      `# ${job.company_name} · ${job.title} 面试速查表`,
+      "",
+      `- 薪资范围：${job.salary || "-"}`,
+      `- 地点：${job.location || "-"}`,
+      `- 推进阶段：${computeEffectiveStage(job)}`,
+    ];
+    if (job.interview_at?.trim()) {
+      lines.push(`- 面试时间：${job.interview_at.trim()}`);
+    }
+    if (job.notes?.trim()) {
+      lines.push("", "## 个人备注", job.notes.trim());
+    }
+    if (job.interview_rounds && job.interview_rounds.length > 0) {
+      lines.push("", "## 面试轮次");
+      for (const round of job.interview_rounds) {
+        lines.push(
+          `- ${round.round_name}${round.scheduled_at ? ` · ${round.scheduled_at}` : ""}${round.notes ? ` · ${round.notes}` : ""}`,
+        );
+      }
+    }
+    if (analysis && hasCompletedAnalysisScore(analysis)) {
+      lines.push("", "## AI 匹配分析", `- 匹配度：${analysis.match_score} 分`, `- 结论：${analysis.fit_summary}`);
+    }
+    if (chats.length > 0) {
+      lines.push("", "## 最近沟通");
+      for (const msg of chats.slice(-5)) {
+        lines.push(`- ${msg.received ? "招聘方" : "我"}：${msg.text}`);
+      }
+    }
+    return lines.join("\n");
   }
 }
 

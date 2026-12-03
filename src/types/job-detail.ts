@@ -255,3 +255,38 @@ export interface JobSearchOverview {
   insight_summary: string | null;
   high_match_score: number;
 }
+
+export interface WorkspaceSearchHit {
+  job_id: string;
+  title: string;
+  company_name: string;
+  platform: string;
+  match_field:
+    | "title"
+    | "company"
+    | "notes"
+    | "round_notes"
+    | "offer"
+    | "chat"
+    | "jd"
+    | "analysis"
+    | string;
+  snippet: string;
+  score: number;
+  updated_at: string;
+}
+
+const WORKSPACE_SEARCH_FIELD_LABELS: Record<string, string> = {
+  title: "岗位名称",
+  company: "公司",
+  notes: "个人备注",
+  round_notes: "轮次复盘",
+  offer: "Offer 方案",
+  chat: "聊天记录",
+  jd: "岗位 JD",
+  analysis: "AI 分析",
+};
+
+export function formatWorkspaceSearchField(field: string): string {
+  return WORKSPACE_SEARCH_FIELD_LABELS[field] ?? "匹配内容";
+}

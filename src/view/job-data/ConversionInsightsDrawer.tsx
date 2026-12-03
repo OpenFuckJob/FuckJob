@@ -1,7 +1,15 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Button, Drawer, Empty, Segmented, Skeleton } from "antd";
-import { BulbOutlined, CheckOutlined, ThunderboltOutlined } from "@ant-design/icons";
+import { Button, Drawer, Empty, Segmented, Skeleton, Space, message } from "antd";
+import {
+  BulbOutlined,
+  CheckOutlined,
+  CopyOutlined,
+  DownloadOutlined,
+  ThunderboltOutlined,
+} from "@ant-design/icons";
 import { invoke } from "@tauri-apps/api/core";
+import { copyTextToClipboard } from "../../lib/clipboard";
+import { exportTextFile } from "../../lib/export-file";
 import type { CommandResult } from "../../types/command";
 import { commandErrorMessage } from "../../types/command";
 import type {
@@ -9,6 +17,11 @@ import type {
   OverviewAttribution,
   OverviewRecommendation,
 } from "../../types/job-detail";
+
+export function buildWeeklyReviewFilename(now: Date = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `offerflow-weekly-review-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}.md`;
+}
 
 export interface ConversionInsightsDrawerProps {
   open: boolean;
@@ -132,6 +145,9 @@ export default function ConversionInsightsDrawer({
   const [errorText, setErrorText] = useState<string | null>(null);
   const [appliedRecIds, setAppliedRecIds] = useState<Record<string, boolean>>({});
   const [applyingRecId, setApplyingRecId] = useState<string | null>(null);
+  const [exportingWeekly, setExportingWeekly] = useState(false);
+  const [copyingWeekly, setCopyingWeekly] = useState(false);
+  const [messageApi, messageContextHolder] = message.useMessage();
 
   const loadOverview = useCallback(async (targetDays: RangeDays) => {
     setLoading(true);
@@ -211,6 +227,55 @@ export default function ConversionInsightsDrawer({
     }
   };
 
+  const handleExportWeeklyReview = async () => {
+    setExportingWeekly(true);
+    try {
+      const result = await invoke<CommandResult<string>>("export_weekly_review_markdown", {
+        days,
+      });
+      if (!result?.success || !result.data) {
+        messageApi.error(commandErrorMessage(result?.error, "生成求职周报失败"));
+        return;
+      }
+      const status = await exportTextFile({
+        defaultFilename: buildWeeklyReviewFilename(),
+        content: result.data,
+        mimeType: "text/markdown;charset=utf-8",
+        filters: [{ name: "Markdown 文件", extensions: ["md"] }],
+      });
+      if (status === "saved") {
+        messageApi.success("已导出周报 Markdown");
+      }
+    } catch (error: unknown) {
+      messageApi.error(error instanceof Error ? error.message : "导出周报失败");
+    } finally {
+      setExportingWeekly(false);
+    }
+  };
+
+  const handleCopyWeeklyReview = async () => {
+    setCopyingWeekly(true);
+    try {
+      const result = await invoke<CommandResult<string>>("export_weekly_review_markdown", {
+        days,
+      });
+      if (!result?.success || !result.data) {
+        messageApi.error(commandErrorMessage(result?.error, "生成求职周报失败"));
+        return;
+      }
+      const ok = await copyTextToClipboard(result.data);
+      if (ok) {
+        messageApi.success("已复制周报 Markdown");
+      } else {
+        messageApi.warning("复制失败，请手动导出");
+      }
+    } catch (error: unknown) {
+      messageApi.error(error instanceof Error ? error.message : "复制周报失败");
+    } finally {
+      setCopyingWeekly(false);
+    }
+  };
+
   const showPeriodDelta = days !== 0 && overview !== null;
   const replyDelta = showPeriodDelta
     ? formatRateDelta(overview.metrics.reply_rate, overview.previous_metrics.reply_rate)
@@ -225,18 +290,37 @@ export default function ConversionInsightsDrawer({
   return (
     <Drawer
       title="转化复盘"
-      size={600}
+      size={640}
       open={open}
       onClose={onClose}
       extra={
-        <Segmented<RangeDays>
-          size="small"
-          value={days}
-          onChange={setDays}
-          options={RANGE_OPTIONS}
-        />
+        <Space size={6} wrap>
+          <Button
+            size="small"
+            icon={<CopyOutlined />}
+            loading={copyingWeekly}
+            onClick={() => void handleCopyWeeklyReview()}
+          >
+            复制周报
+          </Button>
+          <Button
+            size="small"
+            icon={<DownloadOutlined />}
+            loading={exportingWeekly}
+            onClick={() => void handleExportWeeklyReview()}
+          >
+            导出周报
+          </Button>
+          <Segmented<RangeDays>
+            size="small"
+            value={days}
+            onChange={setDays}
+            options={RANGE_OPTIONS}
+          />
+        </Space>
       }
     >
+      {messageContextHolder}
       <div className="insights-drawer-body">
         {loading && !overview ? (
           <Skeleton active paragraph={{ rows: 7 }} />

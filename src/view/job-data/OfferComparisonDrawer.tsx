@@ -1,6 +1,9 @@
 import { useMemo, useState } from "react";
-import { Button, Drawer, Empty, Segmented, Table, Tag } from "antd";
+import { Button, Drawer, Empty, Segmented, Space, Table, Tag, message } from "antd";
+import { CopyOutlined, DownloadOutlined } from "@ant-design/icons";
 import type { ColumnsType } from "antd/es/table";
+import { copyTextToClipboard } from "../../lib/clipboard";
+import { exportTextFile } from "../../lib/export-file";
 import {
   hasCompletedAnalysisScore,
   type InterviewJobAnalysis,
@@ -250,6 +253,75 @@ export function buildOfferComparisonRows(
   return rows;
 }
 
+const SORT_LABELS: Record<OfferComparisonSortMode, string> = {
+  annual_desc: "年包优先",
+  match_desc: "匹配优先",
+  deadline_asc: "截止优先",
+};
+
+function escapeMarkdownCell(value: string): string {
+  return value.replace(/\|/g, "\\|").replace(/\r?\n/g, " ").trim() || "-";
+}
+
+export function buildOfferComparisonFilename(now: Date = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `offerflow-offers-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}.md`;
+}
+
+export function formatOfferComparisonMarkdown(
+  rows: OfferComparisonRow[],
+  sortMode: OfferComparisonSortMode,
+): string {
+  const lines: string[] = [
+    `# Offer 对比 · ${rows.length} 份`,
+    "",
+    `排序方式：${SORT_LABELS[sortMode]}`,
+    "",
+    "| 公司 | 岗位 | 月薪 × 月数 | 预估年包 | 年终奖 | 期权股票 | 签字费 | 通勤情况 | 截止日期 | 匹配度 |",
+    "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+  ];
+
+  for (const row of rows) {
+    const baseMonths =
+      row.baseMonthlyK !== null && row.months !== null
+        ? `${row.baseMonthlyK}K × ${row.months}`
+        : row.baseMonthlyK !== null
+          ? `${row.baseMonthlyK}K × -`
+          : row.months !== null
+            ? `- × ${row.months}`
+            : "-";
+    const annual = row.annualWan !== null ? `${row.annualWan.toFixed(1)} 万` : "-";
+    const deadline = !row.deadline.raw
+      ? "-"
+      : row.deadline.daysLeft !== null
+        ? `${row.deadline.raw} · ${row.deadline.label}`
+        : row.deadline.raw;
+    const match =
+      row.matchScore === null
+        ? "-"
+        : row.isPreliminaryMatch
+          ? `初筛 ${row.matchScore}`
+          : `${row.matchScore} 分`;
+
+    const cells = [
+      row.job.company_name || "未知公司",
+      row.job.title,
+      baseMonths,
+      annual,
+      row.bonusNote || "-",
+      row.equityNote || "-",
+      row.signOnNote || "-",
+      row.commuteNote || "-",
+      deadline,
+      match,
+    ].map(escapeMarkdownCell);
+
+    lines.push(`| ${cells.join(" | ")} |`);
+  }
+
+  return lines.join("\n");
+}
+
 export default function OfferComparisonDrawer({
   open,
   onClose,
@@ -258,6 +330,8 @@ export default function OfferComparisonDrawer({
   onInspectJob,
 }: OfferComparisonDrawerProps) {
   const [sortMode, setSortMode] = useState<OfferComparisonSortMode>("annual_desc");
+  const [exportingMarkdown, setExportingMarkdown] = useState(false);
+  const [messageApi, messageContextHolder] = message.useMessage();
 
   const rows = useMemo(
     () => buildOfferComparisonRows(jobs, analyses, sortMode),
@@ -438,24 +512,74 @@ export default function OfferComparisonDrawer({
     },
   ];
 
+  const handleExportMarkdown = async () => {
+    if (rows.length === 0) return;
+    setExportingMarkdown(true);
+    try {
+      const content = formatOfferComparisonMarkdown(rows, sortMode);
+      const status = await exportTextFile({
+        defaultFilename: buildOfferComparisonFilename(),
+        content,
+        mimeType: "text/markdown;charset=utf-8",
+        filters: [{ name: "Markdown 文件", extensions: ["md"] }],
+      });
+      if (status === "saved") {
+        messageApi.success("已导出 Offer 对比 Markdown");
+      }
+    } catch (error: unknown) {
+      messageApi.error(error instanceof Error ? error.message : "导出 Markdown 失败");
+    } finally {
+      setExportingMarkdown(false);
+    }
+  };
+
+  const handleCopyMarkdown = async () => {
+    if (rows.length === 0) return;
+    const content = formatOfferComparisonMarkdown(rows, sortMode);
+    const ok = await copyTextToClipboard(content);
+    if (ok) {
+      messageApi.success("已复制 Offer 对比 Markdown");
+    } else {
+      messageApi.warning("复制失败，请手动导出");
+    }
+  };
+
   return (
     <Drawer
       title={rows.length > 0 ? `Offer 对比 · ${rows.length}` : "Offer 对比"}
-      size={840}
+      size={860}
       open={open}
       onClose={onClose}
       destroyOnHidden
       extra={
         rows.length > 0 ? (
-          <Segmented<OfferComparisonSortMode>
-            size="small"
-            value={sortMode}
-            onChange={setSortMode}
-            options={SORT_OPTIONS}
-          />
+          <Space size={6} wrap>
+            <Button
+              size="small"
+              icon={<CopyOutlined />}
+              onClick={() => void handleCopyMarkdown()}
+            >
+              复制 Markdown
+            </Button>
+            <Button
+              size="small"
+              icon={<DownloadOutlined />}
+              loading={exportingMarkdown}
+              onClick={() => void handleExportMarkdown()}
+            >
+              导出 Markdown
+            </Button>
+            <Segmented<OfferComparisonSortMode>
+              size="small"
+              value={sortMode}
+              onChange={setSortMode}
+              options={SORT_OPTIONS}
+            />
+          </Space>
         ) : null
       }
     >
+      {messageContextHolder}
       <div className="offer-compare-body">
         {rows.length === 0 ? (
           <Empty

@@ -432,4 +432,256 @@ describe("JobDataPage M2 UX, A11y, Countdown, Windowing & Offer Comparison", () 
       expect(updatedLane).toHaveTextContent("HR 已回复");
     });
   });
+
+  it("supports j/k/Arrow/Enter Kanban keyboard triage and guards against editable inputs and modals", async () => {
+    const job1 = makeJob({
+      id: "boss:kb-1",
+      title: "第一岗位",
+      company_name: "甲科技",
+      effective_stage: "pending",
+      created_at: "2026-12-03 10:00:00",
+    });
+    const job2 = makeJob({
+      id: "boss:kb-2",
+      title: "第二岗位",
+      company_name: "乙科技",
+      effective_stage: "applied",
+      created_at: "2026-12-02 10:00:00",
+    });
+    const job3 = makeJob({
+      id: "boss:kb-3",
+      title: "第三岗位",
+      company_name: "丙科技",
+      effective_stage: "replied",
+      is_reply: true,
+      communication_status: "replied",
+      created_at: "2026-12-01 10:00:00",
+    });
+
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === "job_list_with_status") {
+        return { success: true, data: [job1, job2, job3], error: null };
+      }
+      if (command === "analysis_list" || command === "job_sync_status" || command === "chat_messages_by_job") {
+        return { success: true, data: [], error: null };
+      }
+      if (command === "job_description_view") {
+        return {
+          success: true,
+          data: { sections: [], highlights: [], workplace: null, recruiter: null, clean_text: "", empty: true },
+          error: null,
+        };
+      }
+      return { success: true, data: null, error: null };
+    });
+
+    render(<JobDataPage aiConfigured llmConfigured onConfigureAi={() => {}} />);
+    await waitFor(() => expect(screen.getByText("第一岗位")).toBeInTheDocument());
+
+    // j focuses first visible card, j again moves to second, ArrowUp/k moves back to first
+    fireEvent.keyDown(window, { key: "j" });
+    let focusedCard = document.querySelector('[data-keyboard-focused="true"]') as HTMLElement;
+    expect(focusedCard).not.toBeNull();
+    expect(focusedCard).toHaveClass("job-card--focused");
+    expect(focusedCard).toHaveAttribute("data-job-id", "boss:kb-1");
+
+    fireEvent.keyDown(window, { key: "ArrowDown" });
+    focusedCard = document.querySelector('[data-keyboard-focused="true"]') as HTMLElement;
+    expect(focusedCard).toHaveAttribute("data-job-id", "boss:kb-2");
+
+    // Typing inside search input must NOT move card focus
+    const searchInput = screen.getByPlaceholderText("搜索岗位、公司或笔记");
+    fireEvent.keyDown(searchInput, { key: "j" });
+    expect(document.querySelector('[data-keyboard-focused="true"]')).toHaveAttribute(
+      "data-job-id",
+      "boss:kb-2",
+    );
+
+    // Open a blocking modal dialog (simulating CommandPalette) -> j/Enter ignored
+    const fakeModal = document.createElement("div");
+    fakeModal.setAttribute("role", "dialog");
+    fakeModal.setAttribute("aria-modal", "true");
+    document.body.appendChild(fakeModal);
+    try {
+      fireEvent.keyDown(window, { key: "j" });
+      expect(document.querySelector('[data-keyboard-focused="true"]')).toHaveAttribute(
+        "data-job-id",
+        "boss:kb-2",
+      );
+      fireEvent.keyDown(window, { key: "Enter" });
+      expect(document.querySelector(".job-inspector-drawer")).toBeNull();
+    } finally {
+      fakeModal.remove();
+    }
+
+    // k moves back to first card, then Enter opens Inspector Drawer on it
+    fireEvent.keyDown(window, { key: "k" });
+    expect(document.querySelector('[data-keyboard-focused="true"]')).toHaveAttribute(
+      "data-job-id",
+      "boss:kb-1",
+    );
+
+    fireEvent.keyDown(window, { key: "Enter" });
+    await waitFor(() => expect(document.querySelector(".job-inspector-drawer")).not.toBeNull());
+    const drawer = document.querySelector(".job-inspector-drawer") as HTMLElement;
+    expect(drawer).toHaveTextContent("第一岗位");
+    expect(drawer).toHaveTextContent("1 / 3");
+  });
+
+  it("steps through jobs in Inspector Drawer via 上一岗/下一岗 buttons and j/k while flushing unsaved JobBrief edits", async () => {
+    const job1 = makeJob({
+      id: "boss:step-1",
+      title: "步进岗位一",
+      company_name: "一公司",
+      effective_stage: "applied",
+      notes: "旧笔记一",
+      created_at: "2026-12-03 10:00:00",
+    });
+    const job2 = makeJob({
+      id: "boss:step-2",
+      title: "步进岗位二",
+      company_name: "二公司",
+      effective_stage: "applied",
+      notes: "旧笔记二",
+      created_at: "2026-12-02 10:00:00",
+    });
+    const job3 = makeJob({
+      id: "boss:step-3",
+      title: "步进岗位三",
+      company_name: "三公司",
+      effective_stage: "applied",
+      notes: "旧笔记三",
+      created_at: "2026-12-01 10:00:00",
+    });
+
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "job_list_with_status") {
+        return { success: true, data: [job1, job2, job3], error: null };
+      }
+      if (command === "analysis_list" || command === "job_sync_status" || command === "chat_messages_by_job") {
+        return { success: true, data: [], error: null };
+      }
+      if (command === "job_description_view") {
+        return {
+          success: true,
+          data: { sections: [], highlights: [], workplace: null, recruiter: null, clean_text: "", empty: true },
+          error: null,
+        };
+      }
+      if (command === "job_update_crm") {
+        const { id, patch } = args as { id: string; patch: Record<string, unknown> };
+        const base = [job1, job2, job3].find((item) => item.id === id) ?? job1;
+        return { success: true, data: { ...base, ...patch }, error: null };
+      }
+      return { success: true, data: null, error: null };
+    });
+
+    render(<JobDataPage aiConfigured llmConfigured onConfigureAi={() => {}} />);
+    fireEvent.click(await screen.findByText("步进岗位一"));
+
+    const prevBtn = await screen.findByRole("button", { name: "上一岗" });
+    const nextBtn = screen.getByRole("button", { name: "下一岗" });
+    expect(prevBtn).toBeDisabled();
+    expect(nextBtn).not.toBeDisabled();
+    expect(screen.getByText("1 / 3")).toBeInTheDocument();
+
+    // Edit note inside JobBrief without waiting for 600ms debounce, then press j to step to job2
+    const noteBox = await screen.findByDisplayValue("旧笔记一");
+    fireEvent.change(noteBox, { target: { value: "切岗前未保存笔记一" } });
+    fireEvent.blur(noteBox);
+    (document.activeElement as HTMLElement | null)?.blur?.();
+
+    fireEvent.keyDown(window, { key: "j" });
+
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("job_update_crm", {
+        id: "boss:step-1",
+        patch: { notes: "切岗前未保存笔记一" },
+      }),
+    );
+    await waitFor(() => expect(screen.getByText("2 / 3")).toBeInTheDocument());
+    expect(screen.getByDisplayValue("旧笔记二")).toBeInTheDocument();
+
+    // Click 下一岗 button to reach 3 / 3 where 下一岗 becomes disabled
+    fireEvent.click(screen.getByRole("button", { name: "下一岗" }));
+    await waitFor(() => expect(screen.getByText("3 / 3")).toBeInTheDocument());
+    expect(screen.getByRole("button", { name: "下一岗" })).toBeDisabled();
+
+    // Press k to return to 2 / 3 and click 上一岗 to return to 1 / 3
+    fireEvent.keyDown(window, { key: "k" });
+    await waitFor(() => expect(screen.getByText("2 / 3")).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: "上一岗" }));
+    await waitFor(() => expect(screen.getByText("1 / 3")).toBeInTheDocument());
+  });
+
+  it("deep full-text search surfaces a chat-only matched job and displays its match field & snippet on the card", async () => {
+    const chatMatchedJob = makeJob({
+      id: "boss:chat-only",
+      title: "后端研发专家",
+      company_name: "星河数科",
+      notes: null,
+      latest_message: "好的收到",
+      effective_stage: "replied",
+      is_reply: true,
+      communication_status: "replied",
+    });
+    const otherJob = makeJob({
+      id: "boss:other",
+      title: "产品经理",
+      company_name: "无关公司",
+      notes: null,
+      latest_message: "您好",
+      effective_stage: "applied",
+    });
+
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "job_list_with_status") {
+        return { success: true, data: [chatMatchedJob, otherJob], error: null };
+      }
+      if (command === "analysis_list" || command === "job_sync_status") {
+        return { success: true, data: [], error: null };
+      }
+      if (command === "search_job_workspace") {
+        const query = (args as { query?: string }).query;
+        if (query === "TiKV 事务") {
+          return {
+            success: true,
+            data: [
+              {
+                job_id: "boss:chat-only",
+                title: chatMatchedJob.title,
+                company_name: chatMatchedJob.company_name,
+                platform: "boss",
+                match_field: "chat",
+                snippet: "面试官重点考察 TiKV 事务隔离与 Raft 调优",
+                score: 88,
+                updated_at: chatMatchedJob.updated_at,
+              },
+            ],
+            error: null,
+          };
+        }
+        return { success: true, data: [], error: null };
+      }
+      return { success: true, data: null, error: null };
+    });
+
+    render(<JobDataPage aiConfigured llmConfigured onConfigureAi={() => {}} />);
+    await waitFor(() => expect(screen.getByText("后端研发专家")).toBeInTheDocument());
+
+    const searchInput = screen.getByPlaceholderText("搜索岗位、公司或笔记");
+    fireEvent.change(searchInput, { target: { value: "TiKV 事务" } });
+
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("search_job_workspace", {
+        query: "TiKV 事务",
+        limit: 100,
+      }),
+    );
+
+    await waitFor(() => expect(screen.getByText("后端研发专家")).toBeInTheDocument());
+    expect(screen.queryByText("产品经理")).not.toBeInTheDocument();
+    expect(screen.getByText("聊天记录")).toBeInTheDocument();
+    expect(screen.getByText("面试官重点考察 TiKV 事务隔离与 Raft 调优")).toBeInTheDocument();
+  });
 });

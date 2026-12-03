@@ -18,10 +18,17 @@ export default defineConfig(async () => ({
     rollupOptions: {
       output: {
         manualChunks(id) {
-          const pkg = id
-            .replace(/\\/g, "/")
-            .match(/.*\/node_modules\/((?:@[^/]+\/)?[^/]+)\//)?.[1];
+          const normalized = id.replace(/\\/g, "/");
+          if (normalized.endsWith("/src/assets/resource/site.json")) {
+            return "city-data";
+          }
+          const pkg = normalized.match(/.*\/node_modules\/((?:@[^/]+\/)?[^/]+)\//)?.[1];
           if (!pkg) return;
+          // Leave antd's top-level barrel unpinned so lazy-only component chunks
+          // do not create circular back-edges with vendor-antd.
+          if (pkg === "antd" && normalized.endsWith("/antd/es/index.js")) {
+            return;
+          }
           if (pkg === "react" || pkg === "react-dom" || pkg === "scheduler") {
             return "vendor-react";
           }
@@ -34,6 +41,59 @@ export default defineConfig(async () => ({
             pkg === "clsx"
           ) {
             return "vendor-antd-icons";
+          }
+          // Lazy-only: DatePicker / rc-picker / dayjs (used only in job-data)
+          if (
+            pkg === "dayjs" ||
+            (pkg === "@rc-component/picker" && !normalized.includes("/locale/")) ||
+            (pkg === "antd" &&
+              (normalized.includes("/antd/es/date-picker/") ||
+                normalized.includes("/antd/es/calendar/") ||
+                normalized.includes("/antd/es/time-picker/")) &&
+              !normalized.includes("/locale/"))
+          ) {
+            return "vendor-antd-picker";
+          }
+          // Lazy-only: Table / Pagination (used only in job-data)
+          if (
+            pkg === "@rc-component/table" ||
+            (pkg === "@rc-component/pagination" && !normalized.includes("/locale/")) ||
+            (pkg === "antd" &&
+              normalized.includes("/antd/es/table/") &&
+              !normalized.includes("TableMeasureRowContext")) ||
+            (pkg === "antd" && normalized.includes("/antd/es/pagination/"))
+          ) {
+            return "vendor-antd-table";
+          }
+          // Lazy-only: Cascader / Tree (used only in config, onboarding, job-data)
+          if (
+            pkg === "@rc-component/cascader" ||
+            pkg === "@rc-component/tree" ||
+            pkg === "@rc-component/tree-select" ||
+            (pkg === "antd" &&
+              (normalized.includes("/antd/es/cascader/") ||
+                normalized.includes("/antd/es/tree/") ||
+                normalized.includes("/antd/es/tree-select/")))
+          ) {
+            return "vendor-antd-cascader";
+          }
+          // Lazy-only: Form / Menu / Dropdown / Descriptions / Popover / Popconfirm / AutoComplete
+          if (
+            pkg === "antd" &&
+            (normalized.includes("/antd/es/menu/") ||
+              normalized.includes("/antd/es/dropdown/") ||
+              normalized.includes("/antd/es/descriptions/") ||
+              normalized.includes("/antd/es/popover/") ||
+              normalized.includes("/antd/es/popconfirm/") ||
+              normalized.includes("/antd/es/auto-complete/") ||
+              (normalized.includes("/antd/es/form/") &&
+                !normalized.includes("/form/context") &&
+                !normalized.includes("/form/util") &&
+                !normalized.includes("/form/hooks/useForm") &&
+                !normalized.includes("/form/hooks/useVariants") &&
+                !normalized.includes("/form/validateMessagesContext")))
+          ) {
+            return "vendor-antd-lazy-ui";
           }
           if (
             pkg === "antd" ||
