@@ -112,6 +112,7 @@ mod tests {
             profile_snapshot_id: None,
             search_query: None,
             greet_mode: None,
+            greet_variant: None,
             recruiter_active_time: None,
             pre_match_score: None,
             pre_match_reason: None,

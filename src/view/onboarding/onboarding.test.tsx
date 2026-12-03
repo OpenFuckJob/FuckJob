@@ -437,4 +437,111 @@ describe("Onboarding", () => {
       ),
     ).toBe(true);
   });
+
+  it("supports switching login check platform in Step 1 (Liepin / 51job) and 1-click AI resume strategy bootstrap in Step 2", async () => {
+    const backend = setupBackend({
+      envCheckByPlatform: {
+        liepin: {
+          platform: "liepin",
+          current_step: "completed",
+          status: "completed",
+          qr_code_base64: null,
+          message: "猎聘账号已登录",
+        },
+        "51job": {
+          platform: "51job",
+          current_step: "completed",
+          status: "completed",
+          qr_code_base64: null,
+          message: "前程无忧账号已登录",
+        },
+      },
+    });
+    const onFinish = vi.fn().mockResolvedValue(true);
+    const configured = makeBaseConfig({
+      llm_config: {
+        provider: "deepseek",
+        base_url: "https://api.deepseek.com",
+        model: "deepseek-chat",
+        insecure: false,
+      },
+      job_filter_config: {
+        ...createDefaultAppConfig().job_filter_config,
+        query: null,
+        city: 101010100,
+        cities: [101010100, 101020100],
+        keywords: [],
+        exclude_keywords: [],
+        company_exclude_keywords: [],
+      },
+      resume_config: {
+        inject_llm_context: true,
+        resume_path: "/tmp/rust.pdf",
+        resume_content: "8年 Rust 高并发服务端架构师经验",
+        liepin_attachment_resume_name: null,
+        boss_attachment_resume_name: null,
+        job51_resume_name: null,
+      },
+    });
+
+    render(<Onboarding config={configured} onFinish={onFinish} />);
+
+    // Step 0 -> Step 1
+    fireEvent.click(screen.getByRole("button", { name: "下一步" }));
+    await waitFor(() => expect(screen.getByText(/已检测到/)).toBeInTheDocument());
+
+    // Switch platform to 猎聘 and check login
+    fireEvent.click(screen.getByText("猎聘"));
+    fireEvent.click(screen.getByRole("button", { name: /检查.*猎聘.*登录/ }));
+    await waitFor(() =>
+      expect(backend.commandCalls("check_env")).toContainEqual(
+        expect.objectContaining({ args: { platform: "liepin" } }),
+      ),
+    );
+    expect(await screen.findByText("猎聘账号已登录")).toBeInTheDocument();
+
+    // Switch platform to 前程无忧 and check login
+    fireEvent.click(screen.getByText("前程无忧"));
+    fireEvent.click(screen.getByRole("button", { name: /检查.*前程无忧.*登录/ }));
+    await waitFor(() =>
+      expect(backend.commandCalls("check_env")).toContainEqual(
+        expect.objectContaining({ args: { platform: "51job" } }),
+      ),
+    );
+    expect(await screen.findByText("前程无忧账号已登录")).toBeInTheDocument();
+
+    // Step 1 -> Step 2: 1-click AI strategy bootstrap from resume
+    fireEvent.click(screen.getByRole("button", { name: "下一步" }));
+    const bootstrapBtn = await screen.findByRole("button", {
+      name: /按简历生成投递策略/,
+    });
+    fireEvent.click(bootstrapBtn);
+
+    await waitFor(() =>
+      expect(backend.commandCalls("bootstrap_profile_from_resume")).toHaveLength(1),
+    );
+    expect(
+      await screen.findByText(/已基于简历提炼出 2 个岗位词/),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "完成并开始使用" }));
+    await waitFor(() => expect(onFinish).toHaveBeenCalledTimes(1));
+
+    const submitted = onFinish.mock.calls[0][0] as AppRuntimeConfig;
+    expect(submitted.job_filter_config.cities).toEqual([101010100, 101020100]);
+    expect(submitted.job_filter_config.city).toBe(101010100);
+    expect(submitted.job_filter_config.query).toBe("Rust 后端工程师、服务端架构师");
+    expect(submitted.job_filter_config.keywords).toEqual(
+      expect.arrayContaining(["Rust", "分布式", "高并发"]),
+    );
+    expect(submitted.job_filter_config.min_salary_k).toBe(30);
+    expect(submitted.job_filter_config.enable_semantic_filter).toBe(true);
+    expect(
+      submitted.greet_config.default_template.some(
+        (item) =>
+          item.resource_type === "Text" &&
+          item.content.includes("多年 Rust 与高并发后端架构经验"),
+      ),
+    ).toBe(true);
+  });
 });

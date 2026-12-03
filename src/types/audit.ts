@@ -133,9 +133,91 @@ const LLM_TASK_KIND_MAP: Record<string, string> = {
   resume_match: "简历解析",
   parse_resume: "简历解析",
   resume: "简历解析",
+  resume_bootstrap: "方案生成",
   connection_test: "连通测试",
   other: "其他",
 };
+
+export interface AgentTokenUsage {
+  prompt_tokens?: number | null;
+  completion_tokens?: number | null;
+  total_tokens?: number | null;
+  estimated?: boolean;
+}
+
+export type AgentRoundVerdict =
+  | { kind: "passed" }
+  | { kind: "rejected"; reason: string }
+  | { kind: "failed"; reason: string }
+  | { kind: string; reason?: string; error?: string };
+
+export interface AgentRoundTrace {
+  round: number;
+  prompt: string;
+  raw: string;
+  model?: string | null;
+  usage?: AgentTokenUsage | null;
+  duration_ms: number;
+  verdict: AgentRoundVerdict;
+}
+
+export interface AgentTrace {
+  id: string;
+  task_name: string;
+  started_at: string;
+  duration_ms: number;
+  rounds: AgentRoundTrace[];
+  stop?: string | null;
+  error?: string | null;
+}
+
+export interface ResumeBootstrapSuggestion {
+  suggested_profile_name: string;
+  target_queries: string[];
+  include_keywords: string[];
+  exclude_keywords: string[];
+  min_salary_k?: number | null;
+  semantic_filter_intent: string;
+  greeting_template: string;
+  summary: string;
+}
+
+export interface PromptPreviewResult {
+  output: string;
+  verdict: string;
+  trace_id?: string | null;
+  decision_action?: string | null;
+  reason?: string | null;
+  latency_ms: number;
+}
+
+export function formatAgentTraceTaskName(taskName: string): string {
+  const trimmed = taskName.trim();
+  if (!trimmed) return "其他";
+  const mapped = LLM_TASK_KIND_MAP[trimmed.toLowerCase()];
+  if (mapped) return mapped;
+  return trimmed;
+}
+
+export function isAgentTraceAccepted(trace: AgentTrace): boolean {
+  if (trace.error) return false;
+  if (trace.stop === "first_try" || trace.stop === "recovered") return true;
+  const lastRound = trace.rounds[trace.rounds.length - 1];
+  return lastRound?.verdict?.kind === "passed";
+}
+
+export function getAgentTraceTotalTokens(trace: AgentTrace): number {
+  return trace.rounds.reduce((sum, round) => {
+    const usage = round.usage;
+    if (!usage) return sum;
+    if (typeof usage.total_tokens === "number" && Number.isFinite(usage.total_tokens)) {
+      return sum + usage.total_tokens;
+    }
+    const prompt = typeof usage.prompt_tokens === "number" ? usage.prompt_tokens : 0;
+    const completion = typeof usage.completion_tokens === "number" ? usage.completion_tokens : 0;
+    return sum + prompt + completion;
+  }, 0);
+}
 
 export function formatLlmTaskKind(taskKind: string): string {
   const normalized = taskKind.trim().toLowerCase();

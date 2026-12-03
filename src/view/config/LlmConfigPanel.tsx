@@ -923,6 +923,10 @@ export function LlmConfigPanel({
                           onDailyBudgetChange={(daily_budget_cny) =>
                             onChange({ ...config, daily_budget_cny })
                           }
+                          modelPricing={config.model_pricing ?? []}
+                          onUpdatePricing={(model_pricing) =>
+                            onChange({ ...config, model_pricing })
+                          }
                         />
                       ) : null,
                     },

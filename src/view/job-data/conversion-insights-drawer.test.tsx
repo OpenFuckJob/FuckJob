@@ -210,4 +210,122 @@ describe("ConversionInsightsDrawer", () => {
     );
     expect(screen.getByText("转化复盘")).toBeInTheDocument();
   });
+
+  it("renders analyzed/high-match KPIs, daily activity trend, greet_variant_attribution, and actionable recommendations", async () => {
+    const richOverview: JobSearchOverview = {
+      ...makeOverview(30),
+      metrics: {
+        ...makeOverview(30).metrics,
+        analyzed_jobs: 14,
+        high_match_jobs: 6,
+      },
+      daily_activity: [
+        {
+          date: "2026-12-01",
+          jobs: 6,
+          communicated: 6,
+          replies: 2,
+          resume_sent: 1,
+          high_match: 1,
+        },
+        {
+          date: "2026-12-02",
+          jobs: 10,
+          communicated: 10,
+          replies: 4,
+          resume_sent: 3,
+          high_match: 2,
+        },
+      ],
+      greet_variant_attribution: [
+        {
+          label: "技术栈直入",
+          total_jobs: 12,
+          communicated_jobs: 12,
+          replied_jobs: 6,
+          reply_rate: 50,
+          resume_sent_jobs: 4,
+          interview_jobs: 2,
+          interview_rate: 16.7,
+        },
+        {
+          label: "项目亮点版",
+          total_jobs: 8,
+          communicated_jobs: 8,
+          replied_jobs: 2,
+          reply_rate: 25,
+          resume_sent_jobs: 1,
+          interview_jobs: 0,
+          interview_rate: 0,
+        },
+      ],
+      recommendations: [
+        {
+          id: "rec-promote-1",
+          kind: "promote_variant",
+          title: "优先采用「技术栈直入」开场白",
+          detail: "该变体回复率 50.0%，显著高于其他变体",
+          action_label: "仅启用该变体",
+          action_payload: "技术栈直入",
+        },
+        {
+          id: "rec-pause-query",
+          kind: "pause_query",
+          title: "暂停低效搜索词「测试开发」",
+          detail: "近 30 天建联 15 次且 0 回复",
+          action_label: "移出搜索词",
+          action_payload: "测试开发",
+        },
+      ],
+    };
+
+    vi.mocked(invoke).mockResolvedValue({
+      success: true,
+      data: richOverview,
+      error: null,
+    });
+    const onApplyRecommendation = vi.fn();
+
+    render(
+      <ConversionInsightsDrawer
+        open
+        onClose={() => {}}
+        onApplyRecommendation={onApplyRecommendation}
+      />,
+    );
+
+    // Analyzed & high-match KPIs
+    expect(await screen.findByText("已分析岗位")).toBeInTheDocument();
+    expect(screen.getByText("14")).toBeInTheDocument();
+    expect(screen.getByText("高匹配岗位")).toBeInTheDocument();
+
+    // Daily trend strip
+    expect(screen.getByText("每日趋势 · 2 天")).toBeInTheDocument();
+    expect(screen.getByText("建联 16")).toBeInTheDocument();
+    expect(screen.getByText("回复 6")).toBeInTheDocument();
+    expect(screen.getByText("12-01")).toBeInTheDocument();
+    expect(screen.getByText("12-02")).toBeInTheDocument();
+
+    // Greet variant A/B attribution
+    expect(screen.getByText("开场白变体对比 · 2")).toBeInTheDocument();
+    expect(screen.getByText("技术栈直入")).toBeInTheDocument();
+    expect(screen.getByText("项目亮点版")).toBeInTheDocument();
+
+    // Actionable recommendations
+    expect(screen.getByText("优化建议 · 2")).toBeInTheDocument();
+    expect(screen.getByText("优先采用「技术栈直入」开场白")).toBeInTheDocument();
+    const promoteBtn = screen.getByRole("button", { name: /仅启用该变体/ });
+    fireEvent.click(promoteBtn);
+
+    await waitFor(() =>
+      expect(onApplyRecommendation).toHaveBeenCalledWith(
+        expect.objectContaining({
+          id: "rec-promote-1",
+          kind: "promote_variant",
+          action_payload: "技术栈直入",
+        }),
+      ),
+    );
+    expect(await screen.findByRole("button", { name: /已应用/ })).toBeDisabled();
+  });
 });

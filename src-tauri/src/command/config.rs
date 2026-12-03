@@ -1,6 +1,8 @@
+use crate::agent::tasks::{ResumeBootstrapSuggestion, ResumeBootstrapTask};
 use crate::browser::{self, BrowserEnvStatus};
 use crate::command::base::CommandResult;
 use crate::config::{self, AppRuntimeConfig};
+use crate::error::AppError;
 
 #[tauri::command]
 pub fn load_app_config(app_handle: tauri::AppHandle) -> CommandResult<AppRuntimeConfig> {
@@ -57,6 +59,44 @@ pub async fn parse_resume_pdf(path: String) -> CommandResult<String> {
 pub fn check_browser_env(app_handle: tauri::AppHandle) -> CommandResult<BrowserEnvStatus> {
     match config::load_app_config_inner(app_handle) {
         Ok(cfg) => CommandResult::ok(browser::check_browser_env_status(&cfg.browser_config)),
+        Err(err) => CommandResult::err(err),
+    }
+}
+
+async fn bootstrap_profile_from_resume_with_config(
+    resume_content: &str,
+    cfg: &AppRuntimeConfig,
+) -> Result<ResumeBootstrapSuggestion, AppError> {
+    let trimmed = resume_content.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::validation("简历内容不能为空"));
+    }
+    if cfg.llm_chain().is_empty() {
+        return Err(if cfg.llm_configured() && !cfg.llm_active() {
+            AppError::configuration("大模型已停用，请先启用模型服务")
+        } else {
+            AppError::configuration("请先配置大模型服务")
+        });
+    }
+    let outcome = crate::agent::run(&ResumeBootstrapTask::new(trimmed), cfg).await?;
+    Ok(outcome.output)
+}
+
+#[tauri::command]
+pub async fn bootstrap_profile_from_resume(
+    app_handle: tauri::AppHandle,
+    resume_content: String,
+) -> CommandResult<ResumeBootstrapSuggestion> {
+    let trimmed = resume_content.trim();
+    if trimmed.is_empty() {
+        return CommandResult::err(AppError::validation("简历内容不能为空"));
+    }
+    let cfg = match config::load_app_config_inner(app_handle) {
+        Ok(cfg) => cfg,
+        Err(err) => return CommandResult::err(err),
+    };
+    match bootstrap_profile_from_resume_with_config(trimmed, &cfg).await {
+        Ok(suggestion) => CommandResult::ok(suggestion),
         Err(err) => CommandResult::err(err),
     }
 }
@@ -140,5 +180,45 @@ mod tests {
         let huge_res = parse_resume_pdf(huge_pdf.to_string_lossy().to_string()).await;
         assert!(!huge_res.success);
         assert!(huge_res.error.unwrap().message.contains("超过限制"));
+    }
+
+    #[tokio::test]
+    async fn bootstrap_profile_from_resume_validates_input_and_llm_configuration() {
+        use crate::config::{default_app_config, LlmConfig, LlmProviderPreset};
+        use crate::error::AppErrorCode;
+
+        let default_cfg = default_app_config();
+
+        // Empty resume rejected with validation error
+        let empty_err = super::bootstrap_profile_from_resume_with_config("   \n ", &default_cfg)
+            .await
+            .unwrap_err();
+        assert_eq!(empty_err.code, AppErrorCode::Validation);
+
+        // Unconfigured LLM rejected with configuration error
+        let unconfigured_err =
+            super::bootstrap_profile_from_resume_with_config("5年 Rust 后端经验", &default_cfg)
+                .await
+                .unwrap_err();
+        assert_eq!(unconfigured_err.code, AppErrorCode::Configuration);
+        assert!(unconfigured_err.message.contains("请先配置大模型服务"));
+
+        // Disabled LLM rejected with clear disabled message
+        let mut disabled_cfg = default_app_config();
+        disabled_cfg.llm_config = Some(LlmConfig {
+            provider: LlmProviderPreset::OpenAi,
+            base_url: "https://llm.example.test/v1".to_string(),
+            model: "gpt-4o-mini".to_string(),
+            insecure: false,
+            daily_budget_cny: None,
+            model_pricing: Vec::new(),
+        });
+        disabled_cfg.llm_enabled = Some(false);
+        let disabled_err =
+            super::bootstrap_profile_from_resume_with_config("5年 Rust 后端经验", &disabled_cfg)
+                .await
+                .unwrap_err();
+        assert_eq!(disabled_err.code, AppErrorCode::Configuration);
+        assert!(disabled_err.message.contains("大模型已停用"));
     }
 }

@@ -218,4 +218,90 @@ describe("LlmUsagePanel", () => {
       expect(screen.getByText("¥0.00 · 0 tok")).toBeInTheDocument(),
     );
   });
+
+  it("renders daily cost/token trend and supports adding, editing, and deleting custom model_pricing entries", async () => {
+    setupBackend({
+      llmUsage: makeSummary({
+        daily: [
+          {
+            date: "2026-12-01",
+            calls: 12,
+            prompt_tokens: 30_000,
+            completion_tokens: 10_000,
+            total_tokens: 40_000,
+            estimated_cost_cny: 1.2,
+          },
+          {
+            date: "2026-12-02",
+            calls: 10,
+            prompt_tokens: 20_000,
+            completion_tokens: 5_000,
+            total_tokens: 25_000,
+            estimated_cost_cny: 0.85,
+          },
+        ],
+      }),
+    });
+
+    const onUpdatePricing = vi.fn();
+    const { rerender } = render(
+      <LlmUsagePanel
+        modelPricing={[
+          {
+            model_pattern: "deepseek-chat",
+            input_per_million_cny: 1.5,
+            output_per_million_cny: 3.0,
+          },
+        ]}
+        onUpdatePricing={onUpdatePricing}
+      />,
+    );
+
+    // Daily trend list
+    expect(await screen.findByText("每日趋势")).toBeInTheDocument();
+    expect(screen.getByText("2 天")).toBeInTheDocument();
+    expect(screen.getByText("2026-12-01")).toBeInTheDocument();
+    expect(screen.getByText("12 次 · 40K tok · ¥1.20")).toBeInTheDocument();
+    expect(screen.getByText("2026-12-02")).toBeInTheDocument();
+
+    // Expand custom model pricing collapsible section
+    fireEvent.click(screen.getByText("自定义模型单价 · 1"));
+    const patternInput = await screen.findByLabelText("模型匹配 1");
+    expect(patternInput).toHaveValue("deepseek-chat");
+
+    // Add a new pricing entry
+    fireEvent.click(screen.getByRole("button", { name: /新增单价/ }));
+    expect(onUpdatePricing).toHaveBeenLastCalledWith([
+      {
+        model_pattern: "deepseek-chat",
+        input_per_million_cny: 1.5,
+        output_per_million_cny: 3.0,
+      },
+      {
+        model_pattern: "",
+        input_per_million_cny: 1,
+        output_per_million_cny: 2,
+      },
+    ]);
+
+    // Rerender with 2 entries, edit pattern of 2nd, then delete 1st
+    const twoEntries = onUpdatePricing.mock.calls[0][0];
+    rerender(
+      <LlmUsagePanel
+        modelPricing={twoEntries}
+        onUpdatePricing={onUpdatePricing}
+      />,
+    );
+
+    fireEvent.change(screen.getByLabelText("模型匹配 2"), {
+      target: { value: "qwen-max" },
+    });
+    expect(onUpdatePricing).toHaveBeenLastCalledWith([
+      twoEntries[0],
+      { ...twoEntries[1], model_pattern: "qwen-max" },
+    ]);
+
+    fireEvent.click(screen.getByRole("button", { name: "删除单价 1" }));
+    expect(onUpdatePricing).toHaveBeenLastCalledWith([twoEntries[1]]);
+  });
 });

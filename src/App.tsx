@@ -19,7 +19,12 @@ import { mergeUniqueKeywords } from "@/lib/blacklist-presets";
 import { mergeRulePackIntoConfig, parseSanitizedRulePack } from "@/lib/rule-pack";
 import { THEME_MODE_LABELS, useThemeMode, type ThemeMode } from "@/lib/theme";
 import { commandErrorMessage, type CommandResult } from "@/types/command";
-import type { JobListItem, PlatformSyncMeta, SyncStatusSummary } from "@/types/job-detail";
+import type {
+  JobListItem,
+  OverviewRecommendation,
+  PlatformSyncMeta,
+  SyncStatusSummary,
+} from "@/types/job-detail";
 import {
   countJobTasks,
   countPausedAuthTasks,
@@ -33,6 +38,7 @@ import {
 import {
   copyJobProfile,
   DEFAULT_REGEX_RULE_LIMIT,
+  DEFAULT_SEMANTIC_MATCH_THRESHOLD,
   getAnalysisConfig,
   getDefaultJobProfile,
   getHumanizeConfig,
@@ -45,6 +51,8 @@ import {
   isDesktopNotificationsEnabled,
   isLlmActive,
   isLlmConfigured,
+  MAX_SEMANTIC_MATCH_THRESHOLD,
+  MIN_SEMANTIC_MATCH_THRESHOLD,
   selectProfileAfterRemoval,
   type AnalysisConfig,
   type AppRuntimeConfig,
@@ -151,6 +159,9 @@ function areJobListsEqual(prev: JobListItem[], next: JobListItem[]): boolean {
       a.recruiter_active_time !== b.recruiter_active_time ||
       a.pre_match_score !== b.pre_match_score ||
       a.pre_match_reason !== b.pre_match_reason ||
+      a.search_query !== b.search_query ||
+      a.greet_mode !== b.greet_mode ||
+      a.greet_variant !== b.greet_variant ||
       a.detail !== b.detail ||
       a.source_url !== b.source_url ||
       JSON.stringify(a.interview_rounds ?? null) !== JSON.stringify(b.interview_rounds ?? null) ||
@@ -732,6 +743,76 @@ function MainShell({
     }
     return { ok: true };
   };
+  const applyInsightRecommendation = (rec: OverviewRecommendation) => {
+    const payload = rec.action_payload?.trim() ?? "";
+
+    if (rec.kind === "promote_variant") {
+      const variants = activeProfile.greet_config.variants ?? [];
+      const matched = payload
+        ? variants.find(
+            (v) => v.id === payload || v.name.trim() === payload,
+          )
+        : undefined;
+      if (matched) {
+        updateProfileSection("greet_config", {
+          variants: variants.map((v) => ({
+            ...v,
+            enabled: v.id === matched.id,
+          })),
+        });
+        messageApi.success(`已仅启用开场白变体「${matched.name || matched.id}」`);
+      } else {
+        openConfig("greet", "advanced");
+      }
+      return;
+    }
+
+    if (rec.kind === "pause_query") {
+      const currentQueries = (activeProfile.job_filter_config.query ?? "")
+        .split(/[,，、;\n]+/)
+        .map((q) => q.trim())
+        .filter(Boolean);
+      const remaining = payload
+        ? currentQueries.filter(
+            (q) => q.toLowerCase() !== payload.toLowerCase(),
+          )
+        : currentQueries;
+      if (payload && remaining.length < currentQueries.length) {
+        updateProfileSection("job_filter_config", {
+          query: remaining.join("、") || null,
+        });
+        messageApi.success(`已移出搜索词「${payload}」`);
+      } else {
+        openConfig("job", "advanced");
+      }
+      return;
+    }
+
+    if (rec.kind === "lower_threshold" || rec.kind === "raise_threshold") {
+      const current =
+        activeProfile.job_filter_config.semantic_match_threshold ??
+        DEFAULT_SEMANTIC_MATCH_THRESHOLD;
+      const parsedPayload = Number(payload);
+      const rawNext =
+        payload && Number.isFinite(parsedPayload) && parsedPayload >= MIN_SEMANTIC_MATCH_THRESHOLD
+          ? Math.round(parsedPayload)
+          : rec.kind === "lower_threshold"
+            ? current - 5
+            : current + 5;
+      const next = Math.min(
+        MAX_SEMANTIC_MATCH_THRESHOLD,
+        Math.max(MIN_SEMANTIC_MATCH_THRESHOLD, rawNext),
+      );
+      updateProfileSection("job_filter_config", {
+        semantic_match_threshold: next,
+      });
+      messageApi.success(`AI 初筛阈值已调整为 ${next} 分`);
+      return;
+    }
+
+    openConfig("job", "advanced");
+  };
+
   const updateProfiles = (nextProfiles: JobProfile[], defaultId = config.default_job_profile_id) =>
     update((c) => ({
       ...c,
@@ -999,6 +1080,7 @@ function MainShell({
           isPollingActive={isPollingActive}
           externalSyncing={syncing}
           onSyncRunningChange={updateSyncRunningCount}
+          onApplyRecommendation={applyInsightRecommendation}
           requestedQuickFilter={requestedQuickFilter}
           onRequestedQuickFilterHandled={clearRequestedQuickFilter}
           externalOfferDrawerOpen={offerComparisonOpen}

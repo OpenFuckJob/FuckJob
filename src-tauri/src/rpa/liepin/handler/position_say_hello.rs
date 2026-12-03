@@ -18,7 +18,9 @@ use crate::{
     rpa::{
         common::{record_decision_audit, upload_image_to_file_input, AuditJobRef, RpaJob},
         conversation::SendVerdict,
-        greet::build_greet_resources,
+        greet::{
+            apply_greet_variant, build_greet_resources, pick_greet_variant, variant_display_name,
+        },
         human_input,
         human_pace::GreetPacer,
         liepin::LIEPIN_SITE_URL,
@@ -1270,7 +1272,14 @@ async fn greet_job(
             }
 
             auto_analysis::schedule(
-                &build_job_detail(&job, &config, false, Some(active_query), pre_match.as_ref()),
+                &build_job_detail(
+                    &job,
+                    &config,
+                    false,
+                    Some(active_query),
+                    pre_match.as_ref(),
+                    None,
+                ),
                 AnalysisTrigger::FilterPassed,
                 &config,
             );
@@ -1291,7 +1300,14 @@ async fn greet_job(
                 return Ok(GreetOutcome::Held);
             }
 
-            let resume_sent = match build_greet_resources(&config, &job).await? {
+            let picked_variant = pick_greet_variant(&config.greet_config);
+            let effective_config = match picked_variant.as_ref() {
+                Some(variant) => apply_greet_variant(&config, variant),
+                None => config.clone(),
+            };
+            let greet_variant_name = picked_variant.as_ref().and_then(variant_display_name);
+
+            let resume_sent = match build_greet_resources(&effective_config, &job).await? {
                 // 整轮取消：既不发文本也不发图片，也不记为已沟通
                 SendVerdict::Hold(reason) => {
                     logger::info(format!("猎聘跳过 {}，未发送任何内容：{reason}", job.title))?;
@@ -1328,8 +1344,14 @@ async fn greet_job(
                     resume_sent
                 }
             };
-            let saved =
-                save_job_detail(&job, &config, resume_sent, Some(active_query), pre_match.as_ref());
+            let saved = save_job_detail(
+                &job,
+                &effective_config,
+                resume_sent,
+                Some(active_query),
+                pre_match.as_ref(),
+                greet_variant_name.as_deref(),
+            );
             auto_analysis::schedule(&saved, AnalysisTrigger::GreetSent, &config);
             logger::info(format!("猎聘 {} 初次沟通成功", job.title))?;
             Ok(GreetOutcome::Greeted)
@@ -1917,6 +1939,7 @@ fn build_job_detail(
     resume_sent: bool,
     active_query: Option<&str>,
     pre_match: Option<&JobSemanticMatch>,
+    greet_variant: Option<&str>,
 ) -> JobDetail {
     let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let active = config.active_job_profile.as_ref();
@@ -1933,6 +1956,10 @@ fn build_job_detail(
                 .filter(|q| !q.is_empty())
                 .map(str::to_string)
         });
+    let greet_variant = greet_variant
+        .map(str::trim)
+        .filter(|variant| !variant.is_empty())
+        .map(str::to_string);
     JobDetail {
         resume_delivery_pending: false,
         source_url: Some(job.detail_url.clone()),
@@ -1962,6 +1989,7 @@ fn build_job_detail(
         offer_package: None,
         search_query,
         greet_mode: Some(greet_mode_label(config)),
+        greet_variant,
     }
 }
 
@@ -1971,8 +1999,16 @@ fn save_job_detail(
     resume_sent: bool,
     active_query: Option<&str>,
     pre_match: Option<&JobSemanticMatch>,
+    greet_variant: Option<&str>,
 ) -> JobDetail {
-    let job_detail = build_job_detail(job, config, resume_sent, active_query, pre_match);
+    let job_detail = build_job_detail(
+        job,
+        config,
+        resume_sent,
+        active_query,
+        pre_match,
+        greet_variant,
+    );
 
     if let Err(e) = job_detail_dao::create(job_detail.clone()) {
         let _ = logger::warning(format!("保存猎聘岗位数据失败: {}", e));
@@ -2397,15 +2433,20 @@ mod tests {
             true,
             Some("AI应用工程师"),
             Some(&pre_match),
+            Some("技术深度"),
         );
 
         assert!(detail.is_send_resume);
         assert!(detail.resume_sent_at.is_some());
         assert_eq!(detail.search_query.as_deref(), Some("AI应用工程师"));
         assert_eq!(detail.greet_mode.as_deref(), Some("static"));
+        assert_eq!(detail.greet_variant.as_deref(), Some("技术深度"));
         assert_eq!(detail.recruiter_active_time.as_deref(), Some("2天前在线"));
         assert_eq!(detail.pre_match_score, Some(85));
         assert_eq!(detail.pre_match_reason.as_deref(), Some("Agent 经验匹配"));
+
+        let no_variant = build_job_detail(&job, &default_app_config(), false, None, None, None);
+        assert!(no_variant.greet_variant.is_none());
 
         // 即使 enable_llm=true 且模型已激活，若未就绪（缺 LLM 槽位或提示词）仍应为 static
         let mut llm_cfg = default_app_config();

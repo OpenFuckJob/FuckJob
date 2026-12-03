@@ -19,7 +19,9 @@ use crate::{
         boss::{handler::send_messages, model::GreetJob},
         common::{record_decision_audit, AuditJobRef},
         conversation::SendVerdict,
-        greet::build_greet_resources,
+        greet::{
+            apply_greet_variant, build_greet_resources, pick_greet_variant, variant_display_name,
+        },
         human_input,
         human_pace::GreetPacer,
         run_flow::{
@@ -440,6 +442,7 @@ pub async fn position_say_hello_on_page(
                         &app_runtime_config,
                         Some(active_query.as_str()),
                         pre_match.as_ref(),
+                        None,
                     ),
                     AnalysisTrigger::FilterPassed,
                     &app_runtime_config,
@@ -2025,6 +2028,7 @@ fn build_job_detail(
     config: &AppRuntimeConfig,
     active_query: Option<&str>,
     pre_match: Option<&JobSemanticMatch>,
+    greet_variant: Option<&str>,
 ) -> JobDetail {
     let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let active = config.active_job_profile.as_ref();
@@ -2041,6 +2045,10 @@ fn build_job_detail(
                 .filter(|q| !q.is_empty())
                 .map(str::to_string)
         });
+    let greet_variant = greet_variant
+        .map(str::trim)
+        .filter(|variant| !variant.is_empty())
+        .map(str::to_string);
     JobDetail {
         resume_delivery_pending: false,
         source_url: Some(greet_job.detail_url.clone()),
@@ -2070,6 +2078,7 @@ fn build_job_detail(
         offer_package: None,
         search_query,
         greet_mode: Some(greet_mode_label(config)),
+        greet_variant,
     }
 }
 
@@ -2079,8 +2088,16 @@ fn save_job_detail(
     config: &AppRuntimeConfig,
     active_query: Option<&str>,
     pre_match: Option<&JobSemanticMatch>,
+    greet_variant: Option<&str>,
 ) -> JobDetail {
-    let job_detail = build_job_detail(job_id, greet_job, config, active_query, pre_match);
+    let job_detail = build_job_detail(
+        job_id,
+        greet_job,
+        config,
+        active_query,
+        pre_match,
+        greet_variant,
+    );
 
     if let Err(e) = job_detail_dao::create(job_detail.clone()) {
         let _ = logger::warning(format!("保存岗位数据失败: {}", e));
@@ -2508,6 +2525,7 @@ async fn handle_greet_on_work_tab(
             &config,
             Some(active_query),
             pre_match.as_ref(),
+            None,
         );
         auto_analysis::schedule(&saved, AnalysisTrigger::GreetSent, &config);
         return Ok(true);
@@ -2575,8 +2593,16 @@ async fn handle_send_message_on_chat_page(
     page.wait(".chat-op .btn-send", Duration::from_secs(15))
         .map_err(|error| chat_wait_error(page, error))?;
 
+    // 若启用了打招呼 A/B 变体，本轮按轮询临时套用变体提示词/模板并记录变体归因
+    let picked_variant = pick_greet_variant(&config.greet_config);
+    let effective_config = match picked_variant.as_ref() {
+        Some(variant) => apply_greet_variant(&config, variant),
+        None => config.clone(),
+    };
+    let greet_variant_name = picked_variant.as_ref().and_then(variant_display_name);
+
     // 构建招呼资源：优先 LLM 生成，否则使用默认模板
-    match build_greet_resources(&config, &greet_job).await? {
+    match build_greet_resources(&effective_config, &greet_job).await? {
         // 整轮取消：既不发文本也不发图片，也不记为已沟通——我们并没有联系过对方
         SendVerdict::Hold(reason) => {
             logger::info(format!(
@@ -2608,9 +2634,10 @@ async fn handle_send_message_on_chat_page(
     let saved = save_job_detail(
         &greet_job.platform_job_id,
         &greet_job,
-        &config,
+        &effective_config,
         Some(active_query),
         pre_match.as_ref(),
+        greet_variant_name.as_deref(),
     );
     auto_analysis::schedule(&saved, AnalysisTrigger::GreetSent, &config);
 
@@ -3485,15 +3512,20 @@ mod tests {
             &config,
             Some("Rust 工程师"),
             Some(&pre_match),
+            Some("成果导向"),
         );
         assert_eq!(detail.search_query.as_deref(), Some("Rust 工程师"));
         assert_eq!(detail.greet_mode.as_deref(), Some("static"));
+        assert_eq!(detail.greet_variant.as_deref(), Some("成果导向"));
         assert_eq!(detail.recruiter_active_time.as_deref(), Some("刚刚活跃"));
         assert_eq!(detail.pre_match_score, Some(88));
         assert_eq!(
             detail.pre_match_reason.as_deref(),
             Some("Rust 分布式系统经验高度契合")
         );
+
+        let no_variant = build_job_detail("job-xyz", &job, &config, None, None, None);
+        assert!(no_variant.greet_variant.is_none());
 
         // 即使启用 enable_llm 且配置了模型，只要缺少提示词或未启用 LLM 槽位，仍应归因为 static
         config.llm_config = Some(crate::config::LlmConfig {

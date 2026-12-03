@@ -591,6 +591,7 @@ mod tests {
             profile_snapshot_id: None,
             search_query: None,
             greet_mode: None,
+            greet_variant: None,
             title: title.into(),
             company_name: company_name.into(),
             detail: String::new(),

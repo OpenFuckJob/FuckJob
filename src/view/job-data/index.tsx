@@ -1029,6 +1029,10 @@ export interface JobDataPageProps {
   isPollingActive?: boolean;
   externalSyncing?: boolean;
   onSyncRunningChange?: (delta: 1 | -1) => void;
+  /** 一键执行转化复盘优化建议 */
+  onApplyRecommendation?: (
+    rec: import("../../types/job-detail").OverviewRecommendation,
+  ) => void | Promise<void>;
   /** 外部请求切换快捷筛选（供命令面板跳转触发） */
   requestedQuickFilter?: QuickFilter | null;
   onRequestedQuickFilterHandled?: () => void;
@@ -1060,6 +1064,7 @@ const JobDataPage = ({
   isPollingActive,
   externalSyncing,
   onSyncRunningChange,
+  onApplyRecommendation,
   requestedQuickFilter,
   onRequestedQuickFilterHandled,
 }: JobDataPageProps) => {
@@ -2843,6 +2848,7 @@ const JobDataPage = ({
         <ConversionInsightsDrawer
           open={insightsOpen}
           onClose={handleCloseInsights}
+          onApplyRecommendation={onApplyRecommendation}
         />
       )}
 

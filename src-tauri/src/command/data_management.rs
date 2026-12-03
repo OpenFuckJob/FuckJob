@@ -1081,6 +1081,7 @@ mod tests {
             profile_snapshot_id: None,
             search_query: None,
             greet_mode: None,
+            greet_variant: None,
             title: format!("Rust {id}"),
             company_name: "星辰科技".into(),
             detail: "JD".into(),

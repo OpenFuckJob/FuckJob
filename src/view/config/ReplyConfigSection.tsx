@@ -1,23 +1,30 @@
+import { useCallback, useState } from "react";
 import {
   Alert,
   Button,
   Card,
+  Collapse,
   Empty,
   Form,
   Input,
   Select,
   Space,
   Switch,
+  Tag,
   Typography,
+  message,
 } from "antd";
 import {
   ClockCircleOutlined,
   CommentOutlined,
   DeleteOutlined,
   FontSizeOutlined,
+  PlayCircleOutlined,
   PlusOutlined,
+  ReloadOutlined,
   SolutionOutlined,
 } from "@ant-design/icons";
+import { invoke } from "@tauri-apps/api/core";
 import {
   DEFAULT_AUTO_REPLY_WINDOW_HOURS,
   DEFAULT_MAX_AUTO_REPLIES,
@@ -27,6 +34,9 @@ import {
   type ReplyResource,
   type ReplyTemplate,
 } from "@/types/app-config";
+import type { PromptPreviewResult } from "@/types/audit";
+import { commandErrorMessage, type CommandResult } from "@/types/command";
+import type { JobListItem } from "@/types/job-detail";
 import { AiFeatureGate } from "@/components/AiFeatureGate";
 import { NumberField } from "@/components/NumberField";
 import { RadioCardGroup } from "@/components/RadioCardGroup";
@@ -42,6 +52,51 @@ import {
 } from "./PromptConfigShared";
 
 const { Title, Text } = Typography;
+
+function formatDecisionActionMeta(action?: string | null): {
+  label: string;
+  color: string;
+} {
+  const norm = (action ?? "").trim().toLowerCase();
+  if (norm === "reply_and_send_resume" || norm === "send_resume") {
+    return { label: "回复并附简历", color: "green" };
+  }
+  if (norm === "reply") {
+    return { label: "回复", color: "blue" };
+  }
+  if (
+    norm === "handoff" ||
+    norm === "manual_review" ||
+    norm === "escalate" ||
+    norm === "transfer"
+  ) {
+    return { label: "转人工", color: "orange" };
+  }
+  if (norm === "skip" || norm === "ignore" || norm === "noop") {
+    return { label: "跳过", color: "default" };
+  }
+  return { label: action?.trim() || "回复", color: "default" };
+}
+
+function formatReplyVerdictMeta(verdict: string): {
+  label: string;
+  color: string;
+} {
+  const norm = verdict.trim().toLowerCase();
+  if (norm === "passed" || norm === "accepted" || norm === "ok") {
+    return { label: "通过", color: "green" };
+  }
+  if (norm === "fallback") {
+    return { label: "兜底模板", color: "orange" };
+  }
+  if (norm === "rejected") {
+    return { label: "未通过", color: "gold" };
+  }
+  if (norm === "failed" || norm === "error") {
+    return { label: "失败", color: "red" };
+  }
+  return { label: verdict || "未知", color: "default" };
+}
 
 type ReplyStrategy = "off" | "template" | "llm" | "template_first";
 type ReplyStrategyFlags = Pick<
@@ -105,6 +160,7 @@ const REPLY_TEMPLATE_RESOURCE_TYPE_OPTIONS = [
 
 export interface ReplyConfigSectionProps {
   config: ReplayConfig;
+  activeProfileId?: string;
   resumeContextEnabled: boolean;
   llmActive: boolean;
   llmConfigured: boolean;
@@ -125,6 +181,7 @@ export interface ReplyConfigSectionProps {
 
 export function ReplyConfigSection({
   config,
+  activeProfileId,
   resumeContextEnabled,
   llmActive,
   llmConfigured,
@@ -138,14 +195,88 @@ export function ReplyConfigSection({
   addReplyResource,
   removeReplyResource,
 }: ReplyConfigSectionProps) {
+  const [previewExpanded, setPreviewExpanded] = useState(false);
+  const [jobs, setJobs] = useState<JobListItem[]>([]);
+  const [jobsLoading, setJobsLoading] = useState(false);
+  const [selectedJobId, setSelectedJobId] = useState<string | undefined>(undefined);
+  const [sampleHrMessage, setSampleHrMessage] = useState("");
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewResult, setPreviewResult] = useState<PromptPreviewResult | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [messageApi, contextHolder] = message.useMessage();
+
   const replayStrategy = replyStrategyOf(config);
   const usesLlmReply =
     replayStrategy === "llm" || replayStrategy === "template_first";
   const usesTemplateReply =
     replayStrategy === "template" || replayStrategy === "template_first";
 
+  const loadJobs = useCallback(async () => {
+    setJobsLoading(true);
+    try {
+      const result = await invoke<CommandResult<JobListItem[]>>(
+        "job_list_with_status",
+      );
+      if (!result.success || !Array.isArray(result.data)) {
+        messageApi.error(commandErrorMessage(result.error, "加载岗位列表失败"));
+        return;
+      }
+      setJobs(result.data);
+      setSelectedJobId((prev) =>
+        prev && result.data?.some((j) => j.id === prev)
+          ? prev
+          : result.data?.[0]?.id,
+      );
+    } catch (error: unknown) {
+      messageApi.error(
+        error instanceof Error ? error.message : "加载岗位列表失败",
+      );
+    } finally {
+      setJobsLoading(false);
+    }
+  }, [messageApi]);
+
+  const handleTogglePreview = (keys: string | string[]) => {
+    const list = Array.isArray(keys) ? keys : [keys];
+    const open = list.includes("reply-preview");
+    setPreviewExpanded(open);
+    if (open && jobs.length === 0) {
+      void loadJobs();
+    }
+  };
+
+  const handleRunPreview = async () => {
+    const hrMessage = sampleHrMessage.trim();
+    if (!selectedJobId || !hrMessage) return;
+    setPreviewLoading(true);
+    setPreviewError(null);
+    try {
+      const result = await invoke<CommandResult<PromptPreviewResult>>(
+        "preview_reply_prompt",
+        {
+          jobId: selectedJobId,
+          hrMessage,
+          promptOverride: config.reply_prompt?.trim() || null,
+          profileId: activeProfileId ?? null,
+        },
+      );
+      if (!result.success || !result.data) {
+        setPreviewError(commandErrorMessage(result.error, "试跑回复决策失败"));
+        return;
+      }
+      setPreviewResult(result.data);
+    } catch (error: unknown) {
+      setPreviewError(
+        error instanceof Error ? error.message : "试跑回复决策失败",
+      );
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
+
   return (
     <Space orientation="vertical" size="large" className="w-full">
+      {contextHolder}
       <Title
         level={4}
         className="text-slate-900! m-0! flex items-center gap-2"
@@ -475,6 +606,133 @@ export function ReplyConfigSection({
           )}
         </div>
       )}
+
+      <div className="rounded-2xl border border-slate-200/80 bg-white/85 overflow-hidden">
+        <Collapse
+          bordered={false}
+          className="!bg-transparent"
+          activeKey={previewExpanded ? ["reply-preview"] : []}
+          onChange={handleTogglePreview}
+          items={[
+            {
+              key: "reply-preview",
+              label: (
+                <Text className="text-slate-900 font-bold">试跑预览</Text>
+              ),
+              children: (
+                <Space orientation="vertical" size={12} className="w-full">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Select
+                      showSearch
+                      optionFilterProp="label"
+                      aria-label="选择回复试跑岗位"
+                      placeholder="选择已收录岗位"
+                      loading={jobsLoading}
+                      value={selectedJobId}
+                      onChange={setSelectedJobId}
+                      style={{ minWidth: 260, flex: 1 }}
+                      options={jobs.map((job) => ({
+                        value: job.id,
+                        label: [job.title, job.company_name, job.salary]
+                          .filter(Boolean)
+                          .join(" · "),
+                      }))}
+                    />
+                    <Button
+                      icon={<ReloadOutlined />}
+                      loading={jobsLoading}
+                      aria-label="刷新回复试跑岗位"
+                      onClick={() => void loadJobs()}
+                    />
+                  </div>
+
+                  <Input.TextArea
+                    rows={3}
+                    aria-label="模拟 HR 消息"
+                    placeholder="输入 HR 发来的消息，例如：您好，方便发一份最新简历吗？"
+                    value={sampleHrMessage}
+                    onChange={(event) => setSampleHrMessage(event.target.value)}
+                  />
+
+                  <div className="flex justify-end">
+                    <Button
+                      type="primary"
+                      icon={<PlayCircleOutlined />}
+                      loading={previewLoading}
+                      disabled={
+                        !selectedJobId || !sampleHrMessage.trim() || !llmActive
+                      }
+                      title={
+                        !llmActive
+                          ? "请先启用 AI 模型"
+                          : "只读试跑，不实际发送消息或简历"
+                      }
+                      onClick={() => void handleRunPreview()}
+                    >
+                      试跑回复决策
+                    </Button>
+                  </div>
+
+                  {previewError && (
+                    <Alert type="error" showIcon title={previewError} />
+                  )}
+
+                  {previewResult && (
+                    <div className="rounded-xl border border-[var(--of-border)] bg-[var(--of-surface-subtle)] p-4 space-y-2.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        {previewResult.decision_action && (
+                          <Tag
+                            color={
+                              formatDecisionActionMeta(
+                                previewResult.decision_action,
+                              ).color
+                            }
+                            style={{ margin: 0 }}
+                          >
+                            {
+                              formatDecisionActionMeta(
+                                previewResult.decision_action,
+                              ).label
+                            }
+                          </Tag>
+                        )}
+                        <Tag
+                          color={
+                            formatReplyVerdictMeta(previewResult.verdict).color
+                          }
+                          style={{ margin: 0 }}
+                        >
+                          {formatReplyVerdictMeta(previewResult.verdict).label}
+                        </Tag>
+                        <Text type="secondary" className="text-xs tabular-nums">
+                          {previewResult.latency_ms} ms
+                        </Text>
+                        {previewResult.trace_id && (
+                          <Text type="secondary" className="text-xs font-mono">
+                            轨迹 · {previewResult.trace_id}
+                          </Text>
+                        )}
+                      </div>
+
+                      {previewResult.output?.trim() && (
+                        <div className="rounded-lg border border-[var(--of-border)] bg-[var(--of-surface)] p-3 text-sm leading-6 whitespace-pre-wrap">
+                          {previewResult.output}
+                        </div>
+                      )}
+
+                      {previewResult.reason?.trim() && (
+                        <Text type="secondary" className="text-xs block">
+                          原因 · {previewResult.reason.trim()}
+                        </Text>
+                      )}
+                    </div>
+                  )}
+                </Space>
+              ),
+            },
+          ]}
+        />
+      </div>
     </Space>
   );
 }

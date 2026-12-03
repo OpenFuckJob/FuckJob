@@ -1588,6 +1588,7 @@ fn build_record(
         pre_match_reason: pre_match.map(|m| m.reason.clone()),
         search_query,
         greet_mode: Some("direct".to_string()),
+        greet_variant: None,
         created_at: now.clone(),
         resume_sent_at: None,
         updated_at: now,

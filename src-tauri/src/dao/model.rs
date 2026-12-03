@@ -198,6 +198,10 @@ pub struct JobDetail {
     #[serde(default)]
     pub greet_mode: Option<String>,
 
+    /// 建联使用的打招呼 A/B 变体名称（未使用变体时为空）
+    #[serde(default)]
+    pub greet_variant: Option<String>,
+
     /// 岗位标题
     pub title: String,
 
@@ -572,6 +576,7 @@ mod tests {
 
         assert!(detail.search_query.is_none());
         assert!(detail.greet_mode.is_none());
+        assert!(detail.greet_variant.is_none());
         assert!(detail.recruiter_active_time.is_none());
         assert!(detail.pre_match_score.is_none());
         assert!(detail.pre_match_reason.is_none());

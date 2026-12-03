@@ -1,14 +1,19 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Drawer, Empty, Segmented, Skeleton } from "antd";
-import { BulbOutlined } from "@ant-design/icons";
+import { Button, Drawer, Empty, Segmented, Skeleton } from "antd";
+import { BulbOutlined, CheckOutlined, ThunderboltOutlined } from "@ant-design/icons";
 import { invoke } from "@tauri-apps/api/core";
 import type { CommandResult } from "../../types/command";
 import { commandErrorMessage } from "../../types/command";
-import type { JobSearchOverview, OverviewAttribution } from "../../types/job-detail";
+import type {
+  JobSearchOverview,
+  OverviewAttribution,
+  OverviewRecommendation,
+} from "../../types/job-detail";
 
 export interface ConversionInsightsDrawerProps {
   open: boolean;
   onClose: () => void;
+  onApplyRecommendation?: (rec: OverviewRecommendation) => void | Promise<void>;
 }
 
 type RangeDays = 7 | 30 | 0;
@@ -50,15 +55,83 @@ function clampBarWidth(rate: number): number {
   return Math.min(100, Math.max(2, rate));
 }
 
+function clampBarHeight(value: number, maxValue: number): number {
+  if (!Number.isFinite(value) || value <= 0 || !Number.isFinite(maxValue) || maxValue <= 0) {
+    return 0;
+  }
+  return Math.min(100, Math.max(8, Math.round((value / maxValue) * 100)));
+}
+
+function resolveRecommendationActionLabel(rec: OverviewRecommendation): string {
+  if (rec.action_label?.trim()) return rec.action_label.trim();
+  switch (rec.kind) {
+    case "promote_variant":
+      return "应用该变体";
+    case "pause_query":
+      return "移除搜索词";
+    case "lower_threshold":
+      return "下调初筛阈值";
+    case "raise_threshold":
+      return "提高初筛阈值";
+    default:
+      return "前往调整";
+  }
+}
+
+function AttributionBarRow({ row }: { row: OverviewAttribution }) {
+  const interviewRate = row.interview_rate ?? 0;
+  const interviewJobs = row.interview_jobs ?? 0;
+  const communicatedJobs = row.communicated_jobs ?? row.total_jobs;
+
+  return (
+    <div className="insights-bar-row">
+      <div className="insights-bar-top">
+        <span className="insights-bar-label" title={row.label}>
+          {row.label}
+        </span>
+        <span className="insights-bar-counts">
+          已回 {row.replied_jobs} / 已建联 {communicatedJobs}
+          {interviewJobs > 0 ? ` · 约面 ${interviewJobs}` : ""}
+        </span>
+      </div>
+      <div className="insights-bar-metrics">
+        <div className="insights-bar-line">
+          <span className="insights-bar-metric-name">回复率</span>
+          <div className="insights-bar-track">
+            <div
+              className="insights-bar-fill is-reply"
+              style={{ width: `${clampBarWidth(row.reply_rate)}%` }}
+            />
+          </div>
+          <span className="insights-bar-pct">{formatPercent(row.reply_rate)}</span>
+        </div>
+        <div className="insights-bar-line">
+          <span className="insights-bar-metric-name">约面率</span>
+          <div className="insights-bar-track">
+            <div
+              className="insights-bar-fill is-interview"
+              style={{ width: `${clampBarWidth(interviewRate)}%` }}
+            />
+          </div>
+          <span className="insights-bar-pct">{formatPercent(interviewRate)}</span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export default function ConversionInsightsDrawer({
   open,
   onClose,
+  onApplyRecommendation,
 }: ConversionInsightsDrawerProps) {
   const [days, setDays] = useState<RangeDays>(30);
   const [breakdown, setBreakdown] = useState<BreakdownKey>("profile");
   const [overview, setOverview] = useState<JobSearchOverview | null>(null);
   const [loading, setLoading] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
+  const [appliedRecIds, setAppliedRecIds] = useState<Record<string, boolean>>({});
+  const [applyingRecId, setApplyingRecId] = useState<string | null>(null);
 
   const loadOverview = useCallback(async (targetDays: RangeDays) => {
     setLoading(true);
@@ -103,6 +176,41 @@ export default function ConversionInsightsDrawer({
     }
   }, [breakdown, overview]);
 
+  const dailyActivity = useMemo(() => overview?.daily_activity ?? [], [overview]);
+  const maxDailyValue = useMemo(
+    () =>
+      dailyActivity.reduce(
+        (max, item) => Math.max(max, item.communicated || item.jobs, item.replies),
+        0,
+      ),
+    [dailyActivity],
+  );
+  const dailyTotals = useMemo(
+    () =>
+      dailyActivity.reduce(
+        (acc, item) => ({
+          greets: acc.greets + (item.communicated || item.jobs),
+          replies: acc.replies + item.replies,
+        }),
+        { greets: 0, replies: 0 },
+      ),
+    [dailyActivity],
+  );
+
+  const greetVariantRows = overview?.greet_variant_attribution ?? [];
+  const recommendations = overview?.recommendations ?? [];
+
+  const handleApplyRecommendation = async (rec: OverviewRecommendation) => {
+    if (!onApplyRecommendation) return;
+    setApplyingRecId(rec.id);
+    try {
+      await onApplyRecommendation(rec);
+      setAppliedRecIds((prev) => ({ ...prev, [rec.id]: true }));
+    } finally {
+      setApplyingRecId(null);
+    }
+  };
+
   const showPeriodDelta = days !== 0 && overview !== null;
   const replyDelta = showPeriodDelta
     ? formatRateDelta(overview.metrics.reply_rate, overview.previous_metrics.reply_rate)
@@ -117,7 +225,7 @@ export default function ConversionInsightsDrawer({
   return (
     <Drawer
       title="转化复盘"
-      size={560}
+      size={600}
       open={open}
       onClose={onClose}
       extra={
@@ -191,11 +299,135 @@ export default function ConversionInsightsDrawer({
               </div>
             </div>
 
+            {/* AI analysis coverage KPI strip */}
+            <div className="insights-analysis-strip">
+              <div className="insights-analysis-item">
+                <span className="insights-kpi-label">已分析岗位</span>
+                <span className="insights-analysis-value">
+                  {overview.metrics.analyzed_jobs ?? 0}
+                </span>
+              </div>
+              <div className="insights-analysis-item">
+                <span className="insights-kpi-label">高匹配岗位</span>
+                <span className="insights-analysis-value">
+                  {overview.metrics.high_match_jobs}
+                  <span className="insights-analysis-meta">
+                    {" "}
+                    · ≥ {overview.high_match_score} 分
+                  </span>
+                </span>
+              </div>
+            </div>
+
             {/* 1-line insight callout */}
             {overview.insight_summary?.trim() && (
               <div className="insights-callout">
                 <BulbOutlined className="insights-callout-icon" />
                 <span className="insights-callout-text">{overview.insight_summary.trim()}</span>
+              </div>
+            )}
+
+            {/* Actionable recommendations */}
+            {recommendations.length > 0 && (
+              <div className="insights-section">
+                <div className="insights-section-head">
+                  <span className="insights-section-title">
+                    优化建议 · {recommendations.length}
+                  </span>
+                </div>
+                <div className="insights-rec-list">
+                  {recommendations.map((rec) => {
+                    const isApplied = Boolean(appliedRecIds[rec.id]);
+                    return (
+                      <div className="insights-rec-card" key={rec.id}>
+                        <div className="insights-rec-main">
+                          <div className="insights-rec-title">{rec.title}</div>
+                          {rec.detail?.trim() && (
+                            <div className="insights-rec-detail">{rec.detail.trim()}</div>
+                          )}
+                        </div>
+                        {onApplyRecommendation && (
+                          <Button
+                            size="small"
+                            type={isApplied ? "default" : "primary"}
+                            ghost={!isApplied}
+                            disabled={isApplied}
+                            loading={applyingRecId === rec.id}
+                            icon={isApplied ? <CheckOutlined /> : <ThunderboltOutlined />}
+                            onClick={() => void handleApplyRecommendation(rec)}
+                          >
+                            {isApplied ? "已应用" : resolveRecommendationActionLabel(rec)}
+                          </Button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Daily greets vs replies trend chart */}
+            {dailyActivity.length > 0 && (
+              <div className="insights-section">
+                <div className="insights-section-head">
+                  <span className="insights-section-title">
+                    每日趋势 · {dailyActivity.length} 天
+                  </span>
+                  <div className="insights-trend-legend">
+                    <span className="insights-legend-item">
+                      <span className="insights-legend-dot is-greet" />
+                      建联 {dailyTotals.greets}
+                    </span>
+                    <span className="insights-legend-item">
+                      <span className="insights-legend-dot is-reply" />
+                      回复 {dailyTotals.replies}
+                    </span>
+                  </div>
+                </div>
+                <div className="insights-trend-strip" role="list" aria-label="每日建联与回复趋势">
+                  {dailyActivity.map((day) => {
+                    const greets = day.communicated || day.jobs;
+                    const greetPct = clampBarHeight(greets, maxDailyValue);
+                    const replyPct = clampBarHeight(day.replies, maxDailyValue);
+                    const shortDate = day.date.length >= 10 ? day.date.slice(5) : day.date;
+                    return (
+                      <div
+                        key={day.date}
+                        role="listitem"
+                        className="insights-trend-col"
+                        title={`${day.date} · 建联 ${greets} · 回复 ${day.replies}`}
+                      >
+                        <div className="insights-trend-bars">
+                          <div
+                            className="insights-trend-bar is-greet"
+                            style={{ height: `${greetPct}%` }}
+                          />
+                          <div
+                            className="insights-trend-bar is-reply"
+                            style={{ height: `${replyPct}%` }}
+                          />
+                        </div>
+                        <span className="insights-trend-date">{shortDate}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Greet A/B variant attribution */}
+            {greetVariantRows.length > 0 && (
+              <div className="insights-section">
+                <div className="insights-section-head">
+                  <span className="insights-section-title">
+                    开场白变体对比 · {greetVariantRows.length}
+                  </span>
+                </div>
+                <div className="insights-bar-list">
+                  {greetVariantRows.map((row) => (
+                    <AttributionBarRow key={row.label} row={row} />
+                  ))}
+                </div>
               </div>
             )}
 
@@ -219,50 +451,9 @@ export default function ConversionInsightsDrawer({
               />
             ) : (
               <div className="insights-bar-list">
-                {rows.map((row) => {
-                  const interviewRate = row.interview_rate ?? 0;
-                  const interviewJobs = row.interview_jobs ?? 0;
-                  const communicatedJobs = row.communicated_jobs ?? row.total_jobs;
-                  return (
-                    <div className="insights-bar-row" key={row.label}>
-                      <div className="insights-bar-top">
-                        <span className="insights-bar-label" title={row.label}>
-                          {row.label}
-                        </span>
-                        <span className="insights-bar-counts">
-                          已回 {row.replied_jobs} / 已建联 {communicatedJobs}
-                          {interviewJobs > 0 ? ` · 约面 ${interviewJobs}` : ""}
-                        </span>
-                      </div>
-                      <div className="insights-bar-metrics">
-                        <div className="insights-bar-line">
-                          <span className="insights-bar-metric-name">回复率</span>
-                          <div className="insights-bar-track">
-                            <div
-                              className="insights-bar-fill is-reply"
-                              style={{ width: `${clampBarWidth(row.reply_rate)}%` }}
-                            />
-                          </div>
-                          <span className="insights-bar-pct">
-                            {formatPercent(row.reply_rate)}
-                          </span>
-                        </div>
-                        <div className="insights-bar-line">
-                          <span className="insights-bar-metric-name">约面率</span>
-                          <div className="insights-bar-track">
-                            <div
-                              className="insights-bar-fill is-interview"
-                              style={{ width: `${clampBarWidth(interviewRate)}%` }}
-                            />
-                          </div>
-                          <span className="insights-bar-pct">
-                            {formatPercent(interviewRate)}
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })}
+                {rows.map((row) => (
+                  <AttributionBarRow key={row.label} row={row} />
+                ))}
               </div>
             )}
           </>

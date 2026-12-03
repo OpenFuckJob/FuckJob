@@ -15,7 +15,13 @@ import {
   type LlmProviderPreset,
   type RegexRule,
 } from "@/types/app-config";
-import type { DecisionAuditRecord, LlmUsageSummary } from "@/types/audit";
+import type {
+  AgentTrace,
+  DecisionAuditRecord,
+  LlmUsageSummary,
+  PromptPreviewResult,
+  ResumeBootstrapSuggestion,
+} from "@/types/audit";
 import type { CommandResult } from "@/types/command";
 import type {
   ExportManifest,
@@ -102,6 +108,7 @@ export interface FakeBackendState {
   manualReviews: ManualReviewRecord[];
   llmUsage: LlmUsageSummary;
   decisionAudits: DecisionAuditRecord[];
+  agentTraces: AgentTrace[];
   processedJobIds: string[];
   credentials: Record<string, LlmCredentialStatus>;
   availableModelsByProvider: Partial<Record<LlmProviderPreset, string[]>>;
@@ -143,6 +150,7 @@ export interface FakeBackendInit {
   manualReviews?: ManualReviewRecord[];
   llmUsage?: LlmUsageSummary;
   decisionAudits?: DecisionAuditRecord[];
+  agentTraces?: AgentTrace[];
   processedJobIds?: string[];
   credentials?: Record<string, LlmCredentialStatus>;
   availableModelsByProvider?: Partial<Record<LlmProviderPreset, string[]>>;
@@ -391,6 +399,7 @@ export class FakeTauriBackend {
       manualReviews: clone(init.manualReviews ?? []),
       llmUsage: clone(init.llmUsage ?? createEmptyLlmUsage()),
       decisionAudits: clone(init.decisionAudits ?? []),
+      agentTraces: clone(init.agentTraces ?? []),
       processedJobIds: clone(init.processedJobIds ?? []),
       credentials: clone(init.credentials ?? { primary: { configured: false, source: "none" } }),
       availableModelsByProvider: clone(init.availableModelsByProvider ?? {}),
@@ -1445,6 +1454,133 @@ export class FakeTauriBackend {
         this.state.decisionAudits = [];
         return ok(null);
 
+      case "list_agent_traces": {
+        const limit =
+          typeof args.limit === "number" && args.limit >= 0 ? args.limit : 80;
+        return ok(clone(this.state.agentTraces.slice(0, limit)));
+      }
+
+      case "clear_agent_traces":
+        this.state.agentTraces = [];
+        return ok(null);
+
+      case "bootstrap_profile_from_resume": {
+        const resumeContent = String(args.resumeContent ?? "").trim();
+        if (!resumeContent) {
+          return err("简历内容不能为空", "validation");
+        }
+        const suggestion: ResumeBootstrapSuggestion = {
+          suggested_profile_name: "高级 Rust / 后端开发",
+          target_queries: ["Rust 后端工程师", "服务端架构师"],
+          include_keywords: ["Rust", "分布式", "高并发"],
+          exclude_keywords: ["外包", "驻场"],
+          min_salary_k: 30,
+          semantic_filter_intent: "优先核心自研技术团队，关注高并发后端与系统架构岗位",
+          greeting_template:
+            "您好，我有多年 Rust 与高并发后端架构经验，看到贵司岗位方向很匹配，方便沟通下具体团队需求吗？",
+          summary: "已基于简历提炼出 2 个岗位词、3 个核心加分词与默认开场白",
+        };
+        return ok(suggestion);
+      }
+
+      case "preview_greet_prompt": {
+        const jobId = String(args.jobId ?? "");
+        const job = this.state.jobs.find((item) => item.id === jobId);
+        if (!job) {
+          return err(`岗位不存在: ${jobId}`, "validation");
+        }
+        const traceId = `trace-greet-${this.state.agentTraces.length + 1}`;
+        const output = `您好，看到贵司「${job.title}」岗位，我的项目经验与岗位要求十分匹配，期待进一步沟通！`;
+        const prompt = String(args.promptOverride ?? "默认打招呼提示词");
+        this.state.agentTraces.unshift({
+          id: traceId,
+          task_name: "打招呼决策",
+          started_at: new Date().toISOString(),
+          duration_ms: 128,
+          rounds: [
+            {
+              round: 1,
+              prompt,
+              raw: output,
+              model: this.state.config.llm_config?.model ?? "deepseek-chat",
+              usage: {
+                prompt_tokens: 320,
+                completion_tokens: 48,
+                total_tokens: 368,
+                estimated: false,
+              },
+              duration_ms: 128,
+              verdict: { kind: "passed" },
+            },
+          ],
+          stop: "first_try",
+          error: null,
+        });
+        const preview: PromptPreviewResult = {
+          output,
+          verdict: "accepted",
+          trace_id: traceId,
+          decision_action: "send",
+          reason: null,
+          latency_ms: 128,
+        };
+        return ok(preview);
+      }
+
+      case "preview_reply_prompt": {
+        const jobId = String(args.jobId ?? "");
+        const hrMessage = String(args.hrMessage ?? "").trim();
+        const job = this.state.jobs.find((item) => item.id === jobId);
+        if (!job) {
+          return err(`岗位不存在: ${jobId}`, "validation");
+        }
+        if (!hrMessage) {
+          return err("模拟 HR 消息不能为空", "validation");
+        }
+        const traceId = `trace-reply-${this.state.agentTraces.length + 1}`;
+        const wantsResume = /简历/.test(hrMessage);
+        const decisionAction = wantsResume ? "reply_and_send_resume" : "reply";
+        const output = wantsResume
+          ? `您好，已附上我的最新简历，期待与您沟通「${job.title}」的岗位详情。`
+          : `您好，我对「${job.title}」很有兴趣，目前可正常安排沟通时间。`;
+        const reason = wantsResume
+          ? "对方明确索要简历且岗位匹配度高"
+          : "正常沟通推进，无需人工介入";
+        this.state.agentTraces.unshift({
+          id: traceId,
+          task_name: "自动回复决策",
+          started_at: new Date().toISOString(),
+          duration_ms: 164,
+          rounds: [
+            {
+              round: 1,
+              prompt: String(args.promptOverride ?? "默认自动回复提示词"),
+              raw: JSON.stringify({ action: decisionAction, reply: output, reason }),
+              model: this.state.config.llm_config?.model ?? "deepseek-chat",
+              usage: {
+                prompt_tokens: 410,
+                completion_tokens: 72,
+                total_tokens: 482,
+                estimated: false,
+              },
+              duration_ms: 164,
+              verdict: { kind: "passed" },
+            },
+          ],
+          stop: "first_try",
+          error: null,
+        });
+        const preview: PromptPreviewResult = {
+          output,
+          verdict: "accepted",
+          trace_id: traceId,
+          decision_action: decisionAction,
+          reason,
+          latency_ms: 164,
+        };
+        return ok(preview);
+      }
+
       case "unskip_processed_job": {
         const jobId = String(args.jobId ?? "");
         const auditId = args.auditId as string | null | undefined;
@@ -1711,7 +1847,9 @@ export class FakeTauriBackend {
       platform_attribution: platformAttribution,
       query_attribution: [],
       greet_mode_attribution: [],
+      greet_variant_attribution: [],
       salary_band_attribution: [],
+      recommendations: [],
       insight_summary: null,
       high_match_score: highMatchScore,
     };

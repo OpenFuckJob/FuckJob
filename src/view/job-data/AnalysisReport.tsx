@@ -34,7 +34,6 @@ import type { JobDetail } from "../../types/job-detail";
 import { AiFeatureGate } from "@/components/AiFeatureGate";
 import { copyTextToClipboard } from "@/lib/clipboard";
 import { exportTextFile } from "@/lib/export-file";
-import { isSafeExternalUrl, openExternalUrl } from "@/lib/external-link";
 
 const scoreColor = (s: number): string => {
   if (s >= 80) return "#52c41a";
@@ -419,16 +418,6 @@ const AnalysisReport = ({
     }
   }, [activeTab, analysis, handleCopyText, job, prepPack]);
 
-  const handleOpenExternalLink = useCallback(
-    async (url: string) => {
-      const ok = await openExternalUrl(url);
-      if (!ok) {
-        messageApi.warning("无法打开外部链接");
-      }
-    },
-    [messageApi],
-  );
-
   const handleExportPrepPack = useCallback(async () => {
     if (!prepPack) return;
     try {
@@ -530,10 +519,7 @@ const AnalysisReport = ({
               key: "overview",
               label: "分析概览",
               children: hasReport && analysis ? (
-                <OverviewTab
-                  a={analysis}
-                  onOpenExternalLink={handleOpenExternalLink}
-                />
+                <OverviewTab a={analysis} />
               ) : (
                 <div style={{ textAlign: "center", padding: "96px 0" }}>
                   <Empty description="暂未进行分析，点击右上角按钮开始" />
@@ -591,13 +577,7 @@ const AnalysisReport = ({
 /** 报告里所有条目列表共用的行距，逐条读起来不至于挤在一起 */
 const bulletListStyle = { margin: 0, paddingLeft: 20, lineHeight: 1.9 } as const;
 
-const OverviewTab = ({
-  a,
-  onOpenExternalLink,
-}: {
-  a: InterviewJobAnalysis;
-  onOpenExternalLink: (url: string) => Promise<void>;
-}) => (
+const OverviewTab = ({ a }: { a: InterviewJobAnalysis }) => (
   <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
     <Card size="small">
       <Row gutter={20} align="middle" wrap={false}>
@@ -641,48 +621,6 @@ const OverviewTab = ({
         <ul style={bulletListStyle}>
           {a.questions_to_ask_interviewer.map((q, i) => <li key={i}>{q}</li>)}
         </ul>
-      </Card>
-    )}
-
-    {(a.search_summary || a.search_sources.length > 0) && (
-      <Card size="small" title={<Typography.Text strong>联网搜索资料</Typography.Text>}>
-        {a.search_summary && (
-          <div style={{ whiteSpace: "pre-wrap", lineHeight: 1.8 }}>
-            {a.search_summary}
-          </div>
-        )}
-        {a.search_sources.length > 0 && (
-          <ul style={{ margin: "12px 0 0", paddingLeft: 20 }}>
-            {a.search_sources.map((source, i) => {
-              const safeUrl =
-                source.url && isSafeExternalUrl(source.url) ? source.url.trim() : null;
-              return (
-                <li key={`${source.url}-${i}`}>
-                  {safeUrl ? (
-                    <a
-                      href={safeUrl}
-                      rel="noopener noreferrer"
-                      onClick={(e) => {
-                        e.preventDefault();
-                        void onOpenExternalLink(safeUrl);
-                      }}
-                    >
-                      {source.title || safeUrl}
-                    </a>
-                  ) : (
-                    <span>{source.title || source.url || source.snippet}</span>
-                  )}
-                  {source.snippet && (
-                    <Typography.Text type="secondary">
-                      {" "}
-                      {source.snippet}
-                    </Typography.Text>
-                  )}
-                </li>
-              );
-            })}
-          </ul>
-        )}
       </Card>
     )}
 

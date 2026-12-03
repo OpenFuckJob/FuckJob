@@ -69,6 +69,11 @@ export interface JobDetail {
   recruiter_active_time?: string | null;
   pre_match_score?: number | null;
   pre_match_reason?: string | null;
+  search_query?: string | null;
+  greet_mode?: string | null;
+  greet_variant?: string | null;
+  profile_snapshot_id?: string | null;
+  source_task_id?: string | null;
 }
 
 export interface CrossPlatformSibling {
@@ -211,6 +216,17 @@ export interface OverviewAttribution {
   interview_rate: number;
 }
 
+export type OverviewAttributionRow = OverviewAttribution;
+
+export interface OverviewRecommendation {
+  id: string;
+  kind: string;
+  title: string;
+  detail: string;
+  action_label?: string | null;
+  action_payload?: string | null;
+}
+
 export interface OverviewConversation {
   job_id: string;
   company_name: string;
@@ -233,7 +249,9 @@ export interface JobSearchOverview {
   platform_attribution: OverviewAttribution[];
   query_attribution: OverviewAttribution[];
   greet_mode_attribution: OverviewAttribution[];
+  greet_variant_attribution?: OverviewAttributionRow[];
   salary_band_attribution: OverviewAttribution[];
+  recommendations?: OverviewRecommendation[];
   insight_summary: string | null;
   high_match_score: number;
 }
