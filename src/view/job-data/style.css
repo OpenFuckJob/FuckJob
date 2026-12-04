@@ -795,14 +795,14 @@
   min-height: 0;
 }
 
-.inspector-tabs .ant-tabs-content-holder {
+.inspector-tabs > .ant-tabs-content-holder {
   flex: 1 1 0;
   min-height: 0;
   overflow-y: auto;
 }
 
-.inspector-tabs .ant-tabs-content,
-.inspector-tabs .ant-tabs-tabpane-active {
+.inspector-tabs > .ant-tabs-content-holder > .ant-tabs-content,
+.inspector-tabs > .ant-tabs-content-holder > .ant-tabs-content > .ant-tabs-tabpane-active {
   height: 100%;
 }
 
