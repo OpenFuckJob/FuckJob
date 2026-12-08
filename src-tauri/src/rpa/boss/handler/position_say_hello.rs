@@ -43,7 +43,29 @@ use urlencoding::encode;
 static BOSS_ROTATION_CURSOR: Lazy<Mutex<HashMap<String, usize>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
-fn build_search_pairs(job_filter_config: &JobFilterConfig) -> Vec<(String, Option<i64>)> {
+/// 投递对的来源：搜索结果页或平台推荐位（geekGetJob?tag=5）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PairSource {
+    Search,
+    Recommend,
+}
+
+/// 一个投递对 = 搜索条件（关键词 × 城市）+ 来源；推荐位对 query/city 恒为空
+#[derive(Debug, PartialEq)]
+struct SearchPair {
+    query: String,
+    city: Option<i64>,
+    source: PairSource,
+}
+
+/// BOSS 推荐位页面；页面自身会以 geekGetJob?tag=5 拉取推荐卡片流
+const BOSS_RECOMMEND_URL: &str = "https://www.zhipin.com/web/geek/recommend";
+/// 推荐位接口路径片段（listen_url 子串匹配用）
+const RECOMMEND_LIST_API: &str = "geekGetJob";
+/// 写入 JobDetail.source_kind 的来源维度值
+const SOURCE_KIND_RECOMMEND: &str = "recommend";
+
+fn build_search_pairs(job_filter_config: &JobFilterConfig) -> Vec<SearchPair> {
     let queries = job_filter_config.effective_queries();
     let cities = job_filter_config.effective_cities();
     let queries = if queries.is_empty() {
@@ -59,7 +81,11 @@ fn build_search_pairs(job_filter_config: &JobFilterConfig) -> Vec<(String, Optio
     let mut pairs = Vec::with_capacity(queries.len() * cities.len());
     for query in &queries {
         for &city in &cities {
-            pairs.push((query.clone(), city));
+            pairs.push(SearchPair {
+                query: query.clone(),
+                city,
+                source: PairSource::Search,
+            });
         }
     }
     pairs
@@ -123,6 +149,12 @@ pub async fn position_say_hello_on_page(
     let mut search_pairs = build_search_pairs(&app_runtime_config.job_filter_config);
     let rotation_start = take_boss_rotation_start(&app_runtime_config, search_pairs.len());
     search_pairs.rotate_left(rotation_start);
+    // 推荐位对追加在末尾：不参与搜索轮转；加载失败时只跳过自身（continue 'pairs）
+    search_pairs.push(SearchPair {
+        query: String::new(),
+        city: None,
+        source: PairSource::Recommend,
+    });
 
     // 加载本地已处理的岗位ID，用于去重
     let mut processed_job_ids: HashSet<String> = job_detail_dao::list()
@@ -142,7 +174,7 @@ pub async fn position_say_hello_on_page(
     let mut consecutive_greet_failures = 0u32;
     let mut final_stop_reason = StopReason::EmptyList;
 
-    'pairs: for (pair_idx, (active_query, active_city)) in search_pairs.iter().enumerate() {
+    'pairs: for (pair_idx, pair) in search_pairs.iter().enumerate() {
         if is_job_task_stop_requested() {
             final_stop_reason = StopReason::UserStopped;
             break 'pairs;
@@ -154,19 +186,42 @@ pub async fn position_say_hello_on_page(
             break 'pairs;
         }
 
-        let search_url = build_job_search_url_for(
-            &app_runtime_config.job_filter_config,
-            active_query,
-            *active_city,
-        );
+        let (search_url, list_api, wait_selector, source_kind, pair_active_query) =
+            match pair.source {
+                PairSource::Search => (
+                    build_job_search_url_for(
+                        &app_runtime_config.job_filter_config,
+                        &pair.query,
+                        pair.city,
+                    ),
+                    "wapi/zpgeek/search/joblist.json",
+                    ".rec-job-list",
+                    None,
+                    Some(pair.query.as_str()),
+                ),
+                PairSource::Recommend => (
+                    BOSS_RECOMMEND_URL.to_string(),
+                    RECOMMEND_LIST_API,
+                    // ponytail: 推荐页卡片容器未经真机核实，候选并集兜底；首轮真机若空容器按日志修正
+                    ".rec-job-list, .job-list-box, .card-area",
+                    Some(SOURCE_KIND_RECOMMEND),
+                    None,
+                ),
+            };
         if search_pairs.len() > 1 {
-            let city_label = active_city
+            let city_label = pair
+                .city
                 .and_then(crate::utils::site::get_name_by_code)
                 .unwrap_or_else(|| "不限".to_string());
-            let query_label = if active_query.trim().is_empty() {
-                "不限"
-            } else {
-                active_query.as_str()
+            let query_label = match pair.source {
+                PairSource::Recommend => "推荐位",
+                PairSource::Search => {
+                    if pair.query.trim().is_empty() {
+                        "不限"
+                    } else {
+                        pair.query.as_str()
+                    }
+                }
             };
             logger::info(format!(
                 "BOSS 切换搜索条件（{}/{}）：关键词「{}」· 城市「{}」",
@@ -178,14 +233,23 @@ pub async fn position_say_hello_on_page(
         }
 
         // 在导航之前开始监听，捕获首次加载触发的 joblist 请求
-        let joblist_listener = page.listen_url("wapi/zpgeek/search/joblist.json")?;
+        let joblist_listener = page.listen_url(list_api)?;
 
+        let mut list_loaded = true;
         for attempt in 1..=JOB_LIST_LOAD_ATTEMPTS {
             browser::navigate_with_retry(page, &search_url, 2)?;
-            if page.wait(".rec-job-list", JOB_LIST_WAIT_TIMEOUT).is_ok() {
+            if page.wait(wait_selector, JOB_LIST_WAIT_TIMEOUT).is_ok() {
                 break;
             }
             if attempt == JOB_LIST_LOAD_ATTEMPTS {
+                if pair.source == PairSource::Recommend {
+                    // 推荐位是附加来源：加载失败不熔断整轮，记日志后跳过继续搜索对
+                    logger::warning(format!(
+                        "推荐位加载失败（{JOB_LIST_LOAD_ATTEMPTS} 次重载后仍无卡片容器），跳过该来源"
+                    ))?;
+                    list_loaded = false;
+                    break;
+                }
                 // 直接把 CDP 超时抛给用户没有任何可操作性，这里补齐当前页面上下文再给中文提示
                 let current_url = page.url().unwrap_or_else(|_| "未知 URL".to_string());
                 let page_text = page_text_snippet(page);
@@ -199,6 +263,9 @@ pub async fn position_say_hello_on_page(
                 "岗位列表加载超时，正在重载（第 {attempt}/{} 次）",
                 JOB_LIST_LOAD_ATTEMPTS
             ))?;
+        }
+        if !list_loaded {
+            continue 'pairs;
         }
 
         // 消费首次导航触发的 joblist 响应，初始化 seen_job_ids 并检测风控状态码
@@ -444,9 +511,10 @@ pub async fn position_say_hello_on_page(
                         &greet_job.platform_job_id,
                         &greet_job,
                         &app_runtime_config,
-                        Some(active_query.as_str()),
+                        pair_active_query,
                         pre_match.as_ref(),
                         None,
+                        source_kind,
                     ),
                     AnalysisTrigger::FilterPassed,
                     &app_runtime_config,
@@ -455,8 +523,9 @@ pub async fn position_say_hello_on_page(
                     connection,
                     greet_job.clone(),
                     app_runtime_config.clone(),
-                    active_query.as_str(),
+                    pair.query.as_str(),
                     pre_match,
+                    source_kind,
                 )
                 .await
                 {
@@ -540,8 +609,8 @@ pub async fn position_say_hello_on_page(
                 break 'outer StopReason::ReachedBottom;
             }
 
-            // 设置监听 → 滚动 → 等待 joblist API 响应，检测是否有新岗位
-            let joblist_listener = page.listen_url("wapi/zpgeek/search/joblist.json")?;
+            // 设置监听 → 滚动 → 等待当前来源列表 API 响应，检测是否有新岗位
+            let joblist_listener = page.listen_url(list_api)?;
             let scroll_probe = scroll_bottom_probe(page)?;
 
             match joblist_listener.wait(Duration::from_secs(10)) {
@@ -1901,6 +1970,8 @@ fn parse_joblist_response_str(body_str: &str) -> JobListResponse {
 
     let job_ids = root
         .pointer("/zpData/jobList")
+        // geekGetJob（推荐位）返回 cardList 而非 jobList，两者结构一致
+        .or_else(|| root.pointer("/zpData/cardList"))
         .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
@@ -2044,21 +2115,25 @@ fn build_job_detail(
     active_query: Option<&str>,
     pre_match: Option<&JobSemanticMatch>,
     greet_variant: Option<&str>,
+    source_kind: Option<&str>,
 ) -> JobDetail {
     let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let active = config.active_job_profile.as_ref();
     let search_query = active_query
         .map(str::trim)
-        .filter(|q| !q.is_empty())
+        .filter(|query| !query.is_empty())
         .map(str::to_string)
+        // 推荐位岗位没有搜索词：来源维度由 source_kind 承载，不让主搜索词回填污染归因
         .or_else(|| {
-            config
+            if source_kind.is_some() {
+                return None;
+            }
+            let primary = config
                 .job_filter_config
                 .query
-                .as_deref()
-                .map(str::trim)
-                .filter(|q| !q.is_empty())
-                .map(str::to_string)
+                .as_deref()?
+                .trim();
+            (!primary.is_empty()).then(|| primary.to_string())
         });
     let greet_variant = greet_variant
         .map(str::trim)
@@ -2095,6 +2170,7 @@ fn build_job_detail(
         search_query,
         greet_mode: Some(greet_mode_label(config)),
         greet_variant,
+        source_kind: source_kind.map(str::to_string),
     }
 }
 
@@ -2105,6 +2181,7 @@ fn save_job_detail(
     active_query: Option<&str>,
     pre_match: Option<&JobSemanticMatch>,
     greet_variant: Option<&str>,
+    source_kind: Option<&str>,
 ) -> JobDetail {
     let job_detail = build_job_detail(
         job_id,
@@ -2113,6 +2190,7 @@ fn save_job_detail(
         active_query,
         pre_match,
         greet_variant,
+        source_kind,
     );
 
     if let Err(e) = job_detail_dao::create(job_detail.clone()) {
@@ -2326,6 +2404,7 @@ async fn handle_greet(
     config: AppRuntimeConfig,
     active_query: &str,
     pre_match: Option<JobSemanticMatch>,
+    source_kind: Option<&str>,
 ) -> Result<bool, anyhow::Error> {
     // 工作标签直接打开已知岗位详情，避免重新定位列表中的分页卡片；ScopedTab 保证异常退出不泄漏标签。
     let mut work_tab = browser::ScopedTab::new(browser::new_stealth_tab(browser_page)?);
@@ -2350,6 +2429,7 @@ async fn handle_greet(
                 config,
                 active_query,
                 pre_match,
+                source_kind,
             )
             .await
         }
@@ -2373,6 +2453,7 @@ async fn handle_greet_on_work_tab(
     config: AppRuntimeConfig,
     active_query: &str,
     pre_match: Option<JobSemanticMatch>,
+    source_kind: Option<&str>,
 ) -> Result<bool, anyhow::Error> {
     // 1. 在工作标签的岗位详情页中等待并匹配沟通按钮
     let mut current_job_ready = false;
@@ -2443,6 +2524,7 @@ async fn handle_greet_on_work_tab(
                 config,
                 active_query,
                 pre_match,
+                source_kind,
             )
             .await;
         }
@@ -2542,6 +2624,7 @@ async fn handle_greet_on_work_tab(
             Some(active_query),
             pre_match.as_ref(),
             None,
+            source_kind,
         );
         auto_analysis::schedule(&saved, AnalysisTrigger::GreetSent, &config);
         return Ok(true);
@@ -2579,8 +2662,15 @@ async fn handle_greet_on_work_tab(
         if let Some(guard_err) = detect_boss_guard_url_on_page(page, "沟通页") {
             Err(guard_err)
         } else {
-            handle_send_message_on_chat_page(page, greet_job, config, active_query, pre_match)
-                .await
+            handle_send_message_on_chat_page(
+                page,
+                greet_job,
+                config,
+                active_query,
+                pre_match,
+                source_kind,
+            )
+            .await
         }
     };
     if let Err(ref err) = chat_result {
@@ -2597,6 +2687,7 @@ async fn handle_send_message_on_chat_page(
     config: AppRuntimeConfig,
     active_query: &str,
     pre_match: Option<JobSemanticMatch>,
+    source_kind: Option<&str>,
 ) -> Result<bool, anyhow::Error> {
     if is_job_task_stop_requested() {
         logger::info("求职任务已结束")?;
@@ -2659,6 +2750,7 @@ async fn handle_send_message_on_chat_page(
         Some(active_query),
         pre_match.as_ref(),
         greet_variant_name.as_deref(),
+        source_kind,
     );
     auto_analysis::schedule(&saved, AnalysisTrigger::GreetSent, &config);
 
@@ -3425,6 +3517,17 @@ mod tests {
         assert_eq!(ok_resp.job_ids, vec!["j1".to_string()]);
         assert!(ok_resp.has_more);
 
+        // 推荐位 geekGetJob 返回 cardList 而非 jobList
+        let rec_resp = parse_joblist_response_str(
+            r#"{"code":0,"message":"Success","zpData":{"hasMore":false,"cardList":[{"encryptJobId":"rec-1"},{"encryptJobId":"rec-2"}]}}"#,
+        );
+        assert!(rec_resp.risk_error().is_none());
+        assert_eq!(
+            rec_resp.job_ids,
+            vec!["rec-1".to_string(), "rec-2".to_string()]
+        );
+        assert!(!rec_resp.has_more);
+
         let risk_resp = parse_joblist_response_str(
             r#"{"code":37,"message":"您的访问行为异常","zpData":{}}"#,
         );
@@ -3474,10 +3577,26 @@ mod tests {
         assert_eq!(
             pairs,
             vec![
-                ("Rust".to_string(), Some(101010100)),
-                ("Rust".to_string(), Some(101280600)),
-                ("Go".to_string(), Some(101010100)),
-                ("Go".to_string(), Some(101280600)),
+                SearchPair {
+                    query: "Rust".to_string(),
+                    city: Some(101010100),
+                    source: PairSource::Search,
+                },
+                SearchPair {
+                    query: "Rust".to_string(),
+                    city: Some(101280600),
+                    source: PairSource::Search,
+                },
+                SearchPair {
+                    query: "Go".to_string(),
+                    city: Some(101010100),
+                    source: PairSource::Search,
+                },
+                SearchPair {
+                    query: "Go".to_string(),
+                    city: Some(101280600),
+                    source: PairSource::Search,
+                },
             ]
         );
 
@@ -3487,8 +3606,16 @@ mod tests {
         assert_eq!(
             city_only_pairs,
             vec![
-                (String::new(), Some(101010100)),
-                (String::new(), Some(101280600)),
+                SearchPair {
+                    query: String::new(),
+                    city: Some(101010100),
+                    source: PairSource::Search,
+                },
+                SearchPair {
+                    query: String::new(),
+                    city: Some(101280600),
+                    source: PairSource::Search,
+                },
             ]
         );
 
@@ -3534,6 +3661,7 @@ mod tests {
             Some("Rust 工程师"),
             Some(&pre_match),
             Some("成果导向"),
+            None,
         );
         assert_eq!(detail.search_query.as_deref(), Some("Rust 工程师"));
         assert_eq!(detail.greet_mode.as_deref(), Some("static"));
@@ -3545,8 +3673,14 @@ mod tests {
             Some("Rust 分布式系统经验高度契合")
         );
 
-        let no_variant = build_job_detail("job-xyz", &job, &config, None, None, None);
+        let no_variant = build_job_detail("job-xyz", &job, &config, None, None, None, None);
         assert!(no_variant.greet_variant.is_none());
+
+        // 推荐位岗位：无搜索词时不得用主搜索词回填，来源由 source_kind 承载
+        let recommend =
+            build_job_detail("job-rec", &job, &config, None, None, None, Some("recommend"));
+        assert_eq!(recommend.source_kind.as_deref(), Some("recommend"));
+        assert!(recommend.search_query.is_none());
 
         // 即使启用 enable_llm 且配置了模型，只要缺少提示词或未启用 LLM 槽位，仍应归因为 static
         config.llm_config = Some(crate::config::LlmConfig {

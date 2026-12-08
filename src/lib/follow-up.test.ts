@@ -117,6 +117,27 @@ describe("FOLLOW_UP_STYLES & buildLocalFollowUpDraft", () => {
     }
     expect(buildLocalFollowUpDraft("confirm_interview", job)).toContain("2026-12-06 14:30 一面");
   });
+
+  it("differentiates hr_read silence drafts from unread silence drafts", () => {
+    const unreadJob = { company_name: "极光云", title: "Rust 系统架构师", hr_read: false };
+    const readJob = { company_name: "极光云", title: "Rust 系统架构师", hr_read: true };
+
+    const unreadPing = buildLocalFollowUpDraft("gentle_ping", unreadJob);
+    const readPing = buildLocalFollowUpDraft("gentle_ping", readJob);
+    expect(readPing).toContain("已查看");
+    expect(readPing).not.toEqual(unreadPing);
+
+    const unreadHighlight = buildLocalFollowUpDraft("highlight", unreadJob);
+    const readHighlight = buildLocalFollowUpDraft("highlight", readJob);
+    expect(readHighlight).toContain("已查看");
+    expect(readHighlight).not.toEqual(unreadHighlight);
+
+    const readBackendFallback = buildBackendFallbackDraft("gentle_ping", readJob);
+    expect(resolveFollowUpDraftPayload(readBackendFallback, "gentle_ping", readJob)).toEqual({
+      text: readBackendFallback,
+      source: "template",
+    });
+  });
 });
 
 describe("resolveFollowUpDraftPayload", () => {

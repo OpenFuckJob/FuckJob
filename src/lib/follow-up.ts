@@ -6,10 +6,14 @@ export type FollowUpStyle =
   | "confirm_interview"
   | "polite_decline";
 
+export type FollowUpDraftJob = Pick<JobDetail, "company_name" | "title" | "interview_at"> & {
+  hr_read?: boolean;
+};
+
 export interface FollowUpStyleOption {
   key: FollowUpStyle;
   label: string;
-  buildDraft: (job: Pick<JobDetail, "company_name" | "title" | "interview_at">) => string;
+  buildDraft: (job: FollowUpDraftJob) => string;
 }
 
 const HOUR_MS = 3_600_000;
@@ -118,13 +122,17 @@ export const FOLLOW_UP_STYLES: ReadonlyArray<FollowUpStyleOption> = [
     key: "highlight",
     label: "补充亮点",
     buildDraft: (job) =>
-      `您好，此前投递了${safeCompany(job)}的「${safeTitle(job)}」岗位。补充一点我与该岗位高度契合的项目经验：此前主导过核心业务模块落地并有明确可量化产出，能较快上手团队工作。如方便，欢迎随时查看简历或进一步沟通。`,
+      job.hr_read
+        ? `您好，看到您此前已查看关于${safeCompany(job)}「${safeTitle(job)}」岗位的消息。补充一点我与该岗位高度契合的项目经验：此前主导过核心业务模块落地并有明确可量化产出，能较快上手团队工作。如方便，随时可以发您更具体的项目细节参考。`
+        : `您好，此前投递了${safeCompany(job)}的「${safeTitle(job)}」岗位。补充一点我与该岗位高度契合的项目经验：此前主导过核心业务模块落地并有明确可量化产出，能较快上手团队工作。如方便，欢迎随时查看简历或进一步沟通。`,
   },
   {
     key: "gentle_ping",
     label: "礼貌跟进",
     buildDraft: (job) =>
-      `您好，打扰一下。此前投递了${safeCompany(job)}的「${safeTitle(job)}」岗位，很认可贵司的业务方向。想礼貌跟进一下目前的简历筛选进度，如需要补充作品集或项目细节，我可以随时发给您。`,
+      job.hr_read
+        ? `您好，看到您已查看此前关于${safeCompany(job)}「${safeTitle(job)}」岗位的消息。不知目前是否还需要补充作品集或项目细节？我很认可贵司的业务方向，如有需要随时发您参考。`
+        : `您好，打扰一下。此前投递了${safeCompany(job)}的「${safeTitle(job)}」岗位，很认可贵司的业务方向。想礼貌跟进一下目前的简历筛选进度，如需要补充作品集或项目细节，我可以随时发给您。`,
   },
   {
     key: "confirm_interview",
@@ -146,7 +154,7 @@ export const FOLLOW_UP_STYLES: ReadonlyArray<FollowUpStyleOption> = [
 
 export function buildLocalFollowUpDraft(
   style: FollowUpStyle,
-  job: Pick<JobDetail, "company_name" | "title" | "interview_at">,
+  job: FollowUpDraftJob,
 ): string {
   const found = FOLLOW_UP_STYLES.find((item) => item.key === style) ?? FOLLOW_UP_STYLES[0];
   return found.buildDraft(job);
@@ -171,12 +179,15 @@ export type DraftFollowUpPayload =
  */
 export function buildBackendFallbackDraft(
   style: FollowUpStyle,
-  job: Pick<JobDetail, "company_name" | "title" | "interview_at">,
+  job: FollowUpDraftJob,
 ): string {
   const company = safeCompany(job);
   const title = safeTitle(job);
   switch (style) {
     case "highlight":
+      if (job.hr_read) {
+        return `您好，看到您已查看此前关于 ${company} ${title} 岗位的消息，补充一点我与该岗位最契合的实战经验：过往在核心业务落地与系统交付上有明确产出，能够较快上手推进工作。如您方便，随时可以发一份针对该岗位的项目重点供您参考。`;
+      }
       return `您好，再次沟通 ${company} 的 ${title} 岗位。结合 JD 的核心要求，我过往在相关业务落地与核心系统交付上积累了较多实战经验，能够较快上手推进工作。如您方便，随时可以补充一份贴合该岗位的项目重点供您参考。`;
     case "confirm_interview": {
       const interviewAt = job.interview_at?.trim();
@@ -188,6 +199,9 @@ export function buildBackendFallbackDraft(
     case "polite_decline":
       return `您好，非常感谢您对我的认可以及就 ${company} ${title} 岗位进行的沟通。综合目前的职业规划与时间安排，本次暂不继续推进该岗位，抱歉占用您的时间，祝您早日找到合适人选。`;
     default:
+      if (job.hr_read) {
+        return `您好，看到您此前已查看关于 ${company} ${title} 岗位的消息。不知目前是否还需要补充简历细节或项目案例？我对该方向很感兴趣，如有需要随时发您参考。`;
+      }
       return `您好，此前投递并沟通了 ${company} 的 ${title} 岗位，想礼貌确认一下目前的招聘进度。我对该方向很感兴趣，如果近期方便的话期待与您进一步交流。`;
   }
 }
@@ -204,7 +218,7 @@ function normalizeDraftText(text: string): string {
 export function resolveFollowUpDraftPayload(
   payload: DraftFollowUpPayload | null | undefined,
   style: FollowUpStyle,
-  job: Pick<JobDetail, "company_name" | "title" | "interview_at">,
+  job: FollowUpDraftJob,
 ): { text: string; source: FollowUpDraftSource } {
   if (payload && typeof payload === "object") {
     const text = (payload.text ?? payload.draft ?? payload.message ?? "").trim();

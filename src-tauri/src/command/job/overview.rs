@@ -1110,6 +1110,9 @@ pub(super) fn build_job_search_overview_from_with_audit(
         &current.signals,
         &current.effective_stages,
         |job| {
+            if job.source_kind.as_deref() == Some("recommend") {
+                return "推荐位".to_string();
+            }
             job.search_query
                 .as_deref()
                 .map(str::trim)
@@ -1372,6 +1375,7 @@ mod tests {
 
     fn job(id: &str) -> JobDetail {
         JobDetail {
+            source_kind: None,
             resume_delivery_pending: false,
             source_url: None,
             id: id.into(),

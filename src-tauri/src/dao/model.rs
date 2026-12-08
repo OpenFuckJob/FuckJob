@@ -194,6 +194,10 @@ pub struct JobDetail {
     #[serde(default)]
     pub search_query: Option<String>,
 
+    /// 岗位采集来源维度（`recommend` = BOSS 推荐位；空 = 搜索来源或历史数据）。
+    #[serde(default)]
+    pub source_kind: Option<String>,
+
     /// 建联打招呼模式（例如 llm / template / direct）
     #[serde(default)]
     pub greet_mode: Option<String>,

@@ -528,6 +528,7 @@ mod tests {
 
     fn job(id: &str, title: &str, company: &str, updated_at: &str) -> JobDetail {
         JobDetail {
+            source_kind: None,
             resume_delivery_pending: false,
             source_url: None,
             id: id.into(),

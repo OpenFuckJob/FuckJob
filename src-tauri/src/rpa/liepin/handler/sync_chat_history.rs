@@ -316,6 +316,7 @@ fn build_backfill_liepin_job(
     }
     let created_at = synced_job_created_at(entry.last_message_at);
     Some(JobDetail {
+        source_kind: None,
         resume_delivery_pending: false,
         source_url: None,
         id: job_id,
@@ -569,6 +570,7 @@ fn build_liepin_sync_signal(
         platform_status_tag: tag,
         interview_invited: invited,
         rejected_by_platform: rejected,
+        hr_read: false,
         updated_at: String::new(),
     }
 }
@@ -829,6 +831,7 @@ mod tests {
 
     fn liepin_job(id: &str, company: &str, title: &str) -> JobDetail {
         JobDetail {
+            source_kind: None,
             resume_delivery_pending: false,
             source_url: None,
             id: id.into(),

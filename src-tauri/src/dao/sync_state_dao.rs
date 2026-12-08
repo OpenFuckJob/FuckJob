@@ -50,6 +50,9 @@ pub struct SyncedJobSignal {
     pub last_message_at: Option<i64>,
     #[serde(default)]
     pub last_message_received: Option<bool>,
+    /// geek 发出最后一条消息且对方已读（BOSS `lastMessageInfo.status == 2`）：HR 已查看未回复。
+    #[serde(default)]
+    pub hr_read: bool,
     #[serde(default)]
     pub platform_status_tag: Option<String>,
     #[serde(default)]
@@ -482,6 +485,7 @@ pub(crate) fn signal_semantically_eq(a: &SyncedJobSignal, b: &SyncedJobSignal) -
         && a.last_message_preview == b.last_message_preview
         && a.last_message_at == b.last_message_at
         && a.last_message_received == b.last_message_received
+        && a.hr_read == b.hr_read
         && a.platform_status_tag == b.platform_status_tag
         && a.interview_invited == b.interview_invited
         && a.rejected_by_platform == b.rejected_by_platform
@@ -791,6 +795,12 @@ pub(crate) fn merge_signal(
                 .last_message_received
                 .or(incoming.last_message_received)
         },
+        // hr_read 跟随最新一条消息：geek 再发一条后对方重新未读，不能累积
+        hr_read: if incoming_is_newer {
+            incoming.hr_read
+        } else {
+            existing.hr_read
+        },
         platform_status_tag: if incoming_is_newer {
             incoming
                 .platform_status_tag
@@ -828,6 +838,7 @@ mod tests {
             platform_status_tag: None,
             interview_invited: false,
             rejected_by_platform: false,
+            hr_read: false,
             updated_at: "t1".into(),
         };
         let next = SyncedJobSignal {
@@ -840,6 +851,7 @@ mod tests {
             platform_status_tag: Some("约面试".into()),
             interview_invited: true,
             rejected_by_platform: false,
+            hr_read: false,
             updated_at: "t2".into(),
         };
 
@@ -854,6 +866,37 @@ mod tests {
     }
 
     #[test]
+    fn merge_signal_hr_read_follows_latest_message() {
+        let read = SyncedJobSignal {
+            job_id: "job-1".into(),
+            platform: "boss".into(),
+            last_message_at: Some(1_000),
+            last_message_received: Some(false),
+            hr_read: true,
+            updated_at: "t1".into(),
+            ..Default::default()
+        };
+        let new_outgoing = SyncedJobSignal {
+            job_id: "job-1".into(),
+            platform: "boss".into(),
+            last_message_at: Some(2_000),
+            last_message_received: Some(false),
+            hr_read: false,
+            updated_at: "t2".into(),
+            ..Default::default()
+        };
+        // 更新的 geek 消息未读 → 已读状态回退
+        assert!(!merge_signal(&read, new_outgoing).hr_read);
+        // 旧列表（无时间戳）不得覆盖已读事实
+        let stale_dom = SyncedJobSignal {
+            job_id: "job-1".into(),
+            platform: "boss".into(),
+            ..Default::default()
+        };
+        assert!(merge_signal(&read, stale_dom).hr_read);
+    }
+
+    #[test]
     fn signal_semantically_eq_ignores_updated_at() {
         let a = SyncedJobSignal {
             job_id: "job-1".into(),
@@ -865,6 +908,7 @@ mod tests {
             platform_status_tag: Some("1 条未读".into()),
             interview_invited: false,
             rejected_by_platform: false,
+            hr_read: false,
             updated_at: "2026-11-28 10:00:00".into(),
         };
         let mut b = a.clone();
@@ -887,6 +931,7 @@ mod tests {
             platform_status_tag: Some("收到约面".into()),
             interview_invited: true,
             rejected_by_platform: false,
+            hr_read: false,
             updated_at: "t1".into(),
         };
         let dom_zero = SyncedJobSignal {
@@ -899,6 +944,7 @@ mod tests {
             platform_status_tag: Some("沟通中".into()),
             interview_invited: false,
             rejected_by_platform: false,
+            hr_read: false,
             updated_at: "t2".into(),
         };
 
@@ -920,6 +966,7 @@ mod tests {
             platform_status_tag: Some("3 条未读".into()),
             interview_invited: false,
             rejected_by_platform: false,
+            hr_read: false,
             updated_at: "t3".into(),
         };
         let merged_higher = merge_signal(&dated, dom_higher);

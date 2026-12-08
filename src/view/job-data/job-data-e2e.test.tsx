@@ -168,6 +168,7 @@ describe("CF-10 & CF-19: Kanban, Sorting, Table, Countdown, Windowing, A11y & Of
         pipeline_stage: "applied",
         pre_match_score: 95,
         latest_message_at: now - 52 * HOUR,
+        hr_read: true,
       }),
       makeJob({
         id: "boss:r",
@@ -250,8 +251,10 @@ describe("CF-10 & CF-19: Kanban, Sorting, Table, Countdown, Windowing, A11y & Of
     fireEvent.mouseDown(sortSelect);
     selectAntdOptionByText("沉默最久");
     await waitFor(() =>
-      expect(getAppliedTitles()).toEqual(["已投低匹配长沉默", "已投高匹配短沉默"]),
+      expect(getAppliedTitles()).toEqual(["已投高匹配短沉默", "已投低匹配长沉默"]),
     );
+    // 已查看未回优先于纯沉默时长：HR 已读的短沉默岗位排前，卡片带「已查看」徽章
+    expect(screen.getByText("已查看")).toBeInTheDocument();
   });
 
   it("T1-CF10-02: toggles 沉默待跟进 pill and renders 沉默 3 天 badge in Table view", async () => {

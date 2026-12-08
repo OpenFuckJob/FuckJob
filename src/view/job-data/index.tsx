@@ -584,6 +584,10 @@ function groupByLane(
       });
     } else if (sortMode === "silent_longest") {
       lane.jobs.sort((a, b) => {
+        // 已查看未回优先：HR 看过没回比单纯沉默更值得跟进
+        const readA = a.hr_read ? 1 : 0;
+        const readB = b.hr_read ? 1 : 0;
+        if (readB !== readA) return readB - readA;
         const silentA = getSilentHours(a, nowMs) ?? -1;
         const silentB = getSilentHours(b, nowMs) ?? -1;
         if (silentB !== silentA) return silentB - silentA;
@@ -829,6 +833,11 @@ const JobKanbanCard = memo(function JobKanbanCard({
         ))}
         {job.communication_status === "interview_invited" && (
           <span className="job-card-invite">收到约面</span>
+        )}
+        {job.hr_read && silentHours !== null && (
+          <span className="job-card-chip" title="HR 已查看最后一条消息但未回复">
+            已查看
+          </span>
         )}
         {showSilentChip && (
           <span className="job-card-silent">{formatSilentDuration(silentHours)}</span>

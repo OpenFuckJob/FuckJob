@@ -84,6 +84,7 @@ pub(crate) struct BossListEntry {
     pub last_message: Option<String>,
     pub last_message_at: i64,
     pub last_message_received: Option<bool>,
+    pub hr_read: bool,
     pub status_tag: Option<String>,
     pub resume_sent: bool,
     pub rejected: bool,
@@ -386,6 +387,11 @@ pub(crate) fn parse_boss_friend_list_with_meta(
             }
         };
 
+        // lastMessageInfo.status：0=系统提示 / 1=送达 / 2=对方已读；
+        // geek 发出且已读 = HR 看过没回，沉默跟进的最强信号。
+        let msg_status = last_msg_info.map(|info| read_i64_flat(info, &["status"]));
+        let hr_read = last_message_received == Some(false) && msg_status == Some(2);
+
         let raw_status = read_str_flat(obj, &["statusText", "relationStatusDesc", "friendStatusDesc"]);
         let preview_text = last_message.as_deref().unwrap_or("");
         let replied = unread_count > 0 || last_message_received == Some(true);
@@ -442,6 +448,7 @@ pub(crate) fn parse_boss_friend_list_with_meta(
             last_message,
             last_message_at,
             last_message_received,
+            hr_read,
             status_tag,
             resume_sent,
             rejected,
@@ -732,6 +739,7 @@ fn dom_cards_to_fallback_entries(cards: Vec<DomBossCard>) -> Vec<BossListEntry> 
                 last_message: preview_opt,
                 last_message_at: 0,
                 last_message_received: (card.unread_count > 0).then_some(true),
+                hr_read: false,
                 status_tag,
                 resume_sent,
                 rejected,
@@ -782,6 +790,7 @@ pub(super) fn live_job_context(job_id: &str, body: &str) -> Option<JobDetail> {
     }
     let snapshot = parse_job_snapshot(body);
     Some(JobDetail {
+        source_kind: None,
         resume_delivery_pending: false,
         source_url: None,
         id: job_id.into(),
@@ -1000,6 +1009,7 @@ fn apply_boss_list_entry(
 
     let created_at = synced_job_created_at(entry.last_message_at);
     let created = JobDetail {
+        source_kind: None,
         resume_delivery_pending: false,
         source_url: None,
         id: job_id.clone(),
@@ -1412,6 +1422,7 @@ pub async fn sync_chat_history_on_page(
                 last_message_preview: entry.last_message,
                 last_message_at: (entry.last_message_at > 0).then_some(entry.last_message_at),
                 last_message_received: entry.last_message_received,
+                hr_read: entry.hr_read,
                 platform_status_tag: entry.status_tag,
                 interview_invited: entry.interview_invited,
                 rejected_by_platform: entry.rejected,
@@ -1709,7 +1720,8 @@ mod tests {
                             "showText": "您好，我对岗位很感兴趣",
                             "fromId": 10001,
                             "toId": 88002,
-                            "msgTime": 1732691000000
+                            "msgTime": 1732691000000,
+                            "status": 2
                         }
                     }
                 ]
@@ -1747,11 +1759,13 @@ mod tests {
         assert_eq!(entries[0].last_message.as_deref(), Some("方便发一份最新简历吗？"));
         assert_eq!(entries[0].last_message_at, 1_732_695_500_000);
         assert_eq!(entries[0].last_message_received, Some(true));
+        assert!(!entries[0].hr_read);
 
         // Entry 1 has only securityId & HR title ("HRBP"): neither may be promoted to job_id / title
         assert_eq!(entries[1].job_id, None);
         assert_eq!(entries[1].title, None);
         assert_eq!(entries[1].last_message_received, Some(false));
+        assert!(entries[1].hr_read);
     }
 
     #[test]
@@ -1801,6 +1815,7 @@ mod tests {
     #[test]
     fn strict_boss_job_matching_never_falls_through_when_job_id_is_present() {
         let existing = JobDetail {
+            source_kind: None,
             resume_delivery_pending: false,
             source_url: None,
             id: "boss-job-A".into(),
@@ -1846,6 +1861,7 @@ mod tests {
             last_message: Some("你好".into()),
             last_message_at: 1_000,
             last_message_received: Some(true),
+            hr_read: false,
             status_tag: None,
             resume_sent: false,
             rejected: false,

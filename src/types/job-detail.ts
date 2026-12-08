@@ -72,6 +72,7 @@ export interface JobDetail {
   pre_match_score?: number | null;
   pre_match_reason?: string | null;
   search_query?: string | null;
+  source_kind?: string | null;
   greet_mode?: string | null;
   greet_variant?: string | null;
   profile_snapshot_id?: string | null;
@@ -111,6 +112,8 @@ export interface JobListItem extends JobDetail {
   latest_message?: string | null;
   latest_message_at?: number | null;
   latest_message_received?: boolean | null;
+  /** HR 已查看最后一条消息但未回复（BOSS lastMessageInfo.status == 2） */
+  hr_read?: boolean;
   canonical_company?: string;
   cross_platform_siblings?: CrossPlatformSibling[];
   company_reply_stats?: CompanyReplyStats | null;

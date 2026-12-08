@@ -1406,6 +1406,7 @@ mod tests {
 
     fn job(id: &str) -> JobDetail {
         JobDetail {
+            source_kind: None,
             resume_delivery_pending: false,
             source_url: None,
             id: id.into(),
@@ -2095,6 +2096,7 @@ mod tests {
                 platform_status_tag: Some("收到约面".to_string()),
                 interview_invited: true,
                 rejected_by_platform: false,
+                hr_read: false,
                 updated_at: "2026-12-03 12:00:00".to_string(),
             },
         );

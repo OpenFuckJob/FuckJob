@@ -1582,6 +1582,7 @@ mod tests {
     #[test]
     fn job_analysis_prompt_passes_through_template_syntax_in_jd_and_resume_safely() {
         let job = crate::dao::model::JobDetail {
+            source_kind: None,
             resume_delivery_pending: false,
             source_url: None,
             id: "boss-vue-1".into(),
@@ -1637,6 +1638,7 @@ mod tests {
     #[test]
     fn job_analysis_parses_json_wrapped_in_prose_and_markdown_fences_with_defaults() {
         let job = crate::dao::model::JobDetail {
+            source_kind: None,
             resume_delivery_pending: false,
             source_url: None,
             id: "boss-1".into(),
@@ -1707,6 +1709,7 @@ mod tests {
     #[test]
     fn interview_prep_prompt_passes_through_template_syntax_in_jd_and_round_notes_safely() {
         let job = crate::dao::model::JobDetail {
+            source_kind: None,
             resume_delivery_pending: false,
             source_url: None,
             id: "boss-prep-1".into(),
@@ -1771,6 +1774,7 @@ mod tests {
     #[test]
     fn interview_prep_parses_json_wrapped_in_think_prose_and_fences_with_defaults() {
         let job = crate::dao::model::JobDetail {
+            source_kind: None,
             resume_delivery_pending: false,
             source_url: None,
             id: "boss-prep-2".into(),
