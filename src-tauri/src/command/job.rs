@@ -115,6 +115,8 @@ pub struct JobListItem {
     pub latest_message: Option<String>,
     pub latest_message_at: Option<i64>,
     pub latest_message_received: Option<bool>,
+    /// HR 已查看 geek 发出的最后一条消息但未回复（BOSS lastMessageInfo.status == 2）
+    pub hr_read: bool,
     /// 标准化后的法定实体公司名（用于跨平台聚合关联）
     pub canonical_company: String,
     /// 同法定实体公司在列表中的其他岗位
@@ -935,6 +937,7 @@ fn build_job_list_items_with_signals(
                 latest_message,
                 latest_message_at,
                 latest_message_received,
+                hr_read: signal.is_some_and(|s| s.hr_read),
                 canonical_company,
                 cross_platform_siblings: Vec::new(),
                 company_reply_stats: None,
@@ -1062,6 +1065,7 @@ mod communication_status_tests {
 
     fn job(id: &str) -> JobDetail {
         JobDetail {
+            source_kind: None,
             resume_delivery_pending: false,
             source_url: None,
             id: id.into(),
@@ -1167,6 +1171,7 @@ mod communication_status_tests {
             platform_status_tag: Some("约面试".into()),
             interview_invited: true,
             rejected_by_platform: false,
+            hr_read: false,
             updated_at: "now".into(),
         };
         let mut signals = std::collections::HashMap::new();
@@ -1362,6 +1367,38 @@ mod communication_status_tests {
 
         let unknown = super::render_followup_fallback(&record, "unknown_style");
         assert_eq!(unknown, ping);
+
+        let read_highlight =
+            super::render_followup_fallback_for_read_state(&record, "highlight", true);
+        assert!(read_highlight.contains("已查看"));
+        assert!(read_highlight.contains("星辰科技"));
+        assert_ne!(read_highlight, highlight);
+
+        let read_ping =
+            super::render_followup_fallback_for_read_state(&record, "gentle_ping", true);
+        assert!(read_ping.contains("已查看"));
+        assert_ne!(read_ping, ping);
+
+        let hr_read_signal = crate::dao::sync_state_dao::SyncedJobSignal {
+            job_id: "draft-1".into(),
+            platform: "boss".into(),
+            unread_count: 0,
+            last_message_preview: Some("您好，附上我的简历".into()),
+            last_message_at: Some(1_000),
+            last_message_received: Some(false),
+            hr_read: true,
+            ..Default::default()
+        };
+        let read_ctx = super::build_followup_chat_context(&[], Some(&hr_read_signal));
+        assert!(read_ctx.contains("HR 已查看我方最近消息但尚未回复"));
+        assert!(read_ctx.contains("最近同步消息预览：您好，附上我的简历"));
+
+        let unread_signal = crate::dao::sync_state_dao::SyncedJobSignal {
+            hr_read: false,
+            ..hr_read_signal
+        };
+        let unread_ctx = super::build_followup_chat_context(&[], Some(&unread_signal));
+        assert!(unread_ctx.contains("对方尚未已读"));
     }
 
     #[test]
@@ -4385,6 +4422,14 @@ fn followup_style_instruction(style: &str) -> (&'static str, &'static str) {
 }
 
 pub(crate) fn render_followup_fallback(job: &JobDetail, style: &str) -> String {
+    render_followup_fallback_for_read_state(job, style, false)
+}
+
+pub(crate) fn render_followup_fallback_for_read_state(
+    job: &JobDetail,
+    style: &str,
+    hr_read: bool,
+) -> String {
     let company = if job.company_name.trim().is_empty() {
         "贵司"
     } else {
@@ -4397,6 +4442,9 @@ pub(crate) fn render_followup_fallback(job: &JobDetail, style: &str) -> String {
     };
 
     match style.trim() {
+        "highlight" if hr_read => format!(
+            "您好，看到您已查看此前关于 {company} {title} 岗位的消息，补充一点我与该岗位最契合的实战经验：过往在核心业务落地与系统交付上有明确产出，能够较快上手推进工作。如您方便，随时可以发一份针对该岗位的项目重点供您参考。"
+        ),
         "highlight" => format!(
             "您好，再次沟通 {company} 的 {title} 岗位。结合 JD 的核心要求，我过往在相关业务落地与核心系统交付上积累了较多实战经验，能够较快上手推进工作。如您方便，随时可以补充一份贴合该岗位的项目重点供您参考。"
         ),
@@ -4419,10 +4467,48 @@ pub(crate) fn render_followup_fallback(job: &JobDetail, style: &str) -> String {
         "polite_decline" => format!(
             "您好，非常感谢您对我的认可以及就 {company} {title} 岗位进行的沟通。综合目前的职业规划与时间安排，本次暂不继续推进该岗位，抱歉占用您的时间，祝您早日找到合适人选。"
         ),
+        _ if hr_read => format!(
+            "您好，看到您此前已查看关于 {company} {title} 岗位的消息。不知目前是否还需要补充简历细节或项目案例？我对该方向很感兴趣，如有需要随时发您参考。"
+        ),
         _ => format!(
             "您好，此前投递并沟通了 {company} 的 {title} 岗位，想礼貌确认一下目前的招聘进度。我对该方向很感兴趣，如果近期方便的话期待与您进一步交流。"
         ),
     }
+}
+
+pub(crate) fn build_followup_chat_context(
+    chat_messages: &[ChatMessageRecord],
+    signal: Option<&SyncedJobSignal>,
+) -> String {
+    let recent_start = chat_messages.len().saturating_sub(8);
+    let mut chat_context = format_chat_context(&chat_messages[recent_start..]);
+    if chat_context.trim().is_empty() {
+        if let Some(preview) = signal
+            .and_then(|s| s.last_message_preview.as_deref())
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
+            chat_context = format!("最近同步消息预览：{preview}");
+        }
+    }
+    if let Some(sig) = signal.filter(|s| s.unread_count == 0 && s.last_message_received != Some(true))
+    {
+        let read_note = if sig.hr_read {
+            "对方已读状态：HR 已查看我方最近消息但尚未回复（请勿假设对方未看到，优先补充差异化亮点或给出低门槛切入点，避免生硬催促）。"
+        } else if sig.last_message_received == Some(false) {
+            "对方已读状态：我方最近消息对方尚未已读（可能被消息淹没，侧重简短礼貌重新触达并突出岗位匹配度）。"
+        } else {
+            ""
+        };
+        if !read_note.is_empty() {
+            if chat_context.trim().is_empty() {
+                chat_context = read_note.to_string();
+            } else {
+                chat_context = format!("{read_note}\n{chat_context}");
+            }
+        }
+    }
+    chat_context
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -4460,25 +4546,23 @@ pub(crate) async fn draft_followup_with_config(
     style: &str,
     app_config: Option<&config::AppRuntimeConfig>,
 ) -> DraftFollowUpResult {
+    let signal = sync_state_dao::list_signals().remove(&job.id);
+    let hr_read = signal
+        .as_ref()
+        .is_some_and(|s| s.hr_read && s.unread_count == 0 && s.last_message_received != Some(true));
     let fallback = render_followup_fallback(job, style);
+    let fallback = if hr_read {
+        render_followup_fallback_for_read_state(job, style, true)
+    } else {
+        fallback
+    };
     let Some(app_config) = app_config.filter(|cfg| cfg.llm_active()) else {
         return finalize_followup_result(fallback, None);
     };
 
     let mut chat_messages = chat_message_dao::find_by_job_id(&job.id).unwrap_or_default();
     chat_messages.sort_by_key(|m| (m.time, m.mid));
-    let recent_start = chat_messages.len().saturating_sub(8);
-    let mut chat_context = format_chat_context(&chat_messages[recent_start..]);
-    if chat_context.trim().is_empty() {
-        if let Some(preview) = sync_state_dao::list_signals()
-            .get(&job.id)
-            .and_then(|s| s.last_message_preview.as_deref())
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-        {
-            chat_context = format!("最近同步消息预览：{preview}");
-        }
-    }
+    let chat_context = build_followup_chat_context(&chat_messages, signal.as_ref());
 
     let cleaned_jd: String = crate::job_description::clean_text(&job.detail, &job.platform)
         .chars()

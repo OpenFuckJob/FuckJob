@@ -1966,6 +1966,7 @@ fn build_job_detail(
         .filter(|variant| !variant.is_empty())
         .map(str::to_string);
     JobDetail {
+        source_kind: None,
         resume_delivery_pending: false,
         source_url: Some(job.detail_url.clone()),
         id: format!("liepin:{}", job.platform_job_id),

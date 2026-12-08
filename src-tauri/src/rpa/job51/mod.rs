@@ -1570,6 +1570,7 @@ fn build_record(
                 .map(str::to_string)
         });
     JobDetail {
+        source_kind: None,
         resume_delivery_pending: false,
         source_url: Some(job.detail_url.clone()),
         id: processed_job_key(&job.platform_job_id),
@@ -1766,6 +1767,7 @@ pub(crate) fn build_job51_sync_signal(
         Job51DeliveryStatus::Delivered => ("已投递", false, false, Some(false)),
         Job51DeliveryStatus::Unknown => return None,
     };
+    let hr_read = matches!(status, Job51DeliveryStatus::Viewed);
     let same_tag = existing
         .and_then(|sig| sig.platform_status_tag.as_deref())
         .is_some_and(|prev_tag| prev_tag == tag);
@@ -1786,6 +1788,7 @@ pub(crate) fn build_job51_sync_signal(
         platform_status_tag: Some(tag.to_string()),
         interview_invited,
         rejected_by_platform,
+        hr_read,
         updated_at: String::new(),
     })
 }

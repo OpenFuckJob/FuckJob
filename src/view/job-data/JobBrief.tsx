@@ -1786,6 +1786,9 @@ const JobBrief = ({
         {job.search_query?.trim() && (
           <MetaItem label="搜索词" value={job.search_query.trim()} />
         )}
+        {job.source_kind === "recommend" && (
+          <MetaItem label="来源" value="推荐位" />
+        )}
         {job.greet_variant?.trim() && (
           <MetaItem label="开场白变体" value={job.greet_variant.trim()} />
         )}

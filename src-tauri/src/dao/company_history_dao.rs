@@ -581,6 +581,7 @@ mod tests {
         stage: Option<JobPipelineStage>,
     ) -> JobDetail {
         JobDetail {
+            source_kind: None,
             resume_delivery_pending: false,
             source_url: None,
             id: id.into(),

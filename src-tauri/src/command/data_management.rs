@@ -1129,6 +1129,7 @@ mod tests {
 
     fn sample_job(id: &str) -> JobDetail {
         JobDetail {
+            source_kind: None,
             resume_delivery_pending: false,
             source_url: Some(format!("https://www.zhipin.com/job_detail/{id}.html")),
             id: id.into(),
