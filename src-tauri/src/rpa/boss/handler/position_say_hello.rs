@@ -17,7 +17,7 @@ use crate::{
     logger,
     rpa::{
         boss::{handler::send_messages, model::GreetJob},
-        common::{record_decision_audit, AuditJobRef},
+        common::{eval_js_value, record_decision_audit, AuditJobRef},
         conversation::SendVerdict,
         greet::{
             apply_greet_variant, build_greet_resources, pick_greet_variant_for_runtime,
@@ -36,7 +36,7 @@ use crate::{
 };
 use chrono::Local;
 use once_cell::sync::Lazy;
-use rust_drission::{utils::sleep_random_ms, ChromiumPage, DataPacket, Element, Page};
+use rust_drission::{utils::sleep_random_ms, ChromiumPage, DataPacket, Element, Listener, Page};
 use serde_json::Value;
 use urlencoding::encode;
 
@@ -64,6 +64,26 @@ const BOSS_RECOMMEND_URL: &str = "https://www.zhipin.com/web/geek/recommend";
 const RECOMMEND_LIST_API: &str = "geekGetJob";
 /// 写入 JobDetail.source_kind 的来源维度值
 const SOURCE_KIND_RECOMMEND: &str = "recommend";
+/// 单次排空积压监听包的最大匹配条数，防止极端高频页面请求导致循环不收敛
+const MAX_DRAIN_MATCHING_PACKETS: usize = 64;
+
+fn drain_pending_packets<T, E, F>(mut next_packet: F) -> usize
+where
+    F: FnMut() -> Result<Option<T>, E>,
+{
+    let mut drained = 0;
+    while drained < MAX_DRAIN_MATCHING_PACKETS {
+        match next_packet() {
+            Ok(Some(_)) => drained += 1,
+            Ok(None) | Err(_) => break,
+        }
+    }
+    drained
+}
+
+fn drain_listener_packets(listener: &Listener) -> usize {
+    drain_pending_packets(|| listener.try_recv())
+}
 
 fn build_search_pairs(job_filter_config: &JobFilterConfig) -> Vec<SearchPair> {
     let queries = job_filter_config.effective_queries();
@@ -174,6 +194,9 @@ pub async fn position_say_hello_on_page(
     let mut consecutive_greet_failures = 0u32;
     let mut final_stop_reason = StopReason::EmptyList;
 
+    // 整轮仅保留单个 CDP 监听器并按当前来源切换 URL 过滤，避免每组合/每翻页新建 OS 线程与 WebSocket 泄漏
+    let mut joblist_listener = page.listen()?;
+
     'pairs: for (pair_idx, pair) in search_pairs.iter().enumerate() {
         if is_job_task_stop_requested() {
             final_stop_reason = StopReason::UserStopped;
@@ -232,11 +255,13 @@ pub async fn position_say_hello_on_page(
             ))?;
         }
 
-        // 在导航之前开始监听，捕获首次加载触发的 joblist 请求
-        let joblist_listener = page.listen_url(list_api)?;
+        // 复用同一监听器并按当前来源（搜索页 / 推荐位）切换 list_api 过滤
+        joblist_listener = joblist_listener.filter_url(list_api.to_string());
 
         let mut list_loaded = true;
         for attempt in 1..=JOB_LIST_LOAD_ATTEMPTS {
+            // 在导航前排空上一来源或上一次重载积压的旧数据包
+            drain_listener_packets(&joblist_listener);
             browser::navigate_with_retry(page, &search_url, 2)?;
             if page.wait(wait_selector, JOB_LIST_WAIT_TIMEOUT).is_ok() {
                 break;
@@ -609,8 +634,8 @@ pub async fn position_say_hello_on_page(
                 break 'outer StopReason::ReachedBottom;
             }
 
-            // 设置监听 → 滚动 → 等待当前来源列表 API 响应，检测是否有新岗位
-            let joblist_listener = page.listen_url(list_api)?;
+            // 排空本页扫描期间积压的旧包 → 滚动 → 等待当前来源列表 API 响应，检测是否有新岗位
+            drain_listener_packets(&joblist_listener);
             let scroll_probe = scroll_bottom_probe(page)?;
 
             match joblist_listener.wait(Duration::from_secs(10)) {
@@ -1422,15 +1447,18 @@ fn wait_for_new_detail_text(
 
 fn detail_panel_contains_job(page: &Page, job_id: &str) -> Result<bool, anyhow::Error> {
     let job_id_json = serde_json::to_string(job_id)?;
-    let value = page.run_js_await(&format!(
-        r#"(() => {{
-            const selector = '.job-detail-container a[href], .job-detail-box a[href]';
-            return Array.from(document.querySelectorAll(selector)).some((link) => {{
-                const href = link.getAttribute('href') || '';
-                return href.includes('/job_detail/' + {job_id_json} + '.html');
-            }});
-        }})()"#
-    ))?;
+    let value = eval_js_value(
+        page,
+        &format!(
+            r#"(() => {{
+                const selector = '.job-detail-container a[href], .job-detail-box a[href]';
+                return Array.from(document.querySelectorAll(selector)).some((link) => {{
+                    const href = link.getAttribute('href') || '';
+                    return href.includes('/job_detail/' + {job_id_json} + '.html');
+                }});
+            }})()"#
+        ),
+    )?;
     Ok(value.as_bool().unwrap_or(false))
 }
 
@@ -2230,6 +2258,40 @@ fn greet_failure_message(title: &str, company_name: &str, error: &anyhow::Error)
 const GREET_BUTTON_SELECTOR: &str = "a.op-btn.op-btn-chat, a.btn.btn-startchat";
 const GREET_CONFIRM_SELECTOR: &str = "span.btn.btn-sure[ka=\"dialog_confirm\"], \
     .chat-block-container .sure-btn, .greet-boss-container .sure-btn";
+const GREET_CONFIRM_DIALOG_CONTAINERS: &str =
+    ".greet-boss-container, .greet-boss-dialog, .chat-block-container, .dialog-container, [role='dialog']";
+
+fn build_greet_confirm_click_script() -> String {
+    format!(
+        r#"
+            (() => {{
+                const visible = (el) => {{
+                    if (!el) return false;
+                    const style = window.getComputedStyle(el);
+                    return style.display !== "none"
+                        && style.visibility !== "hidden"
+                        && style.opacity !== "0"
+                        && el.offsetHeight > 0
+                        && el.offsetWidth > 0;
+                }};
+                const containers = Array.from(document.querySelectorAll("{GREET_CONFIRM_DIALOG_CONTAINERS}"))
+                    .filter(visible);
+                for (const container of containers) {{
+                    const candidates = Array.from(container.querySelectorAll("a, button, span, div, p"));
+                    for (const el of candidates) {{
+                        if (!visible(el)) continue;
+                        const text = (el.innerText || el.textContent || "").trim();
+                        if (text === "继续沟通" || text === "确定" || text === "好") {{
+                            el.click();
+                            return text;
+                        }}
+                    }}
+                }}
+                return null;
+            }})()
+        "#
+    )
+}
 /// 先向上回滚一段，制造真实的滚动位移。
 /// 页面已经停在底部时，直接给 scrollTop 赋 scrollHeight 不会产生任何位移，
 /// BOSS 的懒加载观察器不会被唤醒，joblist 接口也就永远不会再请求。
@@ -2359,9 +2421,8 @@ fn detect_boss_daily_cap_dialog(page: &Page) -> Option<String> {
             return texts.join('\n');
         })()
     "#;
-    let value = page.run_js_await(script).ok()?;
-    let raw = value.get("value").unwrap_or(&value);
-    let text = raw.as_str()?.trim();
+    let value = eval_js_value(page, script).ok()?;
+    let text = value.as_str()?.trim();
     if !text.is_empty() && is_boss_daily_cap_text(text) {
         Some(text.chars().take(200).collect())
     } else {
@@ -2548,22 +2609,10 @@ async fn handle_greet_on_work_tab(
             ));
         }
 
-        // 尝试通用 JavaScript 寻找点击确认按钮
-        let click_script = r#"
-            (() => {
-                const candidates = Array.from(document.querySelectorAll("a, button, span, div, p"));
-                for (const el of candidates) {
-                    const text = (el.innerText || el.textContent || "").trim();
-                    if ((text === "继续沟通" || text === "确定" || text === "好") && el.offsetHeight > 0 && el.offsetWidth > 0) {
-                        el.click();
-                        return text;
-                    }
-                }
-                return null;
-            })()
-        "#;
+        // 仅在可见弹窗容器内查找并点击确认按钮，避免扫描整页误点非弹窗元素
+        let click_script = build_greet_confirm_click_script();
 
-        if let Ok(val) = work_page.run_js_await(click_script) {
+        if let Ok(val) = eval_js_value(work_page, &click_script) {
             if let Some(clicked_text) = val.as_str().filter(|s| !s.is_empty()) {
                 if clicked_text != last_confirm_text {
                     logger::info(format!("检测到沟通确认提示，已自动点击“{clicked_text}”"))?;
@@ -3818,5 +3867,105 @@ mod tests {
         let mut stats = RoundStats::default();
         stats.record_skip(SkipReason::PreFilteredOutsourcing);
         assert_eq!(stats.skipped_rule, 1);
+    }
+
+    #[test]
+    fn drain_pending_packets_clears_stale_items_and_stops_on_empty_or_error() {
+        let mut queue = std::collections::VecDeque::from([
+            Ok::<Option<u8>, &'static str>(Some(1)),
+            Ok(Some(2)),
+            Ok(None),
+            Ok(Some(3)),
+        ]);
+        let drained = drain_pending_packets(|| queue.pop_front().unwrap_or(Ok(None)));
+        assert_eq!(drained, 2);
+        assert_eq!(queue.len(), 1);
+
+        let mut err_queue = std::collections::VecDeque::from([
+            Ok::<Option<u8>, &'static str>(Some(1)),
+            Err("disconnected"),
+            Ok(Some(2)),
+        ]);
+        let drained_before_err =
+            drain_pending_packets(|| err_queue.pop_front().unwrap_or(Ok(None)));
+        assert_eq!(drained_before_err, 1);
+
+        let mut calls = 0usize;
+        let capped = drain_pending_packets(|| -> Result<Option<usize>, ()> {
+            calls += 1;
+            Ok(Some(calls))
+        });
+        assert_eq!(capped, MAX_DRAIN_MATCHING_PACKETS);
+    }
+
+    #[test]
+    fn position_say_hello_reuses_single_listener_with_list_api_filter_and_drain() {
+        let source = include_str!("position_say_hello.rs");
+        let prod_code = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let fn_start = prod_code
+            .find("pub async fn position_say_hello_on_page(")
+            .expect("position_say_hello_on_page must exist");
+        let fn_body = &prod_code[fn_start..];
+        let fn_end = fn_body
+            .find("\nfn ")
+            .unwrap_or(fn_body.len());
+        let fn_body = &fn_body[..fn_end];
+
+        assert!(
+            !fn_body.contains("listen_url("),
+            "must not spawn new page.listen_url() listeners inside loops"
+        );
+        assert_eq!(
+            fn_body.matches("page.listen()?").count(),
+            1,
+            "should create exactly one shared Listener outside loops"
+        );
+        let listen_pos = fn_body.find("page.listen()?").unwrap();
+        let pairs_pos = fn_body.find("'pairs: for").unwrap();
+        assert!(listen_pos < pairs_pos, "listener must be created outside 'pairs loop");
+        assert!(fn_body.contains("filter_url(list_api.to_string())"));
+        assert!(fn_body.matches("drain_listener_packets(&joblist_listener)").count() >= 2);
+    }
+
+    #[test]
+    fn greet_confirm_click_script_scopes_to_visible_dialog_containers_and_unwraps_cdp_values() {
+        let script = build_greet_confirm_click_script();
+        for container in [
+            ".greet-boss-container",
+            ".greet-boss-dialog",
+            ".dialog-container",
+            "[role='dialog']",
+        ] {
+            assert!(
+                script.contains(container),
+                "missing dialog container selector: {container}"
+            );
+        }
+        assert!(script.contains("container.querySelectorAll(\"a, button, span, div, p\")"));
+        assert!(!script.contains("document.querySelectorAll(\"a, button, span, div, p\")"));
+
+        let source = include_str!("position_say_hello.rs");
+        let prod_code = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let detail_start = prod_code
+            .find("fn detail_panel_contains_job(")
+            .expect("detail_panel_contains_job must exist");
+        let detail_end = prod_code[detail_start..]
+            .find("\nfn ")
+            .map(|offset| detail_start + offset)
+            .unwrap_or(prod_code.len());
+        let detail_body = &prod_code[detail_start..detail_end];
+        assert!(detail_body.contains("eval_js_value("));
+        assert!(!detail_body.contains("run_js_await("));
+
+        let greet_start = prod_code
+            .find("async fn handle_greet_on_work_tab(")
+            .expect("handle_greet_on_work_tab must exist");
+        let greet_end = prod_code[greet_start..]
+            .find("\nfn ")
+            .map(|offset| greet_start + offset)
+            .unwrap_or(prod_code.len());
+        let greet_body = &prod_code[greet_start..greet_end];
+        assert!(greet_body.contains("eval_js_value(work_page, &click_script)"));
+        assert!(!greet_body.contains("work_page.run_js_await(click_script)"));
     }
 }

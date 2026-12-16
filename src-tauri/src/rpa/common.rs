@@ -110,6 +110,45 @@ pub struct ChatMessage {
     pub from_name: String,
 }
 
+/// 解包 CDP `Runtime.evaluate` 返回的 `RemoteObject`（`{"type": "...", "value": ...}`）。
+///
+/// - 当 `subtype == "error"` 时返回带错误类名与描述的 `Err`；
+/// - 含 `value` 字段时返回内部真实值；
+/// - 含 `type` 但无 `value`（如 `{"type": "undefined"}` 或无值 `null`/函数句柄）时返回 `Value::Null`，
+///   避免把包装壳本身当成有效对象误用。
+pub(crate) fn unwrap_cdp_remote_object(
+    raw: serde_json::Value,
+) -> Result<serde_json::Value, anyhow::Error> {
+    if raw.get("subtype").and_then(serde_json::Value::as_str) == Some("error") {
+        let class_name = raw
+            .get("className")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("JavaScriptError");
+        let description = raw
+            .get("description")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("页面脚本未返回详情");
+        return Err(anyhow!("页面脚本异常：{class_name}: {description}"));
+    }
+    if let Some(value) = raw.get("value") {
+        return Ok(value.clone());
+    }
+    if raw
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .is_some()
+    {
+        return Ok(serde_json::Value::Null);
+    }
+    Ok(raw)
+}
+
+/// 执行页面 JS（支持 Promise）并返回已解包的真实值；若脚本抛出异常则返回 `Err`。
+pub fn eval_js_value(page: &Page, script: &str) -> Result<serde_json::Value, anyhow::Error> {
+    let raw = page.run_js_await(script)?;
+    unwrap_cdp_remote_object(raw)
+}
+
 /// 图片投递到上传控件的结果。
 #[derive(Debug, Clone, Default)]
 pub struct ImageUploadOutcome {
@@ -159,8 +198,7 @@ pub fn upload_image_to_file_input(
         &format!("data:{};base64,{}", mime_type, base64_data),
         filename,
     );
-    let value = page.run_js_await(&script)?;
-    let result = value.get("value").cloned().unwrap_or(value);
+    let result = eval_js_value(page, &script)?;
 
     Ok(ImageUploadOutcome {
         success: result
@@ -271,5 +309,93 @@ mod tests {
         );
 
         assert!(script.contains(r#"const filename = "a\"b.png""#));
+    }
+
+    #[test]
+    fn unwrap_cdp_remote_object_extracts_wrapped_values() {
+        assert_eq!(
+            unwrap_cdp_remote_object(serde_json::json!({
+                "type": "boolean",
+                "value": true
+            }))
+            .unwrap(),
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            unwrap_cdp_remote_object(serde_json::json!({
+                "type": "string",
+                "value": "继续沟通"
+            }))
+            .unwrap(),
+            serde_json::json!("继续沟通")
+        );
+        assert_eq!(
+            unwrap_cdp_remote_object(serde_json::json!({
+                "type": "object",
+                "value": { "ok": true, "count": 2 }
+            }))
+            .unwrap(),
+            serde_json::json!({ "ok": true, "count": 2 })
+        );
+        assert_eq!(
+            unwrap_cdp_remote_object(serde_json::json!({
+                "type": "object",
+                "subtype": "null",
+                "value": null
+            }))
+            .unwrap(),
+            serde_json::Value::Null
+        );
+    }
+
+    #[test]
+    fn unwrap_cdp_remote_object_rejects_error_remote_objects() {
+        let err = unwrap_cdp_remote_object(serde_json::json!({
+            "type": "object",
+            "subtype": "error",
+            "className": "TypeError",
+            "description": "TypeError: Cannot read properties of null"
+        }))
+        .unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("TypeError"), "{message}");
+        assert!(message.contains("Cannot read properties of null"), "{message}");
+
+        let fallback_err = unwrap_cdp_remote_object(serde_json::json!({
+            "subtype": "error"
+        }))
+        .unwrap_err();
+        assert!(fallback_err.to_string().contains("JavaScriptError"));
+    }
+
+    #[test]
+    fn unwrap_cdp_remote_object_returns_null_when_remote_object_has_no_value() {
+        assert_eq!(
+            unwrap_cdp_remote_object(serde_json::json!({
+                "type": "undefined"
+            }))
+            .unwrap(),
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            unwrap_cdp_remote_object(serde_json::json!({
+                "type": "object",
+                "subtype": "null"
+            }))
+            .unwrap(),
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            unwrap_cdp_remote_object(serde_json::json!({
+                "type": "function",
+                "className": "Function"
+            }))
+            .unwrap(),
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            unwrap_cdp_remote_object(serde_json::Value::Null).unwrap(),
+            serde_json::Value::Null
+        );
     }
 }
