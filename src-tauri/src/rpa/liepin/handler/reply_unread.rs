@@ -32,7 +32,7 @@ use crate::{
             hold_for_review, incoming_reply_notification_event, record_auto_send,
             release_if_handled, wait_before_reply,
         },
-        run_flow::{is_job_task_stop_requested, PlatformKind},
+        run_flow::{is_job_task_stop_requested, should_abort_reply_round, PlatformKind},
     },
 };
 
@@ -378,6 +378,9 @@ async fn handle_conversation(
             // 固定话术不过发送前体检：那是给模型生成内容做的体检，
             // 拿它去截断或否决用户的原话，只会让"固定回复"变得不固定
             if let Err(error) = send_resources(page, hit.resources) {
+                if should_abort_reply_round(&error) {
+                    return Err(error);
+                }
                 logger::warning(format!("猎聘模板回复发送失败，跳过该会话：{}", error))?;
                 return Ok(());
             }
@@ -554,6 +557,9 @@ async fn handle_conversation(
         }
         Ok(false) => logger::warning("猎聘回复正文为空，未发送")?,
         Err(error) => {
+            if should_abort_reply_round(&error) {
+                return Err(error);
+            }
             logger::warning(format!("猎聘回复发送失败，跳过该会话：{}", error))?;
             return Ok(());
         }
@@ -1508,5 +1514,27 @@ mod tests {
         let candidates = vec![job("one", "Rust 工程师"), job("two", "Java 工程师")];
         let selected = select_owned_job(candidates, &[message("Rust 工程师岗位方便聊聊吗")]);
         assert_eq!(selected.map(|job| job.id), Some("one".into()));
+    }
+
+    #[test]
+    fn liepin_reply_round_propagates_blocked_modal_cap_auth_and_disconnect_errors() {
+        assert!(should_abort_reply_round(&anyhow::anyhow!(
+            "猎聘安全验证弹窗拦截（请完成滑块验证），已保留页面；请完成验证或重新登录后手动恢复任务"
+        )));
+        assert!(should_abort_reply_round(&anyhow::anyhow!(
+            "消息发送失败：blocked-modal:安全验证"
+        )));
+        assert!(should_abort_reply_round(&anyhow::anyhow!(
+            "[PLATFORM_DAILY_CAP] 猎聘今日沟通已达上限，已冻结今日投递"
+        )));
+        assert!(should_abort_reply_round(&anyhow::anyhow!(
+            "猎聘登录态已失效，发送消息被登录弹窗拦截（扫码登录），已保留页面等待重新登录"
+        )));
+        assert!(should_abort_reply_round(&anyhow::anyhow!(
+            "Trying to work with closed connection"
+        )));
+        assert!(!should_abort_reply_round(&anyhow::anyhow!(
+            "消息发送失败：input-not-ready"
+        )));
     }
 }

@@ -23,7 +23,7 @@ use crate::{
     verify,
 };
 use anyhow::{bail, Context, Result};
-use chrono::Local;
+use chrono::{DateTime, Local};
 use rust_drission::{ChromiumPage, Page};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -185,7 +185,10 @@ pub async fn prepare_public_jobs(config: &AppRuntimeConfig, limit: usize) -> Res
                             Ok::<_,anyhow::Error>(!job.detail.trim().is_empty() && verify::filter_decision(&job,&config).matched)
                         }.await
                     };
-                    if should_retain || is_job_task_stop_requested() {
+                    if should_retain
+                        || is_job_task_stop_requested()
+                        || outcome.as_ref().is_err_and(is_fatal_access_error)
+                    {
                         scoped.retain();
                     }
                     outcome
@@ -222,12 +225,14 @@ fn js(page: &Page, expression: &str) -> Result<Value> {
 
 const MAX_AUTOMATIC_SLIDER_ATTEMPTS: u8 = 3;
 const MAX_EXPIRED_SLIDER_REFRESHES: u8 = 3;
+const MANUAL_SLIDER_WAIT_TIMEOUT_SECS: i64 = 10 * 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ManualSliderAction {
     Passed,
     Refresh,
     Wait,
+    Timeout,
     Stop,
 }
 
@@ -273,6 +278,49 @@ impl SliderRecovery {
             }
             Some("login" | "limit") => ManualSliderAction::Stop,
             _ => ManualSliderAction::Wait,
+        }
+    }
+
+    fn manual_action_with_deadline(
+        &mut self,
+        stop_requested: bool,
+        passed: bool,
+        state: Option<&str>,
+        now: DateTime<Local>,
+        deadline: DateTime<Local>,
+    ) -> ManualSliderAction {
+        if stop_requested {
+            return ManualSliderAction::Stop;
+        }
+        if passed {
+            return ManualSliderAction::Passed;
+        }
+        if now >= deadline {
+            return ManualSliderAction::Timeout;
+        }
+        self.manual_action(false, false, state)
+    }
+}
+
+struct ManualSliderPauseGuard {
+    task_id: Option<String>,
+}
+
+impl ManualSliderPauseGuard {
+    fn enter(reason: &str) -> Self {
+        crate::task::set_current_task_phase("等待人工安全验证");
+        let task_id = current_job_task_id();
+        if task_id.is_some() {
+            crate::task::pause_current_for_auth(reason);
+        }
+        Self { task_id }
+    }
+}
+
+impl Drop for ManualSliderPauseGuard {
+    fn drop(&mut self) {
+        if let Some(task_id) = self.task_id.as_deref() {
+            let _ = crate::task::JOB_TASK_MANAGER.resume_auth_paused(task_id);
         }
     }
 }
@@ -365,17 +413,39 @@ async fn refresh_stale_slider_pages(connection: &ChromiumPage) -> Result<()> {
 }
 
 async fn wait_for_manual_slider(page: &Page, recovery: &mut SliderRecovery) -> Result<bool> {
-    logger::warning("51job 正在等待验证结果；如页面仍显示验证，请手动完成，任务将自动恢复")?;
+    let deadline = Local::now() + chrono::Duration::seconds(MANUAL_SLIDER_WAIT_TIMEOUT_SECS);
+    let pause_reason = format!(
+        "51job 触发安全验证，请在浏览器中手动完成验证（最长等待 {} 分钟至 {}，完成后将自动恢复）",
+        MANUAL_SLIDER_WAIT_TIMEOUT_SECS / 60,
+        deadline.format("%H:%M")
+    );
+    logger::warning(&pause_reason)?;
+    if !crate::notification::risk_alert_sent_recently(Duration::from_secs(5)) {
+        crate::notification::notify_current(
+            crate::notification::NotificationEvent::RiskAlert,
+            "51job 需要手动完成安全验证",
+            pause_reason.clone(),
+        );
+    }
+    let _pause_guard = ManualSliderPauseGuard::enter(&pause_reason);
     loop {
+        let now = Local::now();
         let action = if is_job_task_stop_requested() {
-            recovery.manual_action(true, false, None)
+            recovery.manual_action_with_deadline(true, false, None, now, deadline)
         } else {
             let passed = js(page, "sliderPassed51(document)")? == true;
             let state = js(page, "applyState51(document, '')")?;
-            recovery.manual_action(false, passed, state["kind"].as_str())
+            recovery.manual_action_with_deadline(
+                false,
+                passed,
+                state["kind"].as_str(),
+                now,
+                deadline,
+            )
         };
         match action {
             ManualSliderAction::Passed => {
+                crate::task::set_current_task_phase("验证已通过，恢复执行");
                 logger::info("51job 人工验证已通过，恢复当前任务")?;
                 return Ok(true);
             }
@@ -386,6 +456,13 @@ async fn wait_for_manual_slider(page: &Page, recovery: &mut SliderRecovery) -> R
                 continue;
             }
             ManualSliderAction::Wait => {}
+            ManualSliderAction::Timeout => {
+                let _ = browser::retain_task_tab(page);
+                logger::warning(
+                    "51job 人工安全验证等待超时（已超过 10 分钟），已保留验证页面并安全退出",
+                )?;
+                bail!("51job 人工安全验证等待超时（已超过 10 分钟），已保留验证页面");
+            }
             ManualSliderAction::Stop => return Ok(false),
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1079,6 +1156,8 @@ fn is_fatal_access_error(error: &anyhow::Error) -> bool {
         || msg.contains("51job投递中断")
         || msg.contains("51job 需要完成网页验证")
         || msg.contains("51job 登录已失效")
+        || msg.contains("人工安全验证等待超时")
+        || msg.contains("需要完成滑动验证")
 }
 
 async fn check_list_access(page: &Page) -> Result<()> {
@@ -2099,6 +2178,69 @@ mod tests {
                 recovery.manual_action(true, false, Some("blocked"))],
             [ManualSliderAction::Passed, ManualSliderAction::Stop]
         );
+    }
+
+    #[test]
+    fn manual_wait_enforces_wall_clock_deadline_without_blocking_pass_or_stop() {
+        let mut recovery = SliderRecovery::default();
+        let start = Local::now();
+        let deadline = start + chrono::Duration::seconds(MANUAL_SLIDER_WAIT_TIMEOUT_SECS);
+
+        // Before deadline, unknown/blocked states continue waiting
+        assert_eq!(
+            recovery.manual_action_with_deadline(false, false, Some("unknown"), start, deadline),
+            ManualSliderAction::Wait
+        );
+        // At or after wall-clock deadline (including after macOS sleep jump), exits with Timeout
+        let after_deadline = deadline + chrono::Duration::seconds(1);
+        assert_eq!(
+            recovery.manual_action_with_deadline(
+                false,
+                false,
+                Some("unknown"),
+                deadline,
+                deadline
+            ),
+            ManualSliderAction::Timeout
+        );
+        assert_eq!(
+            recovery.manual_action_with_deadline(
+                false,
+                false,
+                Some("blocked"),
+                after_deadline,
+                deadline
+            ),
+            ManualSliderAction::Timeout
+        );
+        // Passing or stopping still takes precedence even at/after deadline
+        assert_eq!(
+            recovery.manual_action_with_deadline(
+                false,
+                true,
+                Some("unknown"),
+                after_deadline,
+                deadline
+            ),
+            ManualSliderAction::Passed
+        );
+        assert_eq!(
+            recovery.manual_action_with_deadline(
+                true,
+                false,
+                Some("blocked"),
+                after_deadline,
+                deadline
+            ),
+            ManualSliderAction::Stop
+        );
+
+        let timeout_err =
+            anyhow::anyhow!("51job 人工安全验证等待超时（已超过 10 分钟），已保留验证页面");
+        assert!(is_fatal_access_error(&timeout_err));
+        assert!(crate::rpa::run_flow::is_fatal_risk_or_auth_error(
+            &timeout_err.to_string()
+        ));
     }
 
     #[test]

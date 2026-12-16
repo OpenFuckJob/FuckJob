@@ -30,6 +30,23 @@ test('verification requires visible job content, not an empty or login page',()=
   assert.equal(sliderPassed51(new JSDOM('<div class="joblist-item">Java开发</div>',{url:'https://we.51job.com/pc/search'}).window.document),true);
   assert.equal(sliderPassed51(new JSDOM('<div>暂无职位</div>',{url:'https://we.51job.com/pc/search'}).window.document),true);
 });
+
+test('sliderPassed51 recognizes ready and empty /pc/my/myjob pages without accepting loading or blocked states',()=>{
+  const myjobDoc = html => new JSDOM(html,{url:'https://we.51job.com/pc/my/myjob'}).window.document;
+  assert.equal(sliderPassed51(myjobDoc('')),false);
+  assert.equal(sliderPassed51(myjobDoc('<div>页面加载中</div>')),false);
+  assert.equal(sliderPassed51(myjobDoc('<div class="myjob-item" style="display:none"><a href="https://jobs.51job.com/shanghai/12345.html">Rust工程师</a><span class="status">已查看</span></div>')),false);
+  assert.equal(sliderPassed51(myjobDoc('<div class="myjob-item"><a href="https://jobs.51job.com/shanghai/12345.html">Rust工程师</a><span class="cname">星辰科技</span><span class="status">已查看</span></div>')),true);
+  assert.equal(sliderPassed51(myjobDoc('<div>暂无投递记录</div>')),true);
+  assert.equal(sliderPassed51(myjobDoc('<div>您还没有申请过任何职位</div>')),true);
+  assert.equal(sliderPassed51(myjobDoc('<div id="tips_title">访问验证</div><div class="myjob-item"><a href="https://jobs.51job.com/shanghai/12345.html">Rust工程师</a><span class="status">已查看</span></div>')),false);
+  assert.equal(sliderPassed51(myjobDoc('<div>扫码登录</div><div class="myjob-item"><a href="https://jobs.51job.com/shanghai/12345.html">Rust工程师</a><span class="status">已查看</span></div>')),false);
+
+  // Verify the IIFE injection path used by Rust job51::js() evaluates without TDZ errors
+  const {window}=new JSDOM('<div class="myjob-item"><a href="https://jobs.51job.com/shanghai/12345.html">Rust工程师</a><span class="status">面试邀请</span></div>',{url:'https://we.51job.com/pc/my/myjob?page=2',runScripts:'outside-only'});
+  const code=readFileSync(new URL('../src-tauri/src/rpa/job51/ui.js',import.meta.url),'utf8').replaceAll('export function ','function ').replaceAll('export async function ','async function ');
+  assert.equal(window.eval(`(() => { ${code}\nreturn sliderPassed51(document); })()`),true);
+});
 test('exports the official QR image nested inside a plain paragraph, ignoring hidden and unloaded images', async()=>{
   const d=doc('<img class="qrcode" src="data:image/png;base64,wrong" style="display:none"><div class="login_qr"><div class="qrImg"><p><img id="qrimg" src="data:image/png;base64,correct"></p></div></div>');
   const img=d.querySelector('#qrimg');
