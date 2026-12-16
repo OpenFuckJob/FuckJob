@@ -6,7 +6,7 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref_name }}
@@ -37,11 +37,26 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Build frontend
+        run: pnpm build
+
       - name: Run frontend tests
         run: pnpm test:run
 
-      - name: Test updater metadata rewrite
-        run: node --test scripts/rewrite-updater-json.node-test.mjs
+      - name: Check runtime network boundary
+        run: pnpm check:network
+
+      - name: Run Node script tests
+        run: node --test scripts/*.node-test.mjs
+
+      - name: Check Clean UI copy compliance
+        run: pnpm check:ui-copy
+
+      - name: Check tracked embedded prompts and assets
+        run: pnpm check:prompts
+
+      - name: Check read-only silent follow-up invariant
+        run: pnpm check:readonly-followup
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -70,6 +85,8 @@ jobs:
   create-draft:
     needs: verify
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v6
 
@@ -104,18 +121,32 @@ jobs:
 
   build:
     needs: create-draft
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: macos-latest
             target: aarch64-apple-darwin
+            updater_platform: darwin-aarch64
+            updater_bundle: app
+            sig_ext: .app.tar.gz.sig
+            asset_arch: aarch64
             args: --target aarch64-apple-darwin --bundles app,dmg
           - os: macos-latest
             target: x86_64-apple-darwin
+            updater_platform: darwin-x86_64
+            updater_bundle: app
+            sig_ext: .app.tar.gz.sig
+            asset_arch: x64
             args: --target x86_64-apple-darwin --bundles app,dmg
           - os: windows-latest
             target: x86_64-pc-windows-msvc
+            updater_platform: windows-x86_64
+            updater_bundle: nsis
+            sig_ext: -setup.exe.sig
+            asset_arch: x64
             args: --target x86_64-pc-windows-msvc --bundles nsis
     runs-on: ${{ matrix.os }}
     steps:
@@ -152,6 +183,7 @@ jobs:
           xcrun --show-sdk-path > /dev/null 2>&1
 
       - name: Build, sign, and upload release assets
+        id: tauri
         uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -161,29 +193,56 @@ jobs:
           tagName: ${{ github.ref_name }}
           releaseDraft: true
           prerelease: false
-          uploadUpdaterJson: true
+          uploadUpdaterJson: false
           uploadUpdaterSignatures: true
           updaterJsonPreferNsis: true
           retryAttempts: 2
           args: ${{ matrix.args }}
 
+      - name: Generate platform updater manifest
+        env:
+          ARTIFACT_PATHS: ${{ steps.tauri.outputs.artifactPaths }}
+          APP_VERSION: ${{ steps.tauri.outputs.appVersion }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          UPDATER_PLATFORM: ${{ matrix.updater_platform }}
+          UPDATER_BUNDLE: ${{ matrix.updater_bundle }}
+          SIG_EXT: ${{ matrix.sig_ext }}
+          ASSET_ARCH: ${{ matrix.asset_arch }}
+        run: node scripts/rewrite-updater-json.mjs --emit-fragment "updater-manifests/updater-${{ matrix.target }}.json"
+
+      - name: Upload platform updater manifest
+        uses: actions/upload-artifact@v7
+        with:
+          name: updater-manifest-${{ matrix.target }}
+          path: updater-manifests/updater-${{ matrix.target }}.json
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
   publish:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v6
 
-      - name: Rewrite updater URLs to public release downloads
+      - name: Download platform updater manifests
+        uses: actions/download-artifact@v8
+        with:
+          pattern: updater-manifest-*
+          merge-multiple: true
+          path: release-metadata/manifests
+
+      - name: Merge, validate, and upload updater metadata
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           mkdir -p release-metadata
-          RELEASE_ID="$(
-            gh api "repos/$GH_REPO/releases?per_page=100" \
-              --jq ".[] | select(.tag_name == \"$RELEASE_TAG\") | .id"
-          )"
+          RELEASE_ID="$(gh release view "$RELEASE_TAG" --json databaseId --jq .databaseId)"
           if [ -z "$RELEASE_ID" ]; then
             echo "Release $RELEASE_TAG was not found."
             exit 1
@@ -191,33 +250,15 @@ jobs:
 
           gh api "repos/$GH_REPO/releases/$RELEASE_ID" \
             > release-metadata/release.json
-          LATEST_ASSET_ID="$(
-            jq -r '.assets[] | select(.name == "latest.json") | .id' \
-              release-metadata/release.json
-          )"
-          if [ -z "$LATEST_ASSET_ID" ]; then
-            echo "latest.json was not found in release $RELEASE_TAG."
-            exit 1
-          fi
 
-          gh api \
-            -H "Accept: application/octet-stream" \
-            "repos/$GH_REPO/releases/assets/$LATEST_ASSET_ID" \
-            > release-metadata/latest.json
           node scripts/rewrite-updater-json.mjs \
             release-metadata/latest.json \
-            release-metadata/release.json
+            release-metadata/release.json \
+            --merge "release-metadata/manifests/updater-aarch64-apple-darwin.json,release-metadata/manifests/updater-x86_64-apple-darwin.json,release-metadata/manifests/updater-x86_64-pc-windows-msvc.json" \
+            --tag "$RELEASE_TAG" \
+            --require-platforms "darwin-aarch64,darwin-x86_64,windows-x86_64"
 
-          gh api \
-            --method DELETE \
-            "repos/$GH_REPO/releases/assets/$LATEST_ASSET_ID"
-          curl --fail-with-body --retry 3 \
-            --request POST \
-            --header "Accept: application/vnd.github+json" \
-            --header "Authorization: Bearer $GH_TOKEN" \
-            --header "Content-Type: application/json" \
-            --data-binary @release-metadata/latest.json \
-            "https://uploads.github.com/repos/$GH_REPO/releases/$RELEASE_ID/assets?name=latest.json"
+          gh release upload "$RELEASE_TAG" release-metadata/latest.json --clobber
 
       - name: Publish complete release
         env:
@@ -225,10 +266,12 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          RELEASE_ID="$(
-            gh api "repos/$GH_REPO/releases?per_page=100" \
-              --jq ".[] | select(.tag_name == \"$RELEASE_TAG\") | .id"
-          )"
+          RELEASE_ID="$(gh release view "$RELEASE_TAG" --json databaseId --jq .databaseId)"
+          if [ -z "$RELEASE_ID" ]; then
+            echo "Release $RELEASE_TAG was not found."
+            exit 1
+          fi
+
           gh api \
             --method PATCH \
             -F draft=false \

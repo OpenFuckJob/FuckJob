@@ -170,7 +170,7 @@ pnpm check:network && pnpm check:readonly-followup && pnpm check:ui-copy && pnpm
 | 桌面框架 | [Tauri 2](https://tauri.app/)（原生托盘、系统通知、签名自动更新、安全外链） |
 | 前端 | React 19 + TypeScript + Ant Design 6 + Tailwind CSS 4 + Vite 7 |
 | 后端 | Rust（`rig` 多模型适配、`rust_drission` CDP 浏览器控制、`tokio`） |
-| 质量保障 | 917 项 Rust 测试 + 519 项 Vitest/E2E 测试 + 79 项 Node 守卫与 DOM 脚本测试 |
+| 质量保障 | 972 项 Rust 测试 + 536 项 Vitest/E2E 测试 + 89 项 Node 守卫与 DOM 脚本测试 |
 
 ```text
 FuckJob/
