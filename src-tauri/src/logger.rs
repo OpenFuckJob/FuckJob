@@ -1,22 +1,58 @@
 use std::{
     cell::RefCell,
-    fs::OpenOptions,
-    io::Write,
+    fs::{self, File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
     marker::PhantomData,
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
-    sync::{Mutex, RwLock},
+    sync::{LazyLock, Mutex, RwLock},
 };
 
 use anyhow::{anyhow, Result};
 use chrono::Local;
-use once_cell::sync::Lazy;
+use regex::Regex;
 use tauri::Manager;
 
 use crate::rpa::run_flow::PlatformKind;
 
-static LOG_FILE_PATH: Lazy<RwLock<Option<PathBuf>>> = Lazy::new(|| RwLock::new(None));
-static LOG_IO_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+const MAX_LOG_FILE_BYTES: u64 = 5 * 1024 * 1024;
+const TAIL_READ_CHUNK_BYTES: usize = 64 * 1024;
+
+static LOG_FILE_PATH: LazyLock<RwLock<Option<PathBuf>>> = LazyLock::new(|| RwLock::new(None));
+static LOG_IO_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+static AUTH_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\b(authorization\s*[:=]\s*)(?:(?:bearer|basic|token|digest)\s+)?([^\s,;}'"\r\n]+)"#)
+        .expect("compile AUTH_HEADER_RE")
+});
+static CREDENTIAL_KV_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)\b((?:x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|token|cookie|secret|password|passwd)\s*[:=]\s*)([^\s,;}&'"\r\n]+)"#,
+    )
+    .expect("compile CREDENTIAL_KV_RE")
+});
+static URL_QUERY_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)([?&](?:key|access_token|token|secret|api_key|apikey|sign|password)=)([^&\s,;}'"\r\n]+)"#)
+        .expect("compile URL_QUERY_SECRET_RE")
+});
+static WEBHOOK_PATH_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)((?:/open-apis/bot/v\d+/hook/|https?://api\.day\.app/))([^/?#\s,;}'"\r\n]+)"#)
+        .expect("compile WEBHOOK_PATH_SECRET_RE")
+});
+static BARE_SK_KEY_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"\bsk-[A-Za-z0-9_-]{8,}\b"#).expect("compile BARE_SK_KEY_RE"));
+static JSON_SENSITIVE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)("(?:x-api-key|api[_-]?key|authorization|access[_-]?token|token|cookie|secret|password|resume_content|chat_body|prompt)"\s*:\s*")[^"]*(")"#,
+    )
+    .expect("compile JSON_SENSITIVE_RE")
+});
+static SENSITIVE_BODY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)\b((?:resume_content|resume|chat_body|chat_messages|prompt)\s*[:=]\s*)(?:Some\("[^"]*"\)|"[^"]*"|[^,;}]+)"#,
+    )
+    .expect("compile SENSITIVE_BODY_RE")
+});
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct LogContext {
@@ -68,13 +104,23 @@ pub fn path() -> Result<PathBuf> {
         .ok_or_else(|| anyhow!("日志文件路径未初始化"))
 }
 
+fn rotated_log_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".1");
+    PathBuf::from(os)
+}
+
 pub fn clear() -> Result<()> {
     let _io = LOG_IO_LOCK
         .lock()
         .map_err(|e| anyhow!("获取日志文件锁失败: {}", e))?;
     let path = path()?;
     if path.exists() {
-        std::fs::write(&path, "")?;
+        fs::write(&path, "")?;
+    }
+    let backup = rotated_log_path(&path);
+    if backup.exists() {
+        let _ = fs::remove_file(&backup);
     }
     Ok(())
 }
@@ -116,11 +162,7 @@ pub fn error(msg: impl ToString) -> Result<()> {
     write_log("ERROR", &msg.to_string())
 }
 
-fn write_log(level: &str, msg: &str) -> Result<()> {
-    let _io = LOG_IO_LOCK
-        .lock()
-        .map_err(|e| anyhow!("获取日志文件锁失败: {}", e))?;
-    let path = path()?;
+fn write_log_to_path(path: &Path, level: &str, msg: &str, max_bytes: u64) -> Result<()> {
     let timestamp = Local::now().format("%Y-%m-%d %H:%M:%S");
     let context = current_context();
     let task_prefix = context
@@ -140,9 +182,33 @@ fn write_log(level: &str, msg: &str) -> Result<()> {
         platform_prefix,
         redact(msg)
     );
-    let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+
+    if let Ok(meta) = fs::metadata(path) {
+        if meta.len() > 0 && meta.len().saturating_add(line.len() as u64) > max_bytes {
+            let backup = rotated_log_path(path);
+            let _ = fs::remove_file(&backup);
+            fs::rename(path, &backup)?;
+        }
+    }
+
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
     file.write_all(line.as_bytes())?;
     Ok(())
+}
+
+fn write_log(level: &str, msg: &str) -> Result<()> {
+    let _io = LOG_IO_LOCK
+        .lock()
+        .map_err(|e| anyhow!("获取日志文件锁失败: {}", e))?;
+    let path = path()?;
+    write_log_to_path(&path, level, msg, MAX_LOG_FILE_BYTES)
 }
 
 fn platform_log_label(platform: PlatformKind) -> &'static str {
@@ -153,41 +219,84 @@ fn platform_log_label(platform: PlatformKind) -> &'static str {
     }
 }
 
-pub fn read_tail_lines(n: usize) -> Result<String> {
-    let _io = LOG_IO_LOCK
-        .lock()
-        .map_err(|e| anyhow!("获取日志文件锁失败: {}", e))?;
-    let path = path()?;
-    if !path.exists() {
+fn read_tail_lines_from_path(path: &Path, n: usize, chunk_size: usize) -> Result<String> {
+    if n == 0 || !path.exists() {
         return Ok(String::new());
     }
-    let content = std::fs::read_to_string(&path)?;
+    let mut file = File::open(path)?;
+    let file_len = file.metadata()?.len();
+    if file_len == 0 {
+        return Ok(String::new());
+    }
+
+    let step = chunk_size.max(1);
+    let mut offset = file_len;
+    let mut chunks: Vec<Vec<u8>> = Vec::new();
+    let mut newline_count = 0usize;
+    let mut ends_with_newline: Option<bool> = None;
+
+    while offset > 0 {
+        let to_read = (offset as usize).min(step);
+        offset -= to_read as u64;
+        file.seek(SeekFrom::Start(offset))?;
+        let mut buf = vec![0u8; to_read];
+        file.read_exact(&mut buf)?;
+
+        if ends_with_newline.is_none() {
+            ends_with_newline = Some(buf.last() == Some(&b'\n'));
+        }
+        newline_count += buf.iter().filter(|&&b| b == b'\n').count();
+        chunks.push(buf);
+
+        let needed_newlines = if ends_with_newline == Some(true) {
+            n.saturating_add(1)
+        } else {
+            n
+        };
+        if newline_count >= needed_newlines {
+            break;
+        }
+    }
+
+    let total_len: usize = chunks.iter().map(Vec::len).sum();
+    let mut combined = Vec::with_capacity(total_len);
+    for chunk in chunks.into_iter().rev() {
+        combined.extend_from_slice(&chunk);
+    }
+
+    // If we stopped mid-file, drop the partial leading line before UTF-8 decoding so we
+    // never split a multi-byte UTF-8 sequence at a chunk boundary.
+    let slice = if offset > 0 {
+        match combined.iter().position(|&b| b == b'\n') {
+            Some(pos) => &combined[pos + 1..],
+            None => &combined[..],
+        }
+    } else {
+        &combined[..]
+    };
+
+    let content = String::from_utf8_lossy(slice);
     let all_lines: Vec<&str> = content.lines().collect();
     let start = all_lines.len().saturating_sub(n);
     Ok(all_lines[start..].join("\n"))
 }
 
+pub fn read_tail_lines(n: usize) -> Result<String> {
+    let _io = LOG_IO_LOCK
+        .lock()
+        .map_err(|e| anyhow!("获取日志文件锁失败: {}", e))?;
+    let path = path()?;
+    read_tail_lines_from_path(&path, n, TAIL_READ_CHUNK_BYTES)
+}
+
 pub fn redact(message: &str) -> String {
-    let mut safe = message.to_string();
-    let credential_patterns = [
-        r#"(?i)(authorization\s*[:=]\s*)([^\r\n,;}]+)"#,
-        r#"(?i)((?:api[_-]?key|token|cookie)\s*[:=]\s*)([^\s,;}]+)"#,
-    ];
-    for pattern in credential_patterns {
-        if let Ok(regex) = regex::Regex::new(pattern) {
-            safe = regex.replace_all(&safe, "$1[REDACTED]").into_owned();
-        }
-    }
-    if let Ok(regex) = regex::Regex::new(
-        r#"(?i)("(?:api[_-]?key|authorization|token|cookie|resume_content|chat_body|prompt)"\s*:\s*")[^"]*(")"#,
-    ) {
-        safe = regex.replace_all(&safe, "$1[REDACTED]$2").into_owned();
-    }
-    if let Ok(regex) = regex::Regex::new(
-        r#"(?i)((?:resume_content|resume|chat_body|chat_messages|prompt)\s*[:=]\s*)(?:Some\("[^"]*"\)|"[^"]*"|[^,;}]+)"#,
-    ) {
-        safe = regex.replace_all(&safe, "$1[REDACTED]").into_owned();
-    }
+    let mut safe = AUTH_HEADER_RE.replace_all(message, "$1[REDACTED]").into_owned();
+    safe = CREDENTIAL_KV_RE.replace_all(&safe, "$1[REDACTED]").into_owned();
+    safe = URL_QUERY_SECRET_RE.replace_all(&safe, "$1[REDACTED]").into_owned();
+    safe = WEBHOOK_PATH_SECRET_RE.replace_all(&safe, "$1[REDACTED]").into_owned();
+    safe = BARE_SK_KEY_RE.replace_all(&safe, "[REDACTED]").into_owned();
+    safe = JSON_SENSITIVE_RE.replace_all(&safe, "$1[REDACTED]$2").into_owned();
+    safe = SENSITIVE_BODY_RE.replace_all(&safe, "$1[REDACTED]").into_owned();
     safe
 }
 
@@ -304,5 +413,79 @@ mod tests {
         );
         set_task_id(None).expect("clear outer task");
         set_platform(None).expect("clear outer platform");
+    }
+
+    #[test]
+    fn redacts_webhook_urls_bare_sk_keys_headers_and_preserves_trailing_context() {
+        let input = concat!(
+            "Authorization: Bearer top-secret-jwt status=401 ",
+            "x-api-key: raw-hdr-key secret=my-sec password=pw123 ",
+            "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=wecom-key-1&debug=1 ",
+            "https://oapi.dingtalk.com/robot/send?access_token=ding-tok-2&timestamp=100 ",
+            "https://example.com/hook?token=url-tok-3 ",
+            "https://open.feishu.cn/open-apis/bot/v2/hook/feishu-uuid-4 ",
+            "https://api.day.app/bark-device-key-5/notify ",
+            "bare=sk-ant-api03-1234567890abcdef"
+        );
+        let safe = redact(input);
+
+        for leaked in [
+            "top-secret-jwt",
+            "raw-hdr-key",
+            "my-sec",
+            "pw123",
+            "wecom-key-1",
+            "ding-tok-2",
+            "url-tok-3",
+            "feishu-uuid-4",
+            "bark-device-key-5",
+            "sk-ant-api03-1234567890abcdef",
+        ] {
+            assert!(!safe.contains(leaked), "leaked {leaked} in: {safe}");
+        }
+        // Tightened Authorization regex must preserve trailing non-secret context
+        assert!(safe.contains("status=401"), "trailing context stripped: {safe}");
+        assert!(safe.contains("&debug=1"), "non-secret query param stripped: {safe}");
+    }
+
+    #[test]
+    fn rotates_log_file_when_exceeding_max_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("rpa.log");
+        let backup_path = rotated_log_path(&log_path);
+
+        write_log_to_path(&log_path, "INFO", "first-entry-1234567890", 120).unwrap();
+        write_log_to_path(&log_path, "INFO", "second-entry-1234567890", 120).unwrap();
+        write_log_to_path(&log_path, "INFO", "third-entry-triggers-rotation", 120).unwrap();
+
+        assert!(backup_path.exists(), "expected rotated rpa.log.1");
+        let rotated = fs::read_to_string(&backup_path).unwrap();
+        let active = fs::read_to_string(&log_path).unwrap();
+        assert!(rotated.contains("first-entry-1234567890"));
+        assert!(active.contains("third-entry-triggers-rotation"));
+        assert!(!active.contains("first-entry-1234567890"));
+    }
+
+    #[test]
+    fn read_tail_lines_reads_backwards_across_small_chunks_and_utf8_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("rpa.log");
+        let mut lines = Vec::new();
+        for idx in 1..=50 {
+            lines.push(format!("[INFO] 第{idx:02}行：中文日志内容测试-abcdef"));
+        }
+        fs::write(&log_path, format!("{}\n", lines.join("\n"))).unwrap();
+
+        // Force tiny 17-byte chunks to split multi-byte UTF-8 characters mid-sequence
+        let tail = read_tail_lines_from_path(&log_path, 5, 17).unwrap();
+        let got: Vec<&str> = tail.lines().collect();
+        assert_eq!(got.len(), 5);
+        assert_eq!(got[0], "[INFO] 第46行：中文日志内容测试-abcdef");
+        assert_eq!(got[4], "[INFO] 第50行：中文日志内容测试-abcdef");
+
+        // Requesting more lines than exist returns all lines cleanly
+        let all = read_tail_lines_from_path(&log_path, 200, 19).unwrap();
+        assert_eq!(all.lines().count(), 50);
+        assert_eq!(read_tail_lines_from_path(&log_path, 0, 17).unwrap(), "");
     }
 }

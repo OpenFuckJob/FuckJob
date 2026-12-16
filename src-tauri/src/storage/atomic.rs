@@ -18,9 +18,14 @@ where
     fs::create_dir_all(parent).map_err(|error| storage_error("无法创建数据目录", path, error))?;
 
     let temp_path = unique_sibling(path, "tmp")?;
-    let mut temp_file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
+    let mut open_options = OpenOptions::new();
+    open_options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_options.mode(0o600);
+    }
+    let mut temp_file = open_options
         .open(&temp_path)
         .map_err(|error| storage_error("无法创建临时文件", &temp_path, error))?;
 
@@ -144,5 +149,23 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(fs::read(&path).unwrap(), b"valid original");
         assert!(temp_files(dir.path()).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_sets_owner_only_0600_permissions_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app_config.yaml");
+
+        // Pre-create with permissive 0644 to ensure replacement enforces 0600
+        fs::write(&path, b"old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        atomic_write(&path, b"secret-config").unwrap();
+
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "expected 0o600, got 0o{mode:o}");
     }
 }
