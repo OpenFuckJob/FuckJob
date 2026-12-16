@@ -237,32 +237,33 @@ impl SchedulerState {
             ));
         }
 
-        // 长驻任务永不自然结束，而平台锁的容量是 1。同平台再排一个长驻任务，
-        // 它会永远停在队列里等一个不会结束的任务——那比当场说清楚难排查得多。
-        // 拦的是「任一长驻任务」而不是「同种任务」：周期投递的等待期本来就在跑
-        // 回复轮询，两个一起开在功能上也没有意义
-        if mode.is_long_running() {
-            if let Some(holder) = self.tasks.values().find(|entry| {
-                entry.info.platform == platform
-                    && entry.info.mode.is_long_running()
-                    && !entry.info.status.is_terminal()
-            }) {
-                return Err(match (holder.info.mode, mode) {
-                    (FlowMode::PeriodicJobHunting, FlowMode::PollingReply) => {
-                        "该平台已有周期投递任务，它的等待期已经在自动回复未读消息，无需另开轮询回复"
-                            .to_string()
-                    }
-                    (existing, _) if existing == mode => format!(
-                        "该平台已有{}任务，请先停止后再重新启动",
-                        mode.display_name()
-                    ),
-                    (existing, _) => format!(
-                        "该平台已有{}任务，请先停止后再启动{}",
-                        existing.display_name(),
-                        mode.display_name()
-                    ),
-                });
-            }
+        // 长驻任务永不自然结束，而平台锁的容量是 1。同平台已有活跃长驻任务时，
+        // 无论再提交长驻任务还是短任务（单轮投递/回复未读/同步消息），新任务都会永远停在
+        // 队列里等待一个不会结束的任务——当场明确拒绝比让任务永久排队饿死容易排查得多。
+        if let Some(holder) = self.tasks.values().find(|entry| {
+            entry.info.platform == platform
+                && entry.info.mode.is_long_running()
+                && !entry.info.status.is_terminal()
+        }) {
+            return Err(match (holder.info.mode, mode) {
+                (FlowMode::PeriodicJobHunting, FlowMode::PollingReply) => {
+                    "该平台已有周期投递任务，它的等待期已经在自动回复未读消息，无需另开轮询回复"
+                        .to_string()
+                }
+                (FlowMode::PeriodicJobHunting, FlowMode::ReplyUnread) => {
+                    "该平台已有周期投递任务，它的等待期已经在自动回复未读消息；如需手动执行回复未读，请先停止当前周期投递任务"
+                        .to_string()
+                }
+                (existing, _) if existing == mode => format!(
+                    "该平台已有{}任务，请先停止后再重新启动",
+                    mode.display_name()
+                ),
+                (existing, _) => format!(
+                    "该平台已有{}任务，请先停止后再启动{}",
+                    existing.display_name(),
+                    mode.display_name()
+                ),
+            });
         }
 
         let now = timestamp();
@@ -1345,5 +1346,111 @@ mod tests {
         assert_eq!(failed.status, JobTaskState::Failed);
         assert_eq!(failed.error.as_deref(), Some("登录已过期"));
         assert!(failed.finished_at.is_some());
+    }
+
+    #[test]
+    fn short_tasks_are_rejected_on_platform_with_active_long_running_task() {
+        let mut state = SchedulerState::new(3);
+        let periodic = state
+            .enqueue(
+                PlatformKind::Boss,
+                FlowMode::PeriodicJobHunting,
+                Some(PeriodicPlan::every(30)),
+                Arc::new(default_app_config()),
+                None,
+            )
+            .unwrap();
+        let worker = state.take_next_runnable().unwrap();
+        state.mark_running(&worker.task_id);
+
+        // Same-platform short tasks must be rejected immediately rather than starving in queue
+        let hunt_err = state
+            .enqueue(
+                PlatformKind::Boss,
+                FlowMode::JobHunting,
+                None,
+                Arc::new(default_app_config()),
+                None,
+            )
+            .unwrap_err();
+        assert!(hunt_err.contains("已有周期投递任务"));
+        assert!(hunt_err.contains("单轮自动求职"));
+
+        let reply_err = state
+            .enqueue(
+                PlatformKind::Boss,
+                FlowMode::ReplyUnread,
+                None,
+                Arc::new(default_app_config()),
+                None,
+            )
+            .unwrap_err();
+        assert!(reply_err.contains("等待期已经在自动回复"));
+
+        let sync_err = state
+            .enqueue(
+                PlatformKind::Boss,
+                FlowMode::SyncChatHistory,
+                None,
+                Arc::new(default_app_config()),
+                None,
+            )
+            .unwrap_err();
+        assert!(sync_err.contains("已有周期投递任务"));
+        assert!(sync_err.contains("读取聊天消息"));
+        assert!(state.queue.is_empty());
+
+        // Different platform remains unaffected
+        let liepin_short = state.enqueue(
+            PlatformKind::Liepin,
+            FlowMode::JobHunting,
+            None,
+            Arc::new(default_app_config()),
+            None,
+        );
+        assert!(liepin_short.is_ok());
+
+        // PollingReply also blocks same-platform short tasks
+        let polling = state
+            .enqueue(
+                PlatformKind::Job51,
+                FlowMode::PollingReply,
+                None,
+                Arc::new(default_app_config()),
+                None,
+            )
+            .unwrap();
+        let job51_err = state
+            .enqueue(
+                PlatformKind::Job51,
+                FlowMode::JobHunting,
+                None,
+                Arc::new(default_app_config()),
+                None,
+            )
+            .unwrap_err();
+        assert!(job51_err.contains("已有轮询回复任务"));
+
+        // Once the long-running task ends, short tasks on that platform are accepted again
+        state.finish(&periodic.task_id, Ok(()));
+        assert!(state
+            .enqueue(
+                PlatformKind::Boss,
+                FlowMode::JobHunting,
+                None,
+                Arc::new(default_app_config()),
+                None,
+            )
+            .is_ok());
+        state.request_stop(&polling.task_id).unwrap();
+        assert!(state
+            .enqueue(
+                PlatformKind::Job51,
+                FlowMode::JobHunting,
+                None,
+                Arc::new(default_app_config()),
+                None,
+            )
+            .is_ok());
     }
 }

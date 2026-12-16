@@ -53,10 +53,13 @@ fn main() -> Result<()> {
         println!("MAX_PARALLEL_TASKS_SET 3");
         return Ok(());
     }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
     if mode == "data" {
         dao::init(&handle.path().app_data_dir()?)?;
         let list=offer_flow_lib::command::job::job_list_with_status();
-        let overview=offer_flow_lib::command::job::job_search_overview(handle.clone(),Some(0));
+        let overview=rt.block_on(offer_flow_lib::command::job::job_search_overview(handle.clone(),Some(0)));
         if !list.success || !overview.success { bail!("岗位管理或求职数据查询失败"); }
         let ids=std::env::args().nth(2).context("job IDs required")?;
         let list=list.data.context("岗位列表为空")?;
@@ -64,9 +67,6 @@ fn main() -> Result<()> {
         println!("DATA_VERIFICATION {}",serde_json::to_string(&json!({"jobs":rows,"overview":overview.data}))?);
         return Ok(());
     }
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
     if mode == "navigation" {
         rt.block_on(browser::with_browser(|connection| Box::pin(async move {
             for page in connection.tabs()? {

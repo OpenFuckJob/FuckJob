@@ -391,6 +391,16 @@ fn run_native_slider(coordinates: (i32, i32, i32, i32)) -> Result<()> {
     Ok(())
 }
 
+fn is_job51_url(raw: &str) -> bool {
+    tauri::Url::parse(raw).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.host_str().is_some_and(|host| {
+                let host = host.to_ascii_lowercase();
+                host == "51job.com" || host.ends_with(".51job.com")
+            })
+    })
+}
+
 fn refresh_slider_page(page: &Page) -> Result<()> {
     if js(page, "markSliderRefresh51(document)")? == true {
         page.click("[data-fj-51-slider-refresh='1']")?;
@@ -402,6 +412,12 @@ fn refresh_slider_page(page: &Page) -> Result<()> {
 
 async fn refresh_stale_slider_pages(connection: &ChromiumPage) -> Result<()> {
     for page in connection.tabs()? {
+        let Ok(url) = page.url() else {
+            continue;
+        };
+        if !is_job51_url(&url) {
+            continue;
+        }
         if js(&page, "sliderStale51(document,30000)").ok() != Some(Value::Bool(true)) {
             continue;
         }
@@ -1416,22 +1432,6 @@ async fn process_detail(
         }});
         return Ok(false);
     }
-    // Save attribution before applying. The durable pending entry blocks re-application after a crash.
-    record.resume_delivery_pending = true;
-    if let Some(existing) = job_detail_dao::get_by_id(&id)? {
-        record.created_at = existing.created_at;
-        job_detail_dao::update(&id, record.clone())?;
-    } else { job_detail_dao::create(record.clone())?; }
-    manual_review_dao::upsert(manual_review_dao::ReviewRequest {
-        platform: "51job",
-        conversation_id: &job.platform_job_id,
-        job_id: &id,
-        job_name: &job.title,
-        company_name: &job.company_name,
-        reason: ManualReviewReason::ResumeDelivery,
-        detail: "51job 投递结果待确认，自动重投已暂停".into(),
-        last_message: String::new(),
-    })?;
     if is_job_task_stop_requested() {
         return Ok(false);
     }
@@ -1442,6 +1442,27 @@ async fn process_detail(
     {
         bail!("投递按钮状态变化");
     }
+    if is_job_task_stop_requested() {
+        return Ok(false);
+    }
+    // Save attribution right before clicking Apply so pre-click cancellation or button errors leave no orphan pending/review records.
+    record.resume_delivery_pending = true;
+    if let Some(existing) = job_detail_dao::get_by_id(&id)? {
+        record.created_at = existing.created_at;
+        job_detail_dao::update(&id, record.clone())?;
+    } else {
+        job_detail_dao::create(record.clone())?;
+    }
+    manual_review_dao::upsert(manual_review_dao::ReviewRequest {
+        platform: "51job",
+        conversation_id: &job.platform_job_id,
+        job_id: &id,
+        job_name: &job.title,
+        company_name: &job.company_name,
+        reason: ManualReviewReason::ResumeDelivery,
+        detail: "51job 投递结果待确认，自动重投已暂停".into(),
+        last_message: String::new(),
+    })?;
     page.click("[data-fj-51-action='1']")?;
     for attempt in 0..100 {
         // Read the server-backed state after one reload without clicking Apply again.
@@ -2812,5 +2833,42 @@ mod tests {
         // When default is None and no rule matches, returns None
         config.resume_config.job51_resume_name = None;
         assert_eq!(preferred_resume_name_for_job(&config, &plain_rust_job), None);
+    }
+
+    #[test]
+    fn stale_slider_refresh_scopes_injection_strictly_to_51job_tabs() {
+        assert!(is_job51_url("https://we.51job.com/pc/search?keyword=Rust"));
+        assert!(is_job51_url("https://jobs.51job.com/shanghai/173804025.html"));
+        assert!(is_job51_url("https://51job.com/"));
+        assert!(!is_job51_url("https://www.zhipin.com/web/geek/job"));
+        assert!(!is_job51_url("https://www.liepin.com/zhaopin/"));
+        assert!(!is_job51_url("https://evil51job.com/search"));
+        assert!(!is_job51_url("https://example.com/?ref=51job.com"));
+        assert!(!is_job51_url("about:blank"));
+
+        let source = include_str!("mod.rs");
+        let start = source.find("async fn refresh_stale_slider_pages").unwrap();
+        let end = source[start..].find("async fn wait_for_manual_slider").unwrap() + start;
+        let body = &source[start..end];
+        let url_guard = body.find("is_job51_url").unwrap();
+        let inject = body.find("sliderStale51").unwrap();
+        assert!(url_guard < inject);
+    }
+
+    #[test]
+    fn process_detail_persists_pending_and_manual_review_only_after_mark_apply_and_stop_check() {
+        let source = include_str!("mod.rs");
+        let start = source.find("async fn process_detail").unwrap();
+        let end = source[start..].find("fn preferred_resume_name_for_job").unwrap() + start;
+        let body = &source[start..end];
+
+        let mark_apply = body.find("markApply51(document").unwrap();
+        let pending_write = body.find("record.resume_delivery_pending = true;").unwrap();
+        let review_upsert = body.find("manual_review_dao::upsert(").unwrap();
+        let click_apply = body.find("page.click(\"[data-fj-51-action='1']\")").unwrap();
+
+        assert!(mark_apply < pending_write);
+        assert!(pending_write < review_upsert);
+        assert!(review_upsert < click_apply);
     }
 }

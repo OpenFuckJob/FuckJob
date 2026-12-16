@@ -1436,6 +1436,32 @@ fn local_daily_cap_freeze_until(plan: &PeriodicPlan, now: DateTime<Local>) -> Da
     schedule::next_day_first_window_start(plan, now)
 }
 
+/// 浏览器断连重试前重算剩余预算：
+/// 1. 扣除断连前本轮已落库的投递数（`today_after.saturating_sub(today_before)`），避免单轮上限翻倍；
+/// 2. 再按最新 `today_after` 重新对齐 `daily_limit`，防止断连重试突破当日安全上限。
+/// 返回 `None` 表示本轮或当日配额已耗尽，应跳过重连重试。
+fn retry_budget_after_disconnect(
+    initial_budget: RoundBudget,
+    daily_limit: u32,
+    today_before: u32,
+    today_after: u32,
+) -> Option<RoundBudget> {
+    let spent_in_attempt = today_after.saturating_sub(today_before);
+    let remaining_round_budget = if initial_budget.max_greets > 0 {
+        let left = initial_budget.max_greets.saturating_sub(spent_in_attempt);
+        if left == 0 {
+            return None;
+        }
+        RoundBudget {
+            max_greets: left,
+            ..initial_budget
+        }
+    } else {
+        initial_budget
+    };
+    remaining_round_budget.clamp_to_daily_limit(daily_limit, today_after)
+}
+
 /// 周期投递主循环。
 ///
 /// 每次转到循环顶部都重新问一遍计划「现在该干嘛」，而不是自己记状态：任务可能
@@ -1623,7 +1649,26 @@ async fn periodic_job_hunting(
                             logger::info("周期性投递任务已结束")?;
                             return Ok(());
                         }
-                        target.deliver(&round_config, budget).await
+                        let retry_today_count =
+                            crate::dao::job_detail_dao::count_today_for_platform(platform_str)
+                                .unwrap_or(today_count);
+                        match retry_budget_after_disconnect(
+                            budget,
+                            daily_limit,
+                            today_count,
+                            retry_today_count,
+                        ) {
+                            Some(retry_budget) => {
+                                target.deliver(&round_config, retry_budget).await
+                            }
+                            None => {
+                                logger::info(format!(
+                                    "浏览器断连前今日 {} 已建联 {} 条，剩余配额已耗尽，跳过重连重试",
+                                    platform_str, retry_today_count
+                                ))?;
+                                Ok(())
+                            }
+                        }
                     }
                     Err(error) => Err(error),
                 };
@@ -2790,5 +2835,42 @@ mod tests {
         assert_eq!(reply_failure_sleep_seconds(60, 1), 120);
         assert_eq!(reply_failure_sleep_seconds(60, 2), 240);
         assert_eq!(reply_failure_sleep_seconds(3600, 1), 3600);
+    }
+
+    #[test]
+    fn disconnect_retry_recomputes_remaining_daily_and_round_quota() {
+        let initial = RoundBudget {
+            max_greets: 10,
+            max_minutes: 20,
+            max_consecutive_greet_failures: 5,
+        };
+
+        // Sent 8 out of remaining 10 before disconnect (30 -> 38 against daily_limit 40) -> only 2 left
+        let trimmed = retry_budget_after_disconnect(initial, 40, 30, 38).unwrap();
+        assert_eq!(trimmed.max_greets, 2);
+        assert_eq!(trimmed.max_minutes, 20);
+
+        // Reached daily cap before disconnect -> skip retry cleanly
+        assert!(retry_budget_after_disconnect(initial, 40, 30, 40).is_none());
+        assert!(retry_budget_after_disconnect(initial, 40, 30, 42).is_none());
+
+        // No greets sent before disconnect -> full retry budget preserved
+        let unchanged = retry_budget_after_disconnect(initial, 40, 10, 10).unwrap();
+        assert_eq!(unchanged.max_greets, 10);
+
+        // Daily limit is 0 (unlimited) but round cap still deducts greets sent before disconnect
+        let round_only = retry_budget_after_disconnect(initial, 0, 5, 11).unwrap();
+        assert_eq!(round_only.max_greets, 4);
+        assert!(retry_budget_after_disconnect(initial, 0, 5, 15).is_none());
+
+        // Unlimited round budget with daily cap still clamps to fresh remaining daily quota
+        let daily_only = RoundBudget {
+            max_greets: 0,
+            max_minutes: 0,
+            max_consecutive_greet_failures: 5,
+        };
+        let clamped = retry_budget_after_disconnect(daily_only, 40, 30, 37).unwrap();
+        assert_eq!(clamped.max_greets, 3);
+        assert!(retry_budget_after_disconnect(daily_only, 40, 30, 40).is_none());
     }
 }

@@ -79,6 +79,27 @@ pub fn send_text_message(page: &Page, greeting: &str) -> Result<bool, anyhow::Er
     Ok(false)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TypeGreetingStep {
+    Typed,
+    Stopped,
+    Fallback,
+}
+
+fn decide_after_human_type(
+    outcome: Result<human_input::TypeTextOutcome, &anyhow::Error>,
+    stop_requested: bool,
+) -> TypeGreetingStep {
+    if stop_requested {
+        return TypeGreetingStep::Stopped;
+    }
+    match outcome {
+        Ok(human_input::TypeTextOutcome::Typed) => TypeGreetingStep::Typed,
+        Ok(human_input::TypeTextOutcome::Stopped) => TypeGreetingStep::Stopped,
+        Ok(human_input::TypeTextOutcome::Fallback) | Err(_) => TypeGreetingStep::Fallback,
+    }
+}
+
 /// 把招呼语填进聊天输入框。
 ///
 /// 拟人化开着时逐字符敲进去——CDP 的 `Input.insertText` 触发的是真实的
@@ -86,18 +107,29 @@ pub fn send_text_message(page: &Page, greeting: &str) -> Result<bool, anyhow::Er
 /// 内容凭空出现、没有任何输入事件。
 ///
 /// 打字这条路只要没走通就整段回退到赋值：残缺的半句话发给 HR 比机器特征糟得多，
-/// 所以回退前先把输入框清空，绝不在已有内容上接着写
+/// 所以回退前先把输入框清空，绝不在已有内容上接着写；若中途收到停止请求，则直接清空并返回，
+/// 绝不再走 JS fallback 把草稿填进 `#chat-input`。
 fn type_greeting(page: &Page, greeting: &str) -> Result<bool, anyhow::Error> {
     clear_chat_input(page)?;
+    if is_job_task_stop_requested() {
+        return Ok(false);
+    }
     if let Some(input) = page.ele(CHAT_INPUT_SELECTOR)? {
-        match human_input::type_text(page, &input, greeting) {
-            Ok(true) => return Ok(true),
-            Ok(false) => clear_chat_input(page)?,
-            Err(error) => {
-                logger::warning(format!("逐字输入失败，改用整段填入：{error}"))?;
-                clear_chat_input(page)?;
-            }
+        let typed = human_input::type_text(page, &input, greeting);
+        if let Err(ref error) = typed {
+            logger::warning(format!("逐字输入失败，改用整段填入：{error}"))?;
         }
+        match decide_after_human_type(typed.as_ref().copied(), is_job_task_stop_requested()) {
+            TypeGreetingStep::Typed => return Ok(true),
+            TypeGreetingStep::Stopped => {
+                clear_chat_input(page)?;
+                return Ok(false);
+            }
+            TypeGreetingStep::Fallback => clear_chat_input(page)?,
+        }
+    }
+    if is_job_task_stop_requested() {
+        return Ok(false);
     }
 
     let greeting_js = serde_json::to_string(greeting).map_err(|e| anyhow!("{}", e))?;
@@ -216,5 +248,35 @@ mod tests {
         assert!(!source.contains(&async_api_name));
         assert!(!source.contains(&pending_llm_variant));
         assert!(!source.contains(&spawn_call));
+    }
+
+    #[test]
+    fn stopped_type_text_never_falls_back_to_js_draft_injection() {
+        assert_eq!(
+            decide_after_human_type(Ok(human_input::TypeTextOutcome::Typed), false),
+            TypeGreetingStep::Typed
+        );
+        assert_eq!(
+            decide_after_human_type(Ok(human_input::TypeTextOutcome::Fallback), false),
+            TypeGreetingStep::Fallback
+        );
+        assert_eq!(
+            decide_after_human_type(Ok(human_input::TypeTextOutcome::Stopped), false),
+            TypeGreetingStep::Stopped
+        );
+        // Stop flag arriving concurrently also blocks fallback even after Fallback/Err
+        let err = anyhow!("cdp failure");
+        assert_eq!(
+            decide_after_human_type(Err(&err), false),
+            TypeGreetingStep::Fallback
+        );
+        assert_eq!(
+            decide_after_human_type(Err(&err), true),
+            TypeGreetingStep::Stopped
+        );
+        assert_eq!(
+            decide_after_human_type(Ok(human_input::TypeTextOutcome::Fallback), true),
+            TypeGreetingStep::Stopped
+        );
     }
 }

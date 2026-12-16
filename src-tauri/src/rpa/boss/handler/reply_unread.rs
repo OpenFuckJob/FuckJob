@@ -566,9 +566,16 @@ async fn handle_conversation(
                 ))?;
                 return Ok(());
             }
+            if !wait_before_reply(&app_runtime_config.reply_polling_config, &context).await {
+                logger::info("等待发送时机时任务已停止，本条模板回复未发送")?;
+                return Ok(());
+            }
             // 固定话术不过发送前体检：那是给模型生成内容做的，
             // 拿它截断或否决用户写死的原话，只会让「固定回复」变得不固定
-            send_messages(page, hit.resources)?;
+            if !send_messages(page, hit.resources)? {
+                logger::warning(format!("按回复规则「{rule}」发送失败，未记录自动回复"))?;
+                return Ok(());
+            }
             logger::info(format!("已按回复规则「{rule}」发送 {count} 条内容"))?;
             record_auto_send(PLATFORM, job_id, job_id, AutoReplyAction::Template, 0);
             return Ok(());
@@ -1325,5 +1332,22 @@ mod tests {
         assert!(!should_abort_reply_round(&anyhow!(
             "本会话回复生成超时，跳过"
         )));
+    }
+
+    #[test]
+    fn boss_template_reply_waits_before_sending_and_checks_send_messages_result() {
+        let source = include_str!("reply_unread.rs");
+        let start = source.find("ReplyRoute::Template(hit) =>").unwrap();
+        let end = source[start..].find("ReplyRoute::Skip(reason) =>").unwrap() + start;
+        let branch = &source[start..end];
+
+        let dry_run = branch.find("if limits.dry_run").unwrap();
+        let wait_call = branch.find("wait_before_reply(").unwrap();
+        let send_check = branch.find("if !send_messages(page, hit.resources)?").unwrap();
+        let record_call = branch.find("record_auto_send(").unwrap();
+
+        assert!(dry_run < wait_call);
+        assert!(wait_call < send_check);
+        assert!(send_check < record_call);
     }
 }

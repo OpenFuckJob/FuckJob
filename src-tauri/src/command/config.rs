@@ -5,10 +5,11 @@ use crate::config::{self, AppRuntimeConfig};
 use crate::error::AppError;
 
 #[tauri::command]
-pub fn load_app_config(app_handle: tauri::AppHandle) -> CommandResult<AppRuntimeConfig> {
-    match config::load_app_config_inner(app_handle) {
-        Ok(cfg) => CommandResult::ok(cfg),
-        Err(err) => CommandResult::err(err),
+pub async fn load_app_config(app_handle: tauri::AppHandle) -> CommandResult<AppRuntimeConfig> {
+    match tokio::task::spawn_blocking(move || config::load_app_config_inner(app_handle)).await {
+        Ok(Ok(cfg)) => CommandResult::ok(cfg),
+        Ok(Err(err)) => CommandResult::err(err),
+        Err(join_err) => CommandResult::err(format!("加载配置任务异常退出: {join_err}")),
     }
 }
 
@@ -17,32 +18,40 @@ pub fn load_app_config(app_handle: tauri::AppHandle) -> CommandResult<AppRuntime
 /// 保存路径上会做迁移、夹取、补生成人格种子，落盘内容与提交内容并不相同。
 /// 前端拿这个返回值刷新自己手里的配置，才不会带着旧值继续编辑
 #[tauri::command]
-pub fn save_app_config(
+pub async fn save_app_config(
     app_handle: tauri::AppHandle,
     config: AppRuntimeConfig,
 ) -> CommandResult<AppRuntimeConfig> {
-    match config::save_app_config_inner(app_handle, config) {
-        Ok(saved) => CommandResult::ok(saved),
-        Err(err) => CommandResult::err(err),
+    match tokio::task::spawn_blocking(move || config::save_app_config_inner(app_handle, config))
+        .await
+    {
+        Ok(Ok(saved)) => CommandResult::ok(saved),
+        Ok(Err(err)) => CommandResult::err(err),
+        Err(join_err) => CommandResult::err(format!("保存配置任务异常退出: {join_err}")),
     }
 }
 
 #[tauri::command]
-pub fn import_app_config(
+pub async fn import_app_config(
     app_handle: tauri::AppHandle,
     path: String,
 ) -> CommandResult<AppRuntimeConfig> {
-    match config::import_app_config_inner(app_handle, &path) {
-        Ok(cfg) => CommandResult::ok(cfg),
-        Err(err) => CommandResult::err(err),
+    match tokio::task::spawn_blocking(move || config::import_app_config_inner(app_handle, &path))
+        .await
+    {
+        Ok(Ok(cfg)) => CommandResult::ok(cfg),
+        Ok(Err(err)) => CommandResult::err(err),
+        Err(join_err) => CommandResult::err(format!("导入配置任务异常退出: {join_err}")),
     }
 }
 
 #[tauri::command]
-pub fn export_app_config(path: String, config: AppRuntimeConfig) -> CommandResult<()> {
-    match config::export_app_config_inner(&path, config) {
-        Ok(()) => CommandResult::ok(()),
-        Err(err) => CommandResult::err(err),
+pub async fn export_app_config(path: String, config: AppRuntimeConfig) -> CommandResult<()> {
+    match tokio::task::spawn_blocking(move || config::export_app_config_inner(&path, config)).await
+    {
+        Ok(Ok(())) => CommandResult::ok(()),
+        Ok(Err(err)) => CommandResult::err(err),
+        Err(join_err) => CommandResult::err(format!("导出配置任务异常退出: {join_err}")),
     }
 }
 
@@ -56,10 +65,16 @@ pub async fn parse_resume_pdf(path: String) -> CommandResult<String> {
 }
 
 #[tauri::command]
-pub fn check_browser_env(app_handle: tauri::AppHandle) -> CommandResult<BrowserEnvStatus> {
-    match config::load_app_config_inner(app_handle) {
-        Ok(cfg) => CommandResult::ok(browser::check_browser_env_status(&cfg.browser_config)),
-        Err(err) => CommandResult::err(err),
+pub async fn check_browser_env(app_handle: tauri::AppHandle) -> CommandResult<BrowserEnvStatus> {
+    match tokio::task::spawn_blocking(move || {
+        config::load_app_config_inner(app_handle)
+            .map(|cfg| browser::check_browser_env_status(&cfg.browser_config))
+    })
+    .await
+    {
+        Ok(Ok(status)) => CommandResult::ok(status),
+        Ok(Err(err)) => CommandResult::err(err),
+        Err(join_err) => CommandResult::err(format!("检查浏览器环境任务异常退出: {join_err}")),
     }
 }
 
@@ -91,9 +106,12 @@ pub async fn bootstrap_profile_from_resume(
     if trimmed.is_empty() {
         return CommandResult::err(AppError::validation("简历内容不能为空"));
     }
-    let cfg = match config::load_app_config_inner(app_handle) {
-        Ok(cfg) => cfg,
-        Err(err) => return CommandResult::err(err),
+    let cfg = match tokio::task::spawn_blocking(move || config::load_app_config_inner(app_handle))
+        .await
+    {
+        Ok(Ok(cfg)) => cfg,
+        Ok(Err(err)) => return CommandResult::err(err),
+        Err(join_err) => return CommandResult::err(format!("加载配置任务异常退出: {join_err}")),
     };
     match bootstrap_profile_from_resume_with_config(trimmed, &cfg).await {
         Ok(suggestion) => CommandResult::ok(suggestion),

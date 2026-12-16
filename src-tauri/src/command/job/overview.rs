@@ -115,24 +115,29 @@ pub struct JobSearchOverview {
 
 /// `days` 为 0 表示全部时间（不限制周期，环比置零），其余表示最近精确 N 天
 #[tauri::command]
-pub fn job_search_overview(
+pub async fn job_search_overview(
     app_handle: tauri::AppHandle,
     days: Option<u32>,
 ) -> CommandResult<JobSearchOverview> {
-    // 概览是跨方案的全局视图，阈值取默认方案；读不到配置时回落到内置默认值
-    let high_match_score = config::load_app_config_inner(app_handle)
-        .ok()
-        .and_then(|app_config| {
-            app_config
-                .job_profile(None)
-                .ok()
-                .map(|profile| profile.analysis_config.high_match_score)
-        })
-        .unwrap_or(config::DEFAULT_HIGH_MATCH_SCORE);
+    match tokio::task::spawn_blocking(move || {
+        // 概览是跨方案的全局视图，阈值取默认方案；读不到配置时回落到内置默认值
+        let high_match_score = config::load_app_config_inner(app_handle)
+            .ok()
+            .and_then(|app_config| {
+                app_config
+                    .job_profile(None)
+                    .ok()
+                    .map(|profile| profile.analysis_config.high_match_score)
+            })
+            .unwrap_or(config::DEFAULT_HIGH_MATCH_SCORE);
 
-    match build_job_search_overview(days.unwrap_or(30).clamp(0, 365), high_match_score) {
-        Ok(overview) => CommandResult::ok(overview),
-        Err(error) => CommandResult::err(error.to_string()),
+        build_job_search_overview(days.unwrap_or(30).clamp(0, 365), high_match_score)
+    })
+    .await
+    {
+        Ok(Ok(overview)) => CommandResult::ok(overview),
+        Ok(Err(error)) => CommandResult::err(error.to_string()),
+        Err(join_err) => CommandResult::err(format!("求职概览统计任务异常退出: {join_err}")),
     }
 }
 
@@ -859,9 +864,31 @@ fn build_overview_recommendations(
     recommendations
 }
 
+struct AttributionMessageIndex<'a> {
+    message_job_ids: HashSet<&'a str>,
+    received_job_ids: HashSet<&'a str>,
+}
+
+impl<'a> AttributionMessageIndex<'a> {
+    fn from_messages(messages: &[&'a ChatMessageRecord]) -> Self {
+        let mut message_job_ids = HashSet::with_capacity(messages.len());
+        let mut received_job_ids = HashSet::new();
+        for message in messages {
+            message_job_ids.insert(message.job_id.as_str());
+            if message.received {
+                received_job_ids.insert(message.job_id.as_str());
+            }
+        }
+        Self {
+            message_job_ids,
+            received_job_ids,
+        }
+    }
+}
+
 fn build_attribution<F>(
     jobs: &[&JobDetail],
-    messages: &[&ChatMessageRecord],
+    message_index: &AttributionMessageIndex<'_>,
     signals: &HashMap<String, SyncedJobSignal>,
     effective_stages: &HashMap<String, JobPipelineStage>,
     label_of: F,
@@ -869,15 +896,8 @@ fn build_attribution<F>(
 where
     F: Fn(&JobDetail) -> String,
 {
-    let message_job_ids: HashSet<&str> = messages
-        .iter()
-        .map(|message| message.job_id.as_str())
-        .collect();
-    let received_job_ids: HashSet<&str> = messages
-        .iter()
-        .filter(|message| message.received)
-        .map(|message| message.job_id.as_str())
-        .collect();
+    let message_job_ids = &message_index.message_job_ids;
+    let received_job_ids = &message_index.received_job_ids;
 
     struct Bucket {
         total_jobs: usize,
@@ -1083,9 +1103,10 @@ pub(super) fn build_job_search_overview_from_with_audit(
     };
 
     let source_distribution = build_source_distribution(&current.jobs);
+    let attribution_messages = AttributionMessageIndex::from_messages(&current.messages);
     let profile_attribution = build_attribution(
         &current.jobs,
-        &current.messages,
+        &attribution_messages,
         &current.signals,
         &current.effective_stages,
         |job| {
@@ -1099,14 +1120,14 @@ pub(super) fn build_job_search_overview_from_with_audit(
     );
     let platform_attribution = build_attribution(
         &current.jobs,
-        &current.messages,
+        &attribution_messages,
         &current.signals,
         &current.effective_stages,
         |job| platform_label(job).to_string(),
     );
     let query_attribution = build_attribution(
         &current.jobs,
-        &current.messages,
+        &attribution_messages,
         &current.signals,
         &current.effective_stages,
         |job| {
@@ -1123,7 +1144,7 @@ pub(super) fn build_job_search_overview_from_with_audit(
     );
     let greet_mode_attribution = build_attribution(
         &current.jobs,
-        &current.messages,
+        &attribution_messages,
         &current.signals,
         &current.effective_stages,
         |job| greet_mode_display_label(job.greet_mode.as_deref()),
@@ -1136,7 +1157,7 @@ pub(super) fn build_job_search_overview_from_with_audit(
     let mut greet_variant_attribution = if has_named_greet_variant {
         build_attribution(
             &current.jobs,
-            &current.messages,
+            &attribution_messages,
             &current.signals,
             &current.effective_stages,
             |job| {
@@ -1160,7 +1181,7 @@ pub(super) fn build_job_search_overview_from_with_audit(
     });
     let mut salary_band_attribution = build_attribution(
         &current.jobs,
-        &current.messages,
+        &attribution_messages,
         &current.signals,
         &current.effective_stages,
         |job| salary_band_label(&job.salary).to_string(),
@@ -1466,10 +1487,11 @@ mod tests {
         ];
         let job_refs: Vec<&JobDetail> = jobs.iter().collect();
         let msg_refs: Vec<&ChatMessageRecord> = msgs.iter().collect();
+        let msg_index = AttributionMessageIndex::from_messages(&msg_refs);
 
         let by_profile = build_attribution(
             &job_refs,
-            &msg_refs,
+            &msg_index,
             &HashMap::new(),
             &HashMap::new(),
             |j| j.profile_name.clone().unwrap_or_else(|| "未归属".into()),
