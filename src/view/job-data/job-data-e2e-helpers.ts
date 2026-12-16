@@ -120,6 +120,7 @@ export async function preloadJobDataLazyViews(): Promise<void> {
     import("./ChatThread"),
     import("./OfferComparisonDrawer"),
     import("./ConversionInsightsDrawer"),
+    import("./InterviewAgendaDrawer"),
   ]);
 }
 

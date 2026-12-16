@@ -97,8 +97,9 @@ describe("Tier 4: Real-World End-to-End Lifecycles", () => {
       await backend.emit("tray-action", "sync_boss");
     });
     await waitFor(() => expect(backend.commandCalls("sync_platform_status")).toHaveLength(1));
+    await screen.findByText(/BOSS 同步完成/);
 
-    fireEvent.click(await screen.findByText("架构师"));
+    fireEvent.click(await screen.findByRole("button", { name: "架构师" }));
     fireEvent.click(await screen.findByRole("button", { name: "填入面试时间" }));
     await waitFor(() => expect(screen.getByText(/已保存/)).toBeInTheDocument());
 

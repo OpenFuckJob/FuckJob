@@ -1,9 +1,10 @@
 import "@testing-library/jest-dom/vitest";
 import { configure } from "@testing-library/react";
 
-// React.lazy 路由在 2-4 核 CI Runner 首次冷加载时常超过 Testing Library 默认 1000ms，
-// 放宽异步查询上限至 5000ms 消除慢机冷导入偶发抖动（命中时仍即时返回，不拖慢正常测试）。
-configure({ asyncUtilTimeout: 5000 });
+// React.lazy 路由与懒加载抽屉（如 JobBrief / AnalysisReport）搭配 AntD v6 CSS-in-JS
+// 首次挂载在 2 核 CI Runner 并发负载下耗时可达 5–7s，放宽异步查询上限至 12000ms
+// （仍远低于 testTimeout: 30_000；命中时即时返回，不拖慢正常测试）。
+configure({ asyncUtilTimeout: 12_000 });
 
 // jsdom 没有实现 matchMedia，而 antd 的响应式栅格在挂载时就会调用它。
 // 缺了它，任何用到响应式布局的组件测试都会直接抛 TypeError。
