@@ -7,6 +7,8 @@
 
 use std::time::Duration;
 
+use chrono::{DateTime, Local};
+
 use crate::config::HumanizeConfig;
 use crate::logger;
 use crate::rpa::humanize::{roll, scoped_persona, Persona, PersonaGuard};
@@ -162,26 +164,37 @@ fn pick_legacy_gap_ms() -> u64 {
     3_000 + (roll() * 2_000.0).round() as u64
 }
 
-/// 可被停止请求打断的睡眠。返回 false 表示中途收到停止请求。
+/// 基于系统墙钟的可打断等待，返回 `false` 表示中途收到停止请求。
 ///
-/// 按秒切片而不是一觉睡到底：休息可能长达二十分钟，用户点了停止不该干等着。
-/// 不足一秒的尾巴直接睡掉，它不值得多绕一次判断
-async fn sleep_ms_interruptible(millis: u64) -> bool {
-    let whole_seconds = millis / 1_000;
-    for _ in 0..whole_seconds {
+/// 使用 `Local::now() >= deadline` 判定而非累计单调 sleep 次数：
+/// macOS 盒盖休眠期间 `tokio::time::sleep` 会暂停计数，按墙钟比对可在唤醒后立即收敛，
+/// 避免长休被休眠时长拉长（见 LESSONS.md #11）。
+async fn sleep_until_wall_clock(deadline: DateTime<Local>) -> bool {
+    loop {
         if is_job_task_stop_requested() {
             return false;
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        let now = Local::now();
+        if now >= deadline {
+            return true;
+        }
+        let remaining_ms = (deadline - now).num_milliseconds().max(0) as u64;
+        let tick_ms = remaining_ms.min(1_000).max(1);
+        tokio::time::sleep(Duration::from_millis(tick_ms)).await;
     }
-    if is_job_task_stop_requested() {
-        return false;
+}
+
+/// 可被停止请求打断的睡眠。返回 false 表示中途收到停止请求。
+///
+/// 按秒切片并基于墙钟 `Local::now() >= deadline` 收敛：休息可能长达二十分钟，
+/// 用户点了停止需在一秒内响应，且系统休眠唤醒后不拉长剩余等待。
+async fn sleep_ms_interruptible(millis: u64) -> bool {
+    if millis == 0 {
+        return !is_job_task_stop_requested();
     }
-    let remainder = millis % 1_000;
-    if remainder > 0 {
-        tokio::time::sleep(Duration::from_millis(remainder)).await;
-    }
-    true
+    let deadline =
+        Local::now() + chrono::Duration::milliseconds(millis.min(i64::MAX as u64) as i64);
+    sleep_until_wall_clock(deadline).await
 }
 
 #[cfg(test)]
@@ -306,5 +319,37 @@ mod tests {
             let gap = pick_legacy_gap_ms();
             assert!((3_000..=5_000).contains(&gap), "{gap}");
         }
+    }
+
+    #[test]
+    fn sleep_ms_interruptible_uses_wall_clock_deadline_and_respects_cancellation() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let _guard = crate::rpa::run_flow::enter_job_task_context(
+            "test-human-pace-wall-clock".into(),
+            Arc::clone(&cancelled),
+        );
+
+        // Past wall-clock deadline (e.g. after macOS sleep wake) returns immediately
+        let past = Local::now() - chrono::Duration::seconds(30);
+        assert!(rt.block_on(sleep_until_wall_clock(past)));
+
+        // Zero and short waits return true once deadline arrives
+        assert!(rt.block_on(sleep_ms_interruptible(0)));
+        let start = Local::now();
+        assert!(rt.block_on(sleep_ms_interruptible(40)));
+        assert!(Local::now() >= start + chrono::Duration::milliseconds(35));
+
+        // Cancellation interrupts even a multi-minute break immediately
+        cancelled.store(true, Ordering::SeqCst);
+        assert!(!rt.block_on(sleep_ms_interruptible(600_000)));
     }
 }

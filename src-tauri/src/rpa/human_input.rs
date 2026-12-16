@@ -129,6 +129,17 @@ pub fn click(page: &Page, element: &Element) -> Result<(), anyhow::Error> {
     }
 }
 
+/// `type_text` 的三态结果：
+/// - `Typed`：已完整逐字符输入目标元素；
+/// - `Fallback`：未启用拟人化或 CDP 输入不可用，调用方可清空后改走整段填入回退；
+/// - `Stopped`：输入前或输入中途收到任务停止请求，调用方必须立刻终止，严禁再走 JS 回退写入草稿。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeTextOutcome {
+    Typed,
+    Fallback,
+    Stopped,
+}
+
 /// 真实鼠标点击。任何一步不满足条件都返回 Err，交给调用方回退
 fn trusted_click(page: &Page, element: &Element, persona: &Persona) -> Result<(), anyhow::Error> {
     let viewport = read_viewport(page)?;
@@ -138,6 +149,10 @@ fn trusted_click(page: &Page, element: &Element, persona: &Persona) -> Result<()
     }
 
     let target = rect.click_point(roll(), roll());
+    if !is_point_hitting_element(element, target)? {
+        return Err(anyhow!("目标落点被其他元素遮挡，回退到 JS 点击"));
+    }
+
     let steps = persona.mouse_steps(roll());
     for point in approach_path(target, steps, (roll(), roll(), roll())) {
         page.dispatch_mouse_event("mouseMoved", point.0, point.1, None, None)?;
@@ -153,27 +168,65 @@ fn trusted_click(page: &Page, element: &Element, persona: &Persona) -> Result<()
     Ok(())
 }
 
-/// 逐字符敲进目标元素。返回 false 表示这条路走不通，调用方应当回退到原有写法。
+fn build_hit_test_script(point: (f64, f64)) -> String {
+    format!(
+        "const hit = document.elementFromPoint({}, {}); return Boolean(hit && (hit === this || this.contains(hit)));",
+        point.0, point.1
+    )
+}
+
+fn hit_test_allows_click(value: &Value) -> bool {
+    if value.get("subtype").and_then(Value::as_str) == Some("error") {
+        return false;
+    }
+    value
+        .get("value")
+        .unwrap_or(value)
+        .as_bool()
+        .unwrap_or(false)
+}
+
+fn is_point_hitting_element(element: &Element, point: (f64, f64)) -> Result<bool, anyhow::Error> {
+    if !point.0.is_finite() || !point.1.is_finite() {
+        return Ok(false);
+    }
+    let value = element.run_js(&build_hit_test_script(point))?;
+    Ok(hit_test_allows_click(&value))
+}
+
+/// 逐字符敲进目标元素。返回三态 [`TypeTextOutcome`]：
+/// - [`TypeTextOutcome::Typed`]：逐字输入完成；
+/// - [`TypeTextOutcome::Fallback`]：这条路走不通，调用方可清空后回退到原有整段填入；
+/// - [`TypeTextOutcome::Stopped`]：收到停止请求，调用方应立刻放弃并不再写入草稿。
 ///
 /// 只负责把字打进去，不负责发送——发送按钮的可用状态由站点自己的输入事件驱动，
 /// 而 CDP `Input.insertText` 触发的正是真实的 `beforeinput` / `input`
-pub fn type_text(page: &Page, element: &Element, text: &str) -> Result<bool, anyhow::Error> {
+pub fn type_text(
+    page: &Page,
+    element: &Element,
+    text: &str,
+) -> Result<TypeTextOutcome, anyhow::Error> {
+    if is_job_task_stop_requested() {
+        return Ok(TypeTextOutcome::Stopped);
+    }
     let Some(persona) = current_persona() else {
-        return Ok(false);
+        return Ok(TypeTextOutcome::Fallback);
     };
     if text.is_empty() {
-        return Ok(false);
+        return Ok(TypeTextOutcome::Fallback);
     }
     if element.focus().is_err() {
-        return Ok(false);
+        return Ok(TypeTextOutcome::Fallback);
     }
     sleep_ms(120 + (roll() * 380.0) as u64);
+    if is_job_task_stop_requested() {
+        return Ok(TypeTextOutcome::Stopped);
+    }
 
     for (index, character) in text.chars().enumerate() {
         if is_job_task_stop_requested() {
-            // 半截消息比不发更糟，但这里已经打进去的内容不会被发送——
-            // 发送动作在调用方，且停止请求同样会拦住它
-            return Ok(false);
+            // 停止请求必须与普通回退明确区分，防止调用方误走 JS fallback 把草稿填进输入框
+            return Ok(TypeTextOutcome::Stopped);
         }
         if page
             .run_cdp(
@@ -184,13 +237,19 @@ pub fn type_text(page: &Page, element: &Element, text: &str) -> Result<bool, any
         {
             // 第一个字符就失败说明这条路不通，交给调用方原样回退；
             // 打到一半才失败则已经产生了残缺内容，必须让调用方清干净重来
-            return Ok(false);
+            return Ok(TypeTextOutcome::Fallback);
         }
         sleep_ms(keystroke_delay_ms(&persona, character, index, roll(), roll()));
     }
 
+    if is_job_task_stop_requested() {
+        return Ok(TypeTextOutcome::Stopped);
+    }
     sleep_ms(persona.review_before_send_ms(roll()));
-    Ok(true)
+    if is_job_task_stop_requested() {
+        return Ok(TypeTextOutcome::Stopped);
+    }
+    Ok(TypeTextOutcome::Typed)
 }
 
 /// 敲下一个字符之后停多久。
@@ -526,5 +585,34 @@ mod tests {
 
     fn distance(from: (f64, f64), to: (f64, f64)) -> f64 {
         ((to.0 - from.0).powi(2) + (to.1 - from.1).powi(2)).sqrt()
+    }
+
+    #[test]
+    fn occlusion_hit_test_script_and_result_parser_guard_trusted_click() {
+        let script = build_hit_test_script((320.5, 480.25));
+        assert!(script.contains("document.elementFromPoint(320.5, 480.25)"));
+        assert!(script.contains("hit === this || this.contains(hit)"));
+
+        assert!(hit_test_allows_click(&json!({"type": "boolean", "value": true})));
+        assert!(hit_test_allows_click(&json!(true)));
+        assert!(!hit_test_allows_click(&json!({"type": "boolean", "value": false})));
+        assert!(!hit_test_allows_click(&json!(false)));
+        assert!(!hit_test_allows_click(&json!({"subtype": "error", "value": true})));
+        assert!(!hit_test_allows_click(&json!({"type": "undefined"})));
+
+        let source = include_str!("human_input.rs");
+        let start = source.find("fn trusted_click").unwrap();
+        let end = source[start..].find("fn build_hit_test_script").unwrap() + start;
+        let body = &source[start..end];
+        let hit_test = body.find("is_point_hitting_element").unwrap();
+        let dispatch = body.find("dispatch_mouse_event").unwrap();
+        assert!(hit_test < dispatch);
+    }
+
+    #[test]
+    fn type_text_outcome_variants_are_distinct() {
+        assert_ne!(TypeTextOutcome::Typed, TypeTextOutcome::Fallback);
+        assert_ne!(TypeTextOutcome::Typed, TypeTextOutcome::Stopped);
+        assert_ne!(TypeTextOutcome::Fallback, TypeTextOutcome::Stopped);
     }
 }

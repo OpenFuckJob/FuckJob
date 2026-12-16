@@ -375,6 +375,11 @@ async fn handle_conversation(
                 return Ok(());
             }
 
+            if !wait_before_reply(&config.reply_polling_config, &context).await {
+                logger::info("猎聘等待发送时机时任务已停止，本条模板回复未发送")?;
+                return Ok(());
+            }
+
             // 固定话术不过发送前体检：那是给模型生成内容做的体检，
             // 拿它去截断或否决用户的原话，只会让"固定回复"变得不固定
             if let Err(error) = send_resources(page, hit.resources) {
@@ -1536,5 +1541,20 @@ mod tests {
         assert!(!should_abort_reply_round(&anyhow::anyhow!(
             "消息发送失败：input-not-ready"
         )));
+    }
+
+    #[test]
+    fn liepin_template_reply_waits_before_sending() {
+        let source = include_str!("reply_unread.rs");
+        let start = source.find("ReplyRoute::Template(hit) =>").unwrap();
+        let end = source[start..].find("ReplyRoute::Skip(reason) =>").unwrap() + start;
+        let branch = &source[start..end];
+
+        let dry_run = branch.find("if limits.dry_run").unwrap();
+        let wait_call = branch.find("wait_before_reply(").unwrap();
+        let send_call = branch.find("send_resources(page, hit.resources)").unwrap();
+
+        assert!(dry_run < wait_call);
+        assert!(wait_call < send_call);
     }
 }

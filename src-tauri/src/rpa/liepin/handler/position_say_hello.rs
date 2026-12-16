@@ -479,6 +479,15 @@ pub async fn position_say_hello_on_page(
                         let _ = crate::dao::processed_job_dao::record(&db_id);
                         false
                     }
+                    Ok(GreetOutcome::SemanticFailed) => {
+                        // 与 BOSS 对齐：瞬时 LLM 复核报错仅本轮跳过，不写入 processed_job_dao，留待下轮重试
+                        stats.skipped_ai += 1;
+                        crate::task::update_current_task_progress(|progress| {
+                            progress.skip_ai += 1;
+                        });
+                        consecutive_greet_failures = 0;
+                        false
+                    }
                     Ok(GreetOutcome::Greeted) => {
                         stats.greeted += 1;
                         round_greeted += 1;
@@ -1155,13 +1164,23 @@ fn parse_company_from_card_text(card_text: &str, link_text: &str) -> Option<Stri
         .map(str::to_string)
 }
 
-/// 区分岗位未读到职责、规则过滤拒绝、语义复核拒绝和发送闸门拦截，避免统计为已沟通。
+/// 区分岗位未读到职责、规则过滤拒绝、明确语义拒绝、瞬时语义复核失败与发送闸门拦截，
+/// 避免把瞬时 LLM 失败永久记进已处理黑名单或统计为已沟通。
+#[derive(Debug, PartialEq, Eq)]
 enum GreetOutcome {
     Held,
     DetailMissing,
     RuleRejected(String),
     SemanticRejected,
+    SemanticFailed,
     Greeted,
+}
+
+impl GreetOutcome {
+    #[cfg(test)]
+    fn should_record_as_rejected(&self) -> bool {
+        matches!(self, Self::RuleRejected(_) | Self::SemanticRejected)
+    }
 }
 
 async fn greet_job(
@@ -1267,7 +1286,7 @@ async fn greet_job(
                             None,
                             None,
                         );
-                        return Ok(GreetOutcome::SemanticRejected);
+                        return Ok(GreetOutcome::SemanticFailed);
                     }
                 }
             }
@@ -1734,7 +1753,12 @@ fn send_text_resource(page: &Page, text: &str) -> Result<(), anyhow::Error> {
     install_request_recorder(page)?;
     unwrap_runtime_value(page.run_js_await(&build_mark_chat_input_script())?)?;
     if let Some(input) = page.ele(CHAT_INPUT_MARKER_SELECTOR)? {
-        let _ = human_input::type_text(page, &input, text);
+        if matches!(
+            human_input::type_text(page, &input, text),
+            Ok(human_input::TypeTextOutcome::Stopped)
+        ) {
+            return Err(anyhow::anyhow!("任务已停止，本条猎聘消息未发送"));
+        }
     }
     if is_job_task_stop_requested() {
         return Err(anyhow::anyhow!("任务已停止，本条猎聘消息未发送"));
@@ -2822,5 +2846,26 @@ mod tests {
                 "security challenge check must retain tab before returning: {window}"
             );
         }
+    }
+
+    #[test]
+    fn transient_semantic_llm_error_is_distinct_from_semantic_rejection_and_not_persisted() {
+        assert!(GreetOutcome::SemanticRejected.should_record_as_rejected());
+        assert!(!GreetOutcome::SemanticFailed.should_record_as_rejected());
+        assert!(!GreetOutcome::Held.should_record_as_rejected());
+        assert!(!GreetOutcome::DetailMissing.should_record_as_rejected());
+
+        let source = include_str!("position_say_hello.rs");
+        let start = source.find("Ok(GreetOutcome::SemanticFailed) =>").unwrap();
+        let end = source[start..].find("Ok(GreetOutcome::Greeted) =>").unwrap() + start;
+        let failed_arm = &source[start..end];
+        assert!(
+            !failed_arm.contains("processed_job_dao::record"),
+            "transient LLM failure must not permanently blacklist job in processed_job_dao"
+        );
+        assert!(
+            !failed_arm.contains("processed_job_ids.insert"),
+            "transient LLM failure must not insert into processed_job_ids"
+        );
     }
 }

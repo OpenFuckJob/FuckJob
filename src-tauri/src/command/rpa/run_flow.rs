@@ -539,10 +539,11 @@ fn notify_sync_highlights(
 }
 
 #[tauri::command]
-pub fn read_log_file(lines: Option<usize>) -> CommandResult<String> {
-    match logger::read_tail_lines(lines.unwrap_or(500)) {
-        Ok(content) => CommandResult::ok(content),
-        Err(error) => CommandResult::err(error.to_string()),
+pub async fn read_log_file(lines: Option<usize>) -> CommandResult<String> {
+    match tokio::task::spawn_blocking(move || logger::read_tail_lines(lines.unwrap_or(500))).await {
+        Ok(Ok(content)) => CommandResult::ok(content),
+        Ok(Err(error)) => CommandResult::err(error.to_string()),
+        Err(join_err) => CommandResult::err(format!("读取日志文件任务异常退出: {join_err}")),
     }
 }
 

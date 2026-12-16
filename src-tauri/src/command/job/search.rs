@@ -286,6 +286,27 @@ pub(super) fn search_workspace_records(
     analyses: &[InterviewJobAnalysis],
     limit: Option<usize>,
 ) -> Vec<WorkspaceSearchHit> {
+    search_workspace_records_with_jd_cleaner(
+        query,
+        jobs,
+        messages,
+        analyses,
+        limit,
+        crate::job_description::clean_text,
+    )
+}
+
+fn search_workspace_records_with_jd_cleaner<F>(
+    query: &str,
+    jobs: &[JobDetail],
+    messages: &[ChatMessageRecord],
+    analyses: &[InterviewJobAnalysis],
+    limit: Option<usize>,
+    mut clean_jd: F,
+) -> Vec<WorkspaceSearchHit>
+where
+    F: FnMut(&str, &str) -> String,
+{
     let tokens = tokenize_query(query);
     if tokens.is_empty() || jobs.is_empty() {
         return Vec::new();
@@ -434,8 +455,17 @@ pub(super) fn search_workspace_records(
             }
         }
 
-        if !job.detail.trim().is_empty() {
-            let cleaned_jd = crate::job_description::clean_text(&job.detail, &job.platform);
+        // 轻字段（标题/公司/标签/备注/轮次/Offer/聊天/分析）已集齐全部 query token 且
+        // 当前最高分已超过 JD 可能达到的上限（SCORE_JD + SAME_FIELD_ALL_TOKENS_BONUS）时，
+        // 跳过昂贵的 JD 清洗，避免热查询对全部岗位重复执行正则清洗。
+        let all_tokens_hit = job_token_hits.iter().all(|&hit| hit);
+        let jd_can_win = candidates
+            .iter()
+            .map(|m| m.score)
+            .max()
+            .is_none_or(|best| best <= SCORE_JD + SAME_FIELD_ALL_TOKENS_BONUS);
+        if !job.detail.trim().is_empty() && (!all_tokens_hit || jd_can_win) {
+            let cleaned_jd = clean_jd(&job.detail, &job.platform);
             let jd_text = if cleaned_jd.trim().is_empty() {
                 job.detail.clone()
             } else {
@@ -502,23 +532,24 @@ pub(super) fn search_workspace_records(
 
 /// 跨岗位标题/公司/笔记/轮次复盘/Offer/聊天记录/AI分析/JD 全文检索，供全局命令面板实时搜索。
 #[tauri::command]
-pub fn search_job_workspace(
+pub async fn search_job_workspace(
     query: String,
     limit: Option<usize>,
 ) -> CommandResult<Vec<WorkspaceSearchHit>> {
     if query.trim().is_empty() {
         return CommandResult::ok(Vec::new());
     }
-    let jobs = job_detail_dao::try_list_shared();
-    let messages = chat_message_dao::try_list_shared();
-    let analyses = analysis_dao::try_list_shared();
-    CommandResult::ok(search_workspace_records(
-        &query,
-        &jobs,
-        &messages,
-        &analyses,
-        limit,
-    ))
+    match tokio::task::spawn_blocking(move || {
+        let jobs = job_detail_dao::try_list_shared();
+        let messages = chat_message_dao::try_list_shared();
+        let analyses = analysis_dao::try_list_shared();
+        search_workspace_records(&query, &jobs, &messages, &analyses, limit)
+    })
+    .await
+    {
+        Ok(hits) => CommandResult::ok(hits),
+        Err(join_err) => CommandResult::err(format!("工作台检索任务异常退出: {join_err}")),
+    }
 }
 
 #[cfg(test)]
@@ -827,5 +858,34 @@ mod tests {
         assert_eq!(cross[0].job_id, "j-tags");
         assert_eq!(cross[0].match_field, "company");
         assert_eq!(cross[0].score, SCORE_COMPANY);
+    }
+
+    #[test]
+    fn lazily_skips_jd_cleaning_when_light_fields_already_match_all_tokens() {
+        let mut light_hit = job("j-light", "Rust 系统工程师", "星辰科技", "2026-12-03 10:00:00");
+        light_hit.detail = "冗长的 JD 正文，包含 Rust 与星辰".into();
+
+        let mut partial_light = job("j-partial", "Rust 工程师", "极光科技", "2026-12-03 10:00:00");
+        partial_light.detail = "岗位要求：星辰分布式存储内核经验".into();
+
+        let mut clean_calls = Vec::new();
+        let hits = search_workspace_records_with_jd_cleaner(
+            "rust 星辰",
+            &[light_hit, partial_light],
+            &[],
+            &[],
+            None,
+            |detail, platform| {
+                clean_calls.push(detail.to_string());
+                crate::job_description::clean_text(detail, platform)
+            },
+        );
+
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].job_id, "j-light");
+        assert_eq!(hits[1].job_id, "j-partial");
+        // Only j-partial lacked "星辰" in light fields, so clean_text ran once instead of twice
+        assert_eq!(clean_calls.len(), 1);
+        assert!(clean_calls[0].contains("极光") || clean_calls[0].contains("星辰分布式"));
     }
 }

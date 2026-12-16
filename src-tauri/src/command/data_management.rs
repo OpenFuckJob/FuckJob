@@ -295,14 +295,19 @@ impl BackupStoreOps for GlobalDaoOps {
 }
 
 #[tauri::command]
-pub fn export_data_bundle(
+pub async fn export_data_bundle(
     app_handle: tauri::AppHandle,
     path: String,
     include_config: bool,
 ) -> CommandResult<ExportManifest> {
-    match export_data_bundle_inner(&app_handle, &path, include_config) {
-        Ok(manifest) => CommandResult::ok(manifest),
-        Err(err) => CommandResult::err(err),
+    match tokio::task::spawn_blocking(move || {
+        export_data_bundle_inner(&app_handle, &path, include_config)
+    })
+    .await
+    {
+        Ok(Ok(manifest)) => CommandResult::ok(manifest),
+        Ok(Err(err)) => CommandResult::err(err),
+        Err(join_err) => CommandResult::err(format!("导出数据备份任务异常退出: {join_err}")),
     }
 }
 
@@ -507,10 +512,11 @@ fn export_bundle_with_ops(
 }
 
 #[tauri::command]
-pub fn inspect_data_bundle(path: String) -> CommandResult<ExportManifest> {
-    match inspect_data_bundle_inner(&path) {
-        Ok(manifest) => CommandResult::ok(manifest),
-        Err(err) => CommandResult::err(err),
+pub async fn inspect_data_bundle(path: String) -> CommandResult<ExportManifest> {
+    match tokio::task::spawn_blocking(move || inspect_data_bundle_inner(&path)).await {
+        Ok(Ok(manifest)) => CommandResult::ok(manifest),
+        Ok(Err(err)) => CommandResult::err(err),
+        Err(join_err) => CommandResult::err(format!("读取备份信息任务异常退出: {join_err}")),
     }
 }
 
@@ -553,15 +559,20 @@ fn inspect_data_bundle_inner(archive_path: &str) -> Result<ExportManifest> {
 }
 
 #[tauri::command]
-pub fn import_data_bundle(
+pub async fn import_data_bundle(
     app_handle: tauri::AppHandle,
     path: String,
     strategy: ImportStrategy,
     import_config: bool,
 ) -> CommandResult<ImportResultStats> {
-    match import_data_bundle_inner(&app_handle, &path, strategy, import_config) {
-        Ok(stats) => CommandResult::ok(stats),
-        Err(err) => CommandResult::err(err),
+    match tokio::task::spawn_blocking(move || {
+        import_data_bundle_inner(&app_handle, &path, strategy, import_config)
+    })
+    .await
+    {
+        Ok(Ok(stats)) => CommandResult::ok(stats),
+        Ok(Err(err)) => CommandResult::err(err),
+        Err(join_err) => CommandResult::err(format!("导入数据备份任务异常退出: {join_err}")),
     }
 }
 
@@ -818,6 +829,7 @@ impl PreImportSnapshot {
         );
         if let Some((cfg_path, cfg_bytes)) = self.app_config_backup {
             record("app_config", restore_raw_file(&cfg_path, &cfg_bytes));
+            crate::config::invalidate_config_cache();
         }
 
         ops.clear_caches();

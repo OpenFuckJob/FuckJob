@@ -28,17 +28,17 @@ const STARTUP_GRACE_SECS: u64 = 5;
 
 const TIME_PATTERN: &str = concat!(
     "(?:",
-    "(?:(?P<meridiem>凌晨|早上|早晨|上午|中午|下午|傍晚|晚上|晚)\\s*)?",
+    "(?:(?P<meridiem>凌晨|早上|早晨|早|上午|中午|下午|傍晚|晚上|晚间|晚)\\s*)?",
     "(?P<hour>\\d{1,2})[:：](?P<minute>\\d{2})(?:[:：]\\d{2})?",
     "|",
-    "(?:(?P<cn_meridiem>凌晨|早上|早晨|上午|中午|下午|傍晚|晚上|晚)\\s*)?",
+    "(?:(?P<cn_meridiem>凌晨|早上|早晨|早|上午|中午|下午|傍晚|晚上|晚间|晚)\\s*)?",
     "(?P<cn_hour>\\d{1,2}|二十[一二三]?|十[一二三四五六七八九]?|[一二两三四五六七八九零])\\s*[点時时]\\s*",
     "(?:(?P<half>半)|(?P<min_fen>\\d{1,2})\\s*分|(?P<min_two>\\d{2})|(?P<quarter>一刻|三刻)|整)?",
     ")"
 );
 
 const TIME_WITH_MERIDIEM_PATTERN: &str = concat!(
-    "(?P<meridiem>凌晨|早上|早晨|上午|中午|下午|傍晚|晚上|晚)\\s*(?:",
+    "(?P<meridiem>凌晨|早上|早晨|早|上午|中午|下午|傍晚|晚上|晚间|晚)\\s*(?:",
     "(?P<hour>\\d{1,2})[:：](?P<minute>\\d{2})(?:[:：]\\d{2})?",
     "|",
     "(?P<cn_hour>\\d{1,2}|二十[一二三]?|十[一二三四五六七八九]?|[一二两三四五六七八九零])\\s*[点時时]\\s*",
@@ -49,6 +49,7 @@ const TIME_WITH_MERIDIEM_PATTERN: &str = concat!(
 static FULL_NUMERIC_RE: OnceLock<Regex> = OnceLock::new();
 static FULL_CN_RE: OnceLock<Regex> = OnceLock::new();
 static RELATIVE_CN_RE: OnceLock<Regex> = OnceLock::new();
+static WEEKDAY_CN_RE: OnceLock<Regex> = OnceLock::new();
 static SHORT_CN_RE: OnceLock<Regex> = OnceLock::new();
 static SHORT_NUMERIC_RE: OnceLock<Regex> = OnceLock::new();
 static SHORT_NUMERIC_MERIDIEM_RE: OnceLock<Regex> = OnceLock::new();
@@ -79,6 +80,15 @@ fn relative_cn_re() -> &'static Regex {
             r"(?P<rel>大后天|今天|今日|明天|明日|后天)\s*{TIME_PATTERN}"
         ))
         .expect("relative Chinese datetime regex")
+    })
+}
+
+fn weekday_cn_re() -> &'static Regex {
+    WEEKDAY_CN_RE.get_or_init(|| {
+        Regex::new(&format!(
+            r"(?:(?P<prefix>上|本|这|下)个?)?(?:星期|礼拜|周)(?P<wd>[一二三四五六日天])\s*{TIME_PATTERN}"
+        ))
+        .expect("weekday Chinese datetime regex")
     })
 }
 
@@ -144,7 +154,7 @@ fn parse_hour_token(token: &str) -> Option<u32> {
 
 fn apply_meridiem(hour: u32, meridiem: Option<&str>) -> Option<u32> {
     let adjusted = match meridiem {
-        Some("下午" | "傍晚" | "晚上" | "晚") if (1..12).contains(&hour) => hour + 12,
+        Some("下午" | "傍晚" | "晚上" | "晚间" | "晚") if (1..12).contains(&hour) => hour + 12,
         Some("中午") if (1..=5).contains(&hour) => hour + 12,
         Some("凌晨") if hour == 12 => 0,
         _ => hour,
@@ -248,6 +258,61 @@ fn resolve_relative_cn_captures(
     )
 }
 
+/// 解析中文周几日期（与 `command/job.rs` 约面提示口径对齐）：
+/// - `本周X` / `这周X`：落在 `base` 所在自然周（周一至周日）的周 X；
+/// - `下周X`：落在 `base` 下一自然周（周一至周日）的周 X；
+/// - 裸 `周X` / `星期X` / `礼拜X`：从 `base` 当天起算最近的周 X（含当天，偏移 0..=6 天）；
+/// - 显式拒绝 `上周X`、`下下周X` 等非本周/下周表达，避免误匹配过去或歧义日期。
+fn resolve_weekday_cn_match(
+    text: &str,
+    base: DateTime<Local>,
+) -> Option<(usize, usize, DateTime<Local>)> {
+    for caps in weekday_cn_re().captures_iter(text) {
+        let full = caps.get(0)?;
+        if let Some(prev_char) = text[..full.start()].chars().next_back() {
+            if matches!(prev_char, '上' | '下' | '本' | '这') {
+                continue;
+            }
+        }
+        let prefix = caps.name("prefix").map(|m| m.as_str());
+        if prefix == Some("上") {
+            continue;
+        }
+        let target_wd: i64 = match caps.name("wd")?.as_str() {
+            "一" => 0,
+            "二" => 1,
+            "三" => 2,
+            "四" => 3,
+            "五" => 4,
+            "六" => 5,
+            "日" | "天" => 6,
+            _ => continue,
+        };
+        let Some((hour, minute)) = extract_hour_minute(&caps) else {
+            continue;
+        };
+        let base_date = base.date_naive();
+        let base_wd = i64::from(base_date.weekday().num_days_from_monday());
+        let day_offset = match prefix {
+            Some("本" | "这") => target_wd - base_wd,
+            Some("下") => 7 + target_wd - base_wd,
+            None => (target_wd - base_wd).rem_euclid(7),
+            _ => continue,
+        };
+        let target_date = base_date + Duration::days(day_offset);
+        if let Some(dt) = build_local_datetime(
+            target_date.year(),
+            target_date.month(),
+            target_date.day(),
+            hour,
+            minute,
+        ) {
+            return Some((full.start(), full.end(), dt));
+        }
+    }
+    None
+}
+
 fn parse_timestamp_local(raw: &str) -> Option<DateTime<Local>> {
     let text = raw.trim();
     if text.is_empty() {
@@ -283,26 +348,30 @@ fn job_anchor_datetime(job: &JobDetail) -> Option<DateTime<Local>> {
     parse_timestamp_local(&job.updated_at).or_else(|| parse_timestamp_local(&job.created_at))
 }
 
-/// 若文本整体为可无歧义解析的中文相对日期（`今天`/`明天`/`后天`/`大后天` + 具体时刻），
-/// 则按 `now` 固化为标准 `"YYYY-MM-DD HH:MM"`；已明确日期或无法解析的自由文本保持原样。
+/// 若文本整体为可无歧义解析的中文相对日期（`今天`/`明天`/`后天`/`大后天` 或
+/// `本周X`/`这周X`/`下周X`/`周X` + 具体时刻），则按 `now` 固化为标准 `"YYYY-MM-DD HH:MM"`；
+/// 已明确日期或无法解析的自由文本保持原样。
 pub(crate) fn normalize_relative_interview_time(raw: &str, now: DateTime<Local>) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return raw.to_string();
     }
-    let Some(caps) = relative_cn_re().captures(trimmed) else {
-        return raw.to_string();
-    };
-    let Some(full) = caps.get(0) else {
-        return raw.to_string();
-    };
-    if full.start() != 0 || full.end() != trimmed.len() {
-        return raw.to_string();
+    if let Some(caps) = relative_cn_re().captures(trimmed) {
+        if let Some(full) = caps.get(0) {
+            if full.start() == 0 && full.end() == trimmed.len() {
+                return match resolve_relative_cn_captures(&caps, now) {
+                    Some(dt) => dt.format("%Y-%m-%d %H:%M").to_string(),
+                    None => raw.to_string(),
+                };
+            }
+        }
     }
-    match resolve_relative_cn_captures(&caps, now) {
-        Some(dt) => dt.format("%Y-%m-%d %H:%M").to_string(),
-        None => raw.to_string(),
+    if let Some((start, end, dt)) = resolve_weekday_cn_match(trimmed, now) {
+        if start == 0 && end == trimmed.len() {
+            return dt.format("%Y-%m-%d %H:%M").to_string();
+        }
     }
+    raw.to_string()
 }
 
 /// 将面试时间文本解析为本地精确时刻；缺少明确日期或时刻的模糊备注一律返回 `None`。
@@ -360,6 +429,10 @@ pub(crate) fn parse_interview_local_datetime(
         let day = caps.name("day")?.as_str().parse::<u32>().ok()?;
         let (hour, minute) = extract_hour_minute(&caps)?;
         return resolve_short_month_day(month, day, hour, minute, base);
+    }
+
+    if let Some((_, _, dt)) = resolve_weekday_cn_match(text, base) {
+        return Some(dt);
     }
 
     None
@@ -1184,7 +1257,10 @@ mod tests {
             "待 HR 确认时间",
             "今天下午",
             "明天再说",
-            "周五 15:00 一面",
+            "周五一面",
+            "本周四下午",
+            "上周三 14:00",
+            "下下周一 10:00",
             "2026-12-05",
             "2026-02-30 14:00",
             "2026-12-05 25:00",
@@ -1784,5 +1860,107 @@ mod tests {
             detect_interview_conflicts(&[overlap_10m_1, far_5h], now, 999).len(),
             0
         );
+    }
+
+    #[test]
+    fn parses_normalizes_reminds_and_detects_conflicts_for_chinese_weekday_interviews() {
+        // 2026-12-02 is Wednesday
+        let wed = local_dt(2026, 12, 2, 10, 0);
+        // 2026-12-06 is Sunday
+        let sun = local_dt(2026, 12, 6, 10, 0);
+
+        // Same-week prefixes ("本周X" / "这周X")
+        assert_eq!(
+            parse_interview_local_datetime("本周四 14:00", wed, None),
+            Some(local_dt(2026, 12, 3, 14, 0))
+        );
+        assert_eq!(
+            parse_interview_local_datetime("这周日下午两点半", wed, None),
+            Some(local_dt(2026, 12, 6, 14, 30))
+        );
+        // Next-week prefix ("下周X") from Wednesday and from Sunday
+        assert_eq!(
+            parse_interview_local_datetime("下周一 14:00", wed, None),
+            Some(local_dt(2026, 12, 7, 14, 0))
+        );
+        assert_eq!(
+            parse_interview_local_datetime("下周一 14:00", sun, None),
+            Some(local_dt(2026, 12, 7, 14, 0))
+        );
+        assert_eq!(
+            parse_interview_local_datetime("下星期二晚间8点", wed, None),
+            Some(local_dt(2026, 12, 8, 20, 0))
+        );
+        // Bare weekday ("周X" / "星期X" / "礼拜X"): nearest on or after anchor date
+        assert_eq!(
+            parse_interview_local_datetime("周三 10:30", wed, None),
+            Some(local_dt(2026, 12, 2, 10, 30))
+        );
+        assert_eq!(
+            parse_interview_local_datetime("周五 15:00 一面", wed, None),
+            Some(local_dt(2026, 12, 4, 15, 0))
+        );
+        assert_eq!(
+            parse_interview_local_datetime("周一 10:00", wed, None),
+            Some(local_dt(2026, 12, 7, 10, 0))
+        );
+        assert_eq!(
+            parse_interview_local_datetime("礼拜天上午9点半", wed, None),
+            Some(local_dt(2026, 12, 6, 9, 30))
+        );
+
+        // One-click accept normalization pins exact YYYY-MM-DD HH:MM while keeping freeform untouched
+        assert_eq!(
+            normalize_relative_interview_time("本周四 14:00", wed),
+            "2026-12-03 14:00"
+        );
+        assert_eq!(
+            normalize_relative_interview_time("下周一 14:00", wed),
+            "2026-12-07 14:00"
+        );
+        assert_eq!(
+            normalize_relative_interview_time("周三 10:30", wed),
+            "2026-12-02 10:30"
+        );
+        assert_eq!(
+            normalize_relative_interview_time("周三 10:00 或 周四 14:00", wed),
+            "周三 10:00 或 周四 14:00"
+        );
+        assert_eq!(
+            normalize_relative_interview_time("上周三 14:00", wed),
+            "上周三 14:00"
+        );
+
+        // Anchored weekday reminders fire on schedule and participate in conflict detection
+        let mut job_thu = sample_job("boss:wd-1", "boss", "星辰科技", "Rust 工程师");
+        job_thu.created_at = "2026-12-02 10:00:00".into();
+        job_thu.updated_at = "2026-12-02 10:00:00".into();
+        job_thu.interview_at = Some("本周四 14:00".into());
+
+        let mut job_conflict = sample_job("liepin:wd-2", "liepin", "极光云", "后端专家");
+        job_conflict.created_at = "2026-12-02 11:00:00".into();
+        job_conflict.updated_at = "2026-12-02 11:00:00".into();
+        job_conflict.interview_at = Some("周四 14:20".into());
+
+        let check_now = local_dt(2026, 12, 3, 13, 40);
+        let due = collect_due_interview_reminders(
+            &[job_thu.clone(), job_conflict.clone()],
+            check_now,
+            30,
+            &HashSet::new(),
+        );
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].job_id, "boss:wd-1");
+        assert_eq!(due[0].starts_at, local_dt(2026, 12, 3, 14, 0));
+
+        let conflicts = detect_interview_conflicts(
+            &[job_thu, job_conflict],
+            check_now,
+            DEFAULT_INTERVIEW_CONFLICT_BUFFER_MINUTES,
+        );
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].first.job_id, "boss:wd-1");
+        assert_eq!(conflicts[0].second.job_id, "liepin:wd-2");
+        assert_eq!(conflicts[0].gap_minutes, 20);
     }
 }
