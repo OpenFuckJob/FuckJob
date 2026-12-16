@@ -153,6 +153,7 @@ fn manual_review_resolve_and_clear_handle_missing_and_existing_items() {
 
 #[test]
 fn unmapped_liepin_chat_messages_persist_and_query_by_conversation() {
+    let _guard = GLOBAL_DAO_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     ensure_dao_init();
 
     // T2-CF12-04: unmapped Liepin IM message (job_id = "") keyed by liepin:{imid}:{mid}

@@ -46,33 +46,61 @@ collect_artifacts() {
     local version="$1"
     local output_dir="releases/${version}"
     local platform="$2"
+    local mode="${3:-native}"
+    local bundle_dir="src-tauri/target/release/bundle"
+
+    if [[ "$mode" == "cross" ]]; then
+        case "$platform" in
+            linux)   bundle_dir="src-tauri/target/x86_64-unknown-linux-gnu/release/bundle" ;;
+            windows) bundle_dir="src-tauri/target/x86_64-pc-windows-gnu/release/bundle" ;;
+        esac
+    fi
 
     mkdir -p "${output_dir}/${platform}"
 
     case "$platform" in
         darwin)
-            local dmg=$(find src-tauri/target/release/bundle/dmg -name "*.dmg" 2>/dev/null | head -1)
-            [[ -n "$dmg" ]] && cp "$dmg" "${output_dir}/${platform}/"
+            local dmg=""
+            dmg=$(find "${bundle_dir}/dmg" -name "*.dmg" 2>/dev/null | head -1 || true)
+            if [[ -n "$dmg" ]]; then
+                cp "$dmg" "${output_dir}/${platform}/"
+            fi
 
-            local app_dir=$(find src-tauri/target/release/bundle/app -name "*.app" 2>/dev/null | head -1)
+            local app_dir=""
+            app_dir=$(find "${bundle_dir}/macos" -name "*.app" 2>/dev/null | head -1 || true)
+            if [[ -z "$app_dir" ]]; then
+                app_dir=$(find "${bundle_dir}/app" -name "*.app" 2>/dev/null | head -1 || true)
+            fi
             if [[ -n "$app_dir" ]]; then
                 tar -czf "${output_dir}/${platform}/$(basename "$app_dir").tar.gz" -C "$(dirname "$app_dir")" "$(basename "$app_dir")"
             fi
 
             ;;
         linux)
-            local appimage=$(find src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/appimage -name "*.AppImage" 2>/dev/null | head -1)
-            [[ -n "$appimage" ]] && cp "$appimage" "${output_dir}/${platform}/"
+            local appimage=""
+            appimage=$(find "${bundle_dir}/appimage" -name "*.AppImage" 2>/dev/null | head -1 || true)
+            if [[ -n "$appimage" ]]; then
+                cp "$appimage" "${output_dir}/${platform}/"
+            fi
 
-            local deb=$(find src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/deb -name "*.deb" 2>/dev/null | head -1)
-            [[ -n "$deb" ]] && cp "$deb" "${output_dir}/${platform}/"
+            local deb=""
+            deb=$(find "${bundle_dir}/deb" -name "*.deb" 2>/dev/null | head -1 || true)
+            if [[ -n "$deb" ]]; then
+                cp "$deb" "${output_dir}/${platform}/"
+            fi
             ;;
         windows)
-            local exe=$(find src-tauri/target/x86_64-pc-windows-gnu/release/bundle/nsis -name "*.exe" 2>/dev/null | head -1)
-            [[ -n "$exe" ]] && cp "$exe" "${output_dir}/${platform}/"
+            local exe=""
+            exe=$(find "${bundle_dir}/nsis" -name "*.exe" 2>/dev/null | head -1 || true)
+            if [[ -n "$exe" ]]; then
+                cp "$exe" "${output_dir}/${platform}/"
+            fi
 
-            local msi=$(find src-tauri/target/x86_64-pc-windows-gnu/release/bundle -name "*.msi" 2>/dev/null | head -1)
-            [[ -n "$msi" ]] && cp "$msi" "${output_dir}/${platform}/"
+            local msi=""
+            msi=$(find "${bundle_dir}/msi" -name "*.msi" 2>/dev/null | head -1 || true)
+            if [[ -n "$msi" ]]; then
+                cp "$msi" "${output_dir}/${platform}/"
+            fi
             ;;
     esac
 
@@ -137,7 +165,7 @@ build_all() {
 
     if [[ "$os" == "Darwin" ]]; then
         build_macos
-        collect_artifacts "$version" "darwin"
+        collect_artifacts "$version" "darwin" "native"
         log_warn "Linux/Windows 交叉编译仅生成 Rust 二进制文件，不包含安装包"
         log_warn "请在对应平台运行 ./build.sh linux 或 ./build.sh windows 获取完整安装包"
     else
@@ -156,17 +184,17 @@ case "$PLATFORM" in
     macos|mac|macOS)
         version=$(get_version)
         build_macos
-        collect_artifacts "$version" "darwin"
+        collect_artifacts "$version" "darwin" "native"
         ;;
     linux)
         version=$(get_version)
         os="$(uname -s)"
         if [[ "$os" == "Linux" ]]; then
             build_linux_native
-            collect_artifacts "$version" "linux"
+            collect_artifacts "$version" "linux" "native"
         else
             build_linux_cross
-            collect_artifacts "$version" "linux"
+            collect_artifacts "$version" "linux" "cross"
         fi
         ;;
     windows)
@@ -174,10 +202,11 @@ case "$PLATFORM" in
         os="$(uname -s)"
         if [[ "$os" == *"MINGW"* || "$os" == *"MSYS"* || "$os" == *"CYGWIN"* ]]; then
             build_windows_native
+            collect_artifacts "$version" "windows" "native"
         else
             build_windows_cross
+            collect_artifacts "$version" "windows" "cross"
         fi
-        collect_artifacts "$version" "windows"
         ;;
     all)
         build_all
@@ -186,9 +215,9 @@ case "$PLATFORM" in
         version=$(get_version)
         os="$(uname -s)"
         case "$os" in
-            Darwin)  build_macos; collect_artifacts "$version" "darwin" ;;
-            Linux)   build_linux_native; collect_artifacts "$version" "linux" ;;
-            MINGW*|MSYS*|CYGWIN*) build_windows_native; collect_artifacts "$version" "windows" ;;
+            Darwin)  build_macos; collect_artifacts "$version" "darwin" "native" ;;
+            Linux)   build_linux_native; collect_artifacts "$version" "linux" "native" ;;
+            MINGW*|MSYS*|CYGWIN*) build_windows_native; collect_artifacts "$version" "windows" "native" ;;
             *) log_error "未知平台: $os"; exit 1 ;;
         esac
         ;;

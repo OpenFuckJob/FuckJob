@@ -22,7 +22,7 @@
 ## 验证命令
 
 ```bash
-pnpm build          # 前端 + tauri 构建（在仓库根目录）
+pnpm build          # 前端 TypeScript 校验 + Vite 打包（在仓库根目录）
 cd src-tauri && cargo check   # Rust 快速检查
 ```
 
