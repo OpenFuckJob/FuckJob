@@ -3,7 +3,8 @@
 //! 隐私边界：默认完全关闭；仅在用户主动启用并填写目标 Webhook URL 后，
 //! 才向用户显式配置的地址发送轻量通知（待人工处理 / 风控中断 / 收到 HR 回复）。
 
-use std::sync::OnceLock;
+use std::net::SocketAddr;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -17,6 +18,7 @@ static HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 static NOTIFY_WORKER: OnceLock<std::sync::mpsc::SyncSender<NotifyJob>> = OnceLock::new();
 
 const NOTIFY_QUEUE_CAPACITY: usize = 64;
+const MAX_WEBHOOK_RESPONSE_BYTES: usize = 64 * 1024;
 
 struct NotifyJob {
     provider: NotificationProvider,
@@ -27,10 +29,49 @@ struct NotifyJob {
     log_ctx: crate::logger::LogContext,
 }
 
+struct SafeWebhookDnsResolver;
+
+impl reqwest::dns::Resolve for SafeWebhookDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs = resolve_and_validate_webhook_host(&host).await.map_err(|msg| {
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    msg,
+                )) as Box<dyn std::error::Error + Send + Sync>
+            })?;
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+fn validate_resolved_addrs(addrs: Vec<SocketAddr>) -> Result<Vec<SocketAddr>, String> {
+    if addrs.is_empty() {
+        return Err("Webhook 域名解析无有效地址".to_string());
+    }
+    if addrs.iter().any(|addr| is_blocked_webhook_ip(addr.ip())) {
+        return Err("Webhook 地址不允许指向本机或链路本地地址".to_string());
+    }
+    Ok(addrs)
+}
+
+async fn resolve_and_validate_webhook_host(host: &str) -> Result<Vec<SocketAddr>, String> {
+    if is_blocked_webhook_host(host) {
+        return Err("Webhook 地址不允许指向本机或链路本地地址".to_string());
+    }
+    let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host, 0))
+        .await
+        .map_err(|error| format!("Webhook 域名解析失败：{error}"))?
+        .collect();
+    validate_resolved_addrs(resolved)
+}
+
 fn shared_http_client() -> &'static reqwest::Client {
     HTTP_CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
+            .dns_resolver(Arc::new(SafeWebhookDnsResolver))
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 if attempt.previous().len() >= 5 {
                     attempt.error("Webhook 重定向次数过多")
@@ -41,7 +82,7 @@ fn shared_http_client() -> &'static reqwest::Client {
                 }
             }))
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
+            .expect("构建 Webhook HTTP 客户端失败")
     })
 }
 
@@ -264,13 +305,19 @@ pub fn should_send_webhook_direct(config: &NotificationConfig) -> bool {
 
 fn is_blocked_webhook_ip(ip: std::net::IpAddr) -> bool {
     match ip {
-        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_link_local() || v4.is_unspecified(),
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+        }
         std::net::IpAddr::V6(v6) => {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_blocked_webhook_ip(std::net::IpAddr::V4(mapped));
             }
             let is_link_local = (v6.segments()[0] & 0xffc0) == 0xfe80;
-            v6.is_loopback() || v6.is_unspecified() || is_link_local
+            v6.is_loopback() || v6.is_unspecified() || is_link_local || v6.is_multicast()
         }
     }
 }
@@ -431,7 +478,25 @@ pub(crate) fn check_provider_response(
     Ok(())
 }
 
-async fn send_webhook_normalized(
+async fn read_response_text_limited(mut response: reqwest::Response, max_bytes: usize) -> String {
+    let mut buf = Vec::new();
+    while let Ok(Some(chunk)) = response.chunk().await {
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        if chunk.len() <= remaining {
+            buf.extend_from_slice(&chunk);
+        } else {
+            buf.extend_from_slice(&chunk[..remaining]);
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+async fn send_webhook_with_client(
+    client: &reqwest::Client,
     provider: NotificationProvider,
     url: &str,
     event: NotificationEvent,
@@ -439,21 +504,31 @@ async fn send_webhook_normalized(
     body: &str,
 ) -> Result<(), String> {
     let payload = build_webhook_payload(provider, event, title, body);
-    let response = shared_http_client()
+    let response = client
         .post(url)
         .json(&payload)
         .send()
         .await
-        .map_err(|error| format!("发送通知失败：{error}"))?;
+        .map_err(|error| format!("发送通知失败：{}", error.without_url()))?;
     if !response.status().is_success() {
         let status = response.status();
-        let detail = response.text().await.unwrap_or_default();
+        let detail = read_response_text_limited(response, MAX_WEBHOOK_RESPONSE_BYTES).await;
         let snippet: String = detail.chars().take(120).collect();
         return Err(format!("通知接口返回错误状态 {status}：{snippet}"));
     }
-    let response_body = response.text().await.unwrap_or_default();
+    let response_body = read_response_text_limited(response, MAX_WEBHOOK_RESPONSE_BYTES).await;
     check_provider_response(provider, &response_body)?;
     Ok(())
+}
+
+async fn send_webhook_normalized(
+    provider: NotificationProvider,
+    url: &str,
+    event: NotificationEvent,
+    title: &str,
+    body: &str,
+) -> Result<(), String> {
+    send_webhook_with_client(shared_http_client(), provider, url, event, title, body).await
 }
 
 /// 异步发送一条 Webhook 通知并返回可读结果（测试按钮用）。
@@ -477,7 +552,11 @@ async fn send_webhook_unchecked(
     body: &str,
 ) -> Result<(), String> {
     let url = normalize_webhook_url_inner(provider, webhook_url, true)?;
-    send_webhook_normalized(provider, &url, event, title, body).await
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("build test webhook client");
+    send_webhook_with_client(&client, provider, &url, event, title, body).await
 }
 
 fn enqueue_webhook(
@@ -1068,5 +1147,86 @@ mod tests {
                 "validate_webhook_url should allow {allowed}"
             );
         }
+    }
+
+    #[test]
+    fn dns_ssrf_guard_rejects_blocked_and_mixed_resolved_addresses() {
+        let public_addr: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let loopback_v4: SocketAddr = "127.0.0.1:9876".parse().unwrap();
+        let loopback_v6: SocketAddr = "[::1]:9876".parse().unwrap();
+        let mapped_v6: SocketAddr = "[::ffff:127.0.0.1]:9876".parse().unwrap();
+        let link_local_v4: SocketAddr = "169.254.169.254:80".parse().unwrap();
+        let link_local_v6: SocketAddr = "[fe80::1]:80".parse().unwrap();
+        let unspecified: SocketAddr = "0.0.0.0:80".parse().unwrap();
+
+        assert!(validate_resolved_addrs(vec![public_addr]).is_ok());
+        assert!(validate_resolved_addrs(vec![]).is_err());
+
+        for blocked in [
+            loopback_v4,
+            loopback_v6,
+            mapped_v6,
+            link_local_v4,
+            link_local_v6,
+            unspecified,
+        ] {
+            assert!(
+                validate_resolved_addrs(vec![blocked]).is_err(),
+                "must reject resolved addr {blocked}"
+            );
+            assert!(
+                validate_resolved_addrs(vec![public_addr, blocked]).is_err(),
+                "must reject mixed DNS answer containing {blocked}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_dns_resolver_rejects_localhost_and_error_omits_webhook_secret_url() {
+        use reqwest::dns::Resolve;
+        use std::str::FromStr;
+
+        let resolver = SafeWebhookDnsResolver;
+        let localhost_name = reqwest::dns::Name::from_str("localhost").unwrap();
+        assert!(resolver.resolve(localhost_name).await.is_err());
+
+        // Trigger a real connection error via shared_http_client and verify secret URL is stripped
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let secret_url = format!(
+            "http://localhost:{port}/cgi-bin/webhook/send?key=super-secret-wecom-token-999"
+        );
+        let err = send_webhook_with_client(
+            shared_http_client(),
+            NotificationProvider::Wecom,
+            &secret_url,
+            NotificationEvent::Test,
+            "测试",
+            "正文",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            !err.contains("super-secret-wecom-token-999"),
+            "webhook secret leaked in error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn webhook_response_body_is_truncated_to_limit() {
+        let oversized_tail = "x".repeat(MAX_WEBHOOK_RESPONSE_BYTES + 32 * 1024);
+        let (url, _rx, handle) =
+            spawn_mock_webhook_server("500 Internal Server Error", oversized_tail);
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let response = client.post(&url).json(&json!({})).send().await.unwrap();
+        let limited = read_response_text_limited(response, MAX_WEBHOOK_RESPONSE_BYTES).await;
+        assert_eq!(limited.len(), MAX_WEBHOOK_RESPONSE_BYTES);
+        let _ = handle.join();
     }
 }

@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [master]
 
+env:
+  # Pin bblanchon/pdfium-binaries chromium/<version> so kreuzberg build.rs never hits floating releases/latest
+  PDFIUM_VERSION: "8206"
+
 jobs:
   test:
     runs-on: ubuntu-latest

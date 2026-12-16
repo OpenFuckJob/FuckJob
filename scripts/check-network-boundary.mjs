@@ -32,6 +32,44 @@ const ALLOWED_CONNECT_SRC = new Set([
   "https://ipc.localhost",
 ]);
 
+const REQUIRED_NONE_CSP_DIRECTIVES = [
+  "object-src",
+  "base-uri",
+  "form-action",
+  "frame-ancestors",
+];
+
+export const ALLOWED_CAPABILITY_PERMISSIONS = new Set([
+  "core:app:allow-version",
+  "core:event:allow-listen",
+  "core:event:allow-unlisten",
+  "core:resources:allow-close",
+  "dialog:allow-open",
+  "dialog:allow-save",
+  "process:allow-restart",
+  "updater:default",
+  "updater:allow-check",
+  "updater:allow-download",
+  "updater:allow-install",
+  "updater:allow-download-and-install",
+]);
+
+const FORBIDDEN_CAPABILITY_PREFIXES = [
+  "opener:",
+  "notification:",
+  "http:",
+  "shell:",
+  "fs:",
+];
+
+const FORBIDDEN_CAPABILITY_DEFAULTS = new Set([
+  "core:default",
+  "dialog:default",
+  "process:default",
+  "opener:default",
+  "notification:default",
+]);
+
 async function filesAt(root, path) {
   const full = join(root, path);
   try {
@@ -42,7 +80,7 @@ async function filesAt(root, path) {
   }
 }
 
-function checkTauriCsp(tauriConfContent, relPath) {
+export function checkTauriCsp(tauriConfContent, relPath) {
   const violations = [];
   let parsed;
   try {
@@ -82,6 +120,68 @@ function checkTauriCsp(tauriConfContent, relPath) {
           `${relPath}: app.security.csp connect-src contains non-IPC origin "${token}"`,
         );
       }
+    }
+  }
+
+  for (const directive of REQUIRED_NONE_CSP_DIRECTIVES) {
+    const values = directives.get(directive);
+    if (!values || values.length !== 1 || values[0] !== "'none'") {
+      violations.push(
+        `${relPath}: app.security.csp ${directive} must be strictly "'none'" (got ${JSON.stringify(values ?? null)})`,
+      );
+    }
+  }
+
+  return violations;
+}
+
+export function checkTauriCapabilities(capContent, relPath) {
+  const violations = [];
+  let parsed;
+  try {
+    parsed = JSON.parse(capContent);
+  } catch (err) {
+    violations.push(`${relPath}: invalid JSON (${err instanceof Error ? err.message : String(err)})`);
+    return violations;
+  }
+
+  if (parsed?.remote !== undefined && parsed.remote !== null) {
+    violations.push(`${relPath}: remote URL capability is forbidden in local-first app`);
+  }
+
+  const permissions = parsed?.permissions;
+  if (!Array.isArray(permissions) || permissions.length === 0) {
+    violations.push(`${relPath}: permissions must be a non-empty array`);
+    return violations;
+  }
+
+  for (const entry of permissions) {
+    const perm =
+      typeof entry === "string"
+        ? entry
+        : entry && typeof entry === "object" && typeof entry.identifier === "string"
+          ? entry.identifier
+          : null;
+
+    if (!perm) {
+      violations.push(`${relPath}: invalid capability permission entry ${JSON.stringify(entry)}`);
+      continue;
+    }
+
+    if (FORBIDDEN_CAPABILITY_DEFAULTS.has(perm)) {
+      violations.push(`${relPath}: overly broad capability permission "${perm}" is forbidden`);
+      continue;
+    }
+
+    if (FORBIDDEN_CAPABILITY_PREFIXES.some((prefix) => perm.startsWith(prefix))) {
+      violations.push(`${relPath}: disallowed plugin capability permission "${perm}"`);
+      continue;
+    }
+
+    if (typeof entry !== "string" || !ALLOWED_CAPABILITY_PERMISSIONS.has(perm)) {
+      violations.push(
+        `${relPath}: capability permission "${perm}" is outside the least-privilege allowlist`,
+      );
     }
   }
 
@@ -491,6 +591,9 @@ export async function checkNetworkBoundary(root = process.cwd()) {
     if (relPath === "src-tauri/tauri.conf.json") {
       violations.push(...checkTauriCsp(content, relPath));
     }
+    if (relPath.startsWith("src-tauri/capabilities/") && relPath.endsWith(".json")) {
+      violations.push(...checkTauriCapabilities(content, relPath));
+    }
     if (
       relPath.startsWith("src/") &&
       !relPath.startsWith("src/test/") &&
@@ -510,7 +613,9 @@ async function main() {
     console.error(`Runtime network boundary violations:\n${res.violations.join("\n")}`);
     process.exit(1);
   }
-  console.log(`Network boundary OK (${res.fileCount} runtime files scanned, CSP & zero-fetch verified).`);
+  console.log(
+    `Network boundary OK (${res.fileCount} runtime files scanned, CSP, capabilities & zero-fetch verified).`,
+  );
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

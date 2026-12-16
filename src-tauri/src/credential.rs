@@ -28,10 +28,19 @@ pub struct CredentialStatus {
 
 /// This type intentionally does not implement `Serialize`: credential values
 /// are for trusted Rust call sites only and can never be returned by Tauri.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ResolvedCredential {
     source: EffectiveCredentialSource,
     secret: Option<String>,
+}
+
+impl std::fmt::Debug for ResolvedCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedCredential")
+            .field("source", &self.source)
+            .field("secret", &self.secret.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 impl ResolvedCredential {
@@ -542,5 +551,22 @@ mod tests {
         assert_eq!(KEYRING_SERVICE, "fuck_job");
         assert_eq!(KEYRING_USER, "llm_api_key");
         assert_eq!(ENVIRONMENT_VARIABLE, "FUCKJOB_LLM_API_KEY");
+    }
+
+    #[test]
+    fn resolved_credential_debug_redacts_secret_plaintext() {
+        let backend = FakeBackend::with_value(Some("sk-super-secret-do-not-print"));
+        let resolved = resolve_with_environment(&backend, None).unwrap();
+
+        let compact = format!("{resolved:?}");
+        let pretty = format!("{resolved:#?}");
+        assert!(!compact.contains("sk-super-secret-do-not-print"));
+        assert!(!pretty.contains("sk-super-secret-do-not-print"));
+        assert!(compact.contains("[REDACTED]"));
+        assert!(compact.contains("Keychain"));
+
+        let empty = resolve_with_environment(&FakeBackend::default(), None).unwrap();
+        let empty_dbg = format!("{empty:?}");
+        assert!(empty_dbg.contains("secret: None"));
     }
 }

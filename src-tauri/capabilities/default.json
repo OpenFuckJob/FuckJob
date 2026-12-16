@@ -1,14 +1,16 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Capability for the main window",
+  "description": "Least-privilege capability for the main window",
   "windows": ["main"],
   "permissions": [
-    "core:default",
-    "dialog:default",
-    "notification:default",
-    "opener:default",
-    "process:default",
+    "core:app:allow-version",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "core:resources:allow-close",
+    "dialog:allow-open",
+    "dialog:allow-save",
+    "process:allow-restart",
     "updater:default"
   ]
 }
