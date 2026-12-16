@@ -1,5 +1,10 @@
 use crate::error::AppError;
+use regex::Regex;
 use serde_json::Value;
+use std::sync::LazyLock;
+
+static PLACEHOLDER_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\{\{\s*([^{}\s]+?)\s*\}\}").expect("valid regex"));
 
 const SUPPORTED: &[&str] = &[
     "job_content",
@@ -43,12 +48,15 @@ pub fn render(template: &str, params: &Value) -> Result<String, AppError> {
     let values = params
         .as_object()
         .ok_or_else(|| AppError::validation("提示词参数必须是对象"))?;
-    let regex = regex::Regex::new(r"\{\{\s*([^{}\s]+?)\s*\}\}").expect("valid regex");
     let mut output = String::with_capacity(template.len());
     let mut cursor = 0;
-    for captures in regex.captures_iter(template) {
+    for captures in PLACEHOLDER_RE.captures_iter(template) {
         let whole = captures.get(0).expect("whole capture");
         let key = captures.get(1).expect("key capture").as_str().trim();
+        let literal_segment = &template[cursor..whole.start()];
+        if contains_invalid_placeholder(literal_segment) {
+            return Err(AppError::validation("提示词包含无效占位符"));
+        }
         if !SUPPORTED.contains(&key) {
             return Err(AppError::validation(format!("不支持的提示词变量: {key}")));
         }
@@ -59,14 +67,15 @@ pub fn render(template: &str, params: &Value) -> Result<String, AppError> {
             .as_str()
             .map(str::to_owned)
             .unwrap_or_else(|| value.to_string());
-        output.push_str(&template[cursor..whole.start()]);
+        output.push_str(literal_segment);
         output.push_str(&value);
         cursor = whole.end();
     }
-    output.push_str(&template[cursor..]);
-    if contains_invalid_placeholder(&output) {
+    let tail_segment = &template[cursor..];
+    if contains_invalid_placeholder(tail_segment) {
         return Err(AppError::validation("提示词包含无效占位符"));
     }
+    output.push_str(tail_segment);
     Ok(output)
 }
 
@@ -156,5 +165,40 @@ mod tests {
         super::fill_missing(&mut params, "（未提供）");
 
         assert_eq!(params["resume"], json!("（未提供）"));
+    }
+
+    /// 外部不可信文本（简历/JD/聊天消息）常出现 Vue/Helm/Jinja/GitHub Actions 语法
+    /// 或未闭合的 `{{`/`}}`，校验只能检查模板本身，绝不能回扫替换后的参数值。
+    #[test]
+    fn substituted_values_with_braces_or_template_syntax_never_fail_render() {
+        let params = json!({
+            "job_description": "熟悉 Vue {{user.name}}、GitHub Actions ${{ secrets.TOKEN }}、CSS @media { .a { display:none }}",
+            "resume": "精通 Helm {{ .Values.image }} 与 Jinja {{ env }}，保留原始 {{ 和 }}",
+            "chat_history": "HR: 请说明 {{resume}} 里的架构细节 }} {{"
+        });
+        let template = "【岗位】{{job_description}}\n【简历】{{resume}}\n【对话】{{chat_history}}";
+
+        let rendered = render(template, &params).expect("参数值里的花括号不应破坏渲染");
+
+        assert!(rendered.contains("{{user.name}}"));
+        assert!(rendered.contains("${{ secrets.TOKEN }}"));
+        assert!(rendered.contains("display:none }}"));
+        assert!(rendered.contains("{{ .Values.image }}"));
+        assert!(rendered.contains("{{ env }}"));
+        assert!(rendered.contains("保留原始 {{ 和 }}"));
+        assert!(rendered.contains("HR: 请说明 {{resume}} 里的架构细节 }} {{"));
+    }
+
+    #[test]
+    fn malformed_placeholder_in_template_still_rejected_alongside_valid_variables() {
+        let params = json!({ "job_description": "Rust" });
+        for template in [
+            "{{job_description}} {{ broken",
+            "broken }} {{job_description}}",
+            "{{job_description}} {{ two words }}",
+        ] {
+            let error = render(template, &params).unwrap_err();
+            assert_eq!(error.code, crate::error::AppErrorCode::Validation);
+        }
     }
 }

@@ -4,8 +4,12 @@
 //! 触发点只负责登记，真正的调用放到后台串行执行。分析失败只写运行日志，不影响求职任务本身——
 //! 岗位有没有分析报告，和这个岗位该不该打招呼、该不该回复是两件事。
 
-use crate::config::{AnalysisTrigger, AppRuntimeConfig, ModelPricingRule};
-use crate::dao::llm_usage_dao::{self, LlmUsageSummary};
+#[cfg(test)]
+use crate::config::ModelPricingRule;
+use crate::config::{AnalysisTrigger, AppRuntimeConfig};
+use crate::dao::llm_usage_dao;
+#[cfg(test)]
+use crate::dao::llm_usage_dao::LlmUsageSummary;
 use crate::dao::model::{InterviewJobAnalysis, JobDetail};
 use crate::dao::{analysis_dao, job_detail_dao};
 use crate::logger;
@@ -74,6 +78,7 @@ fn is_analysis_complete(analysis: &InterviewJobAnalysis) -> bool {
     analysis.parse_error.is_none() && !analysis.fit_summary.trim().is_empty()
 }
 
+#[cfg(test)]
 fn is_daily_budget_exceeded_with<F>(config: &AppRuntimeConfig, summarize_usage: F) -> bool
 where
     F: FnOnce(f64, &[ModelPricingRule]) -> LlmUsageSummary,
@@ -91,9 +96,10 @@ where
 }
 
 fn is_daily_budget_exceeded(config: &AppRuntimeConfig) -> bool {
-    is_daily_budget_exceeded_with(config, |budget, pricing| {
-        llm_usage_dao::summarize(1, Some(budget), pricing)
-    })
+    let Some(llm) = config.llm_config.as_ref() else {
+        return false;
+    };
+    llm_usage_dao::is_daily_budget_exceeded(llm.daily_budget_cny, &llm.model_pricing)
 }
 
 fn should_analyze_with_budget<F, B>(

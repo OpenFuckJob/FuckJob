@@ -74,6 +74,12 @@ pub trait AgentTask {
     /// 任务名，只用于日志
     fn name(&self) -> &'static str;
 
+    /// 可选的系统级提示词（透传至 `rig` 的 `preamble` / `system` 角色，建立与用户数据分离的指令层级）。
+    /// 默认返回 `None`，保持其余任务向后兼容。
+    fn system_prompt(&self) -> Option<String> {
+        None
+    }
+
     /// 提示词模板。用户可配的任务从配置里取，内置任务返回固定字符串
     fn prompt_template(&self) -> Result<String, AppError>;
 
@@ -226,17 +232,39 @@ impl<'a> AgentRunner<'a> {
             }
         };
 
+        let system_prompt = task.system_prompt();
         let streaming = on_delta.is_some();
         let max_rounds = if streaming {
             1
         } else {
             task.max_rounds().max(1)
         };
+        let canonical_kind = crate::llm::service::canonical_task_kind(task.name());
+        let is_preview = canonical_kind.starts_with("preview_")
+            || crate::llm::service::is_preview_task_scope();
         let mut rejections: Vec<String> = Vec::new();
 
         for round in 1..=max_rounds {
             if self.cancelled() {
                 let error = AppError::cancelled("任务已停止，大模型调用已取消");
+                record_trace(
+                    &trace_id,
+                    task.name(),
+                    &started_at,
+                    started,
+                    trace_rounds,
+                    None,
+                    Some(error.message.clone()),
+                );
+                return Err(error);
+            }
+
+            if let Err(error) = check_daily_budget_with(
+                self.config,
+                is_preview,
+                crate::dao::llm_usage_dao::today_cost_cny,
+            ) {
+                let _ = logger::warning(error.message.clone());
                 record_trace(
                     &trace_id,
                     task.name(),
@@ -257,11 +285,19 @@ impl<'a> AgentRunner<'a> {
             // 两条路都是流式：流式避开了网关掐断静默长连接、整体超时把已生成内容
             // 全部作废这两个坑。区别只在增量推不推出去——不推才敢重试和降级
             let call_started = Instant::now();
-            let task_kind = crate::llm::service::canonical_task_kind(task.name()).to_string();
+            let task_kind = canonical_kind.to_string();
             let called = crate::llm::service::with_preserved_preview_task_kind(task_kind, async {
                 match on_delta.as_mut() {
-                    Some(callback) => service.stream_with(prompt.clone(), callback).await,
-                    None => service.stream_collect(prompt.clone()).await,
+                    Some(callback) => {
+                        service
+                            .stream_with_system(system_prompt.as_deref(), prompt.clone(), callback)
+                            .await
+                    }
+                    None => {
+                        service
+                            .stream_collect_with_system(system_prompt.as_deref(), prompt.clone())
+                            .await
+                    }
                 }
             })
             .await;
@@ -400,6 +436,35 @@ impl<'a> AgentRunner<'a> {
     }
 }
 
+fn check_daily_budget_with<F>(
+    config: &AppRuntimeConfig,
+    is_preview: bool,
+    today_cost: F,
+) -> Result<(), AppError>
+where
+    F: FnOnce(&[crate::config::ModelPricingRule]) -> f64,
+{
+    if is_preview {
+        return Ok(());
+    }
+    let Some(llm) = config.llm_config.as_ref() else {
+        return Ok(());
+    };
+    let Some(budget) = llm
+        .daily_budget_cny
+        .filter(|limit| limit.is_finite() && *limit > 0.0)
+    else {
+        return Ok(());
+    };
+    let spent = today_cost(&llm.model_pricing);
+    if spent >= budget {
+        return Err(AppError::provider(format!(
+            "今日 AI 费用（¥{spent:.2}）已达每日预算上限（¥{budget:.2}），已暂停调用大模型"
+        )));
+    }
+    Ok(())
+}
+
 fn elapsed_ms(since: Instant) -> u64 {
     u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
@@ -536,5 +601,44 @@ mod tests {
         assert_eq!(outcome.trace_id, "trace-7");
         assert_eq!(AgentStop::FirstTry.trace_label(), "first_try");
         assert_eq!(AgentStop::Recovered.trace_label(), "recovered");
+    }
+
+    #[test]
+    fn default_system_prompt_is_none_for_backward_compatibility() {
+        let task = FakeTask {
+            template: "x",
+            params: json!({}),
+        };
+        assert_eq!(task.system_prompt(), None);
+    }
+
+    #[test]
+    fn daily_budget_guard_blocks_non_preview_when_exceeded_and_allows_preview_or_unlimited() {
+        use crate::config::{default_app_config, LlmConfig, LlmProviderPreset};
+
+        let mut config = default_app_config();
+        // 未配置 llm_config 不拦截
+        assert!(check_daily_budget_with(&config, false, |_| 999.0).is_ok());
+
+        config.llm_config = Some(LlmConfig {
+            provider: LlmProviderPreset::DeepSeek,
+            base_url: "https://api.deepseek.com".to_string(),
+            model: "deepseek-chat".to_string(),
+            insecure: false,
+            daily_budget_cny: Some(0.0),
+            model_pricing: Vec::new(),
+        });
+        // daily_budget_cny == 0.0（不限额）不拦截
+        assert!(check_daily_budget_with(&config, false, |_| 999.0).is_ok());
+
+        config.llm_config.as_mut().unwrap().daily_budget_cny = Some(5.0);
+        // 未超预算放行
+        assert!(check_daily_budget_with(&config, false, |_| 4.99).is_ok());
+        // 达到或超过预算拦截非预览任务
+        let err = check_daily_budget_with(&config, false, |_| 5.01).unwrap_err();
+        assert_eq!(err.code, crate::error::AppErrorCode::Provider);
+        assert!(err.message.contains("预算上限"));
+        // 演练场 preview_* 始终豁免预算拦截
+        assert!(check_daily_budget_with(&config, true, |_| 999.0).is_ok());
     }
 }
