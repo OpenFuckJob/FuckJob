@@ -160,6 +160,7 @@ impl<T: Serialize + DeserializeOwned + Identifiable + Clone> JsonStore<T> {
     }
 
     fn load_all_arc_unlocked(&self) -> Result<Arc<Vec<T>>> {
+        let _permit = crate::storage::read_lock();
         let meta = match fs::metadata(&self.file_path) {
             Ok(meta) => meta,
             Err(err) if err.kind() == ErrorKind::NotFound => {
@@ -220,13 +221,14 @@ impl<T: Serialize + DeserializeOwned + Identifiable + Clone> JsonStore<T> {
     }
 
     /// 写入全部数据（调用方须已依次持有 `storage::read_lock()` 与 `self.mutation_lock`）
-    fn save_all_unlocked(&self, items: &[T]) -> Result<()> {
+    fn save_all_unlocked(&self, items: Vec<T>) -> Result<()> {
         let _permit = crate::storage::read_lock();
-        let content = serde_json::to_string_pretty(items).with_context(|| "序列化数据失败")?;
-        crate::storage::atomic::atomic_write(&self.file_path, content.as_bytes())
+        let content = serde_json::to_vec(&items).with_context(|| "序列化数据失败")?;
+        crate::storage::atomic::atomic_write(&self.file_path, &content)
             .map_err(anyhow::Error::from)
             .with_context(|| "写入数据文件失败")?;
 
+        let items_arc = Arc::new(items);
         let mut guard = self
             .cache
             .write()
@@ -235,7 +237,7 @@ impl<T: Serialize + DeserializeOwned + Identifiable + Clone> JsonStore<T> {
             Ok(meta) => {
                 *guard = Some(CachedSnapshot {
                     stamp: FileStamp::from_metadata(&meta),
-                    items: Arc::new(items.to_vec()),
+                    items: items_arc,
                 });
             }
             Err(_) => {
@@ -350,7 +352,7 @@ impl<T: Serialize + DeserializeOwned + Identifiable + Clone> JsonStore<T> {
             .mutation_lock
             .lock()
             .map_err(|error| anyhow::anyhow!("获取数据写锁失败: {error}"))?;
-        self.save_all_unlocked(&items)
+        self.save_all_unlocked(items)
     }
 
     /// 在同一个互斥区内完成读取、修改和按需写回。
@@ -370,7 +372,7 @@ impl<T: Serialize + DeserializeOwned + Identifiable + Clone> JsonStore<T> {
         let mut items = (*self.load_all_arc_unlocked()?).clone();
         let (result, changed) = mutation(&mut items)?;
         if changed {
-            self.save_all_unlocked(&items)?;
+            self.save_all_unlocked(items)?;
         }
         Ok(result)
     }
@@ -774,5 +776,45 @@ mod tests {
         assert_eq!(first.len(), 1);
         assert_eq!(after_write_1.len(), 2);
         assert_eq!(store.disk_read_count(), 0);
+    }
+
+    #[test]
+    fn save_all_writes_compact_json_and_reads_block_while_exclusive_write_lock_is_held() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(setup(tmp.path()));
+
+        store
+            .insert(TestItem {
+                id: "compact-1".into(),
+                name: "Alice".into(),
+            })
+            .unwrap();
+        let raw = fs::read_to_string(store.file_path()).unwrap();
+        assert!(!raw.contains('\n'), "JsonStore 应落盘紧凑 JSON 减少写放大: {raw}");
+        assert_eq!(store.get_by_id("compact-1").unwrap().unwrap().name, "Alice");
+
+        // 持有全局写锁时，跨线程读路径必须等待写锁释放（防止备份恢复中途读撕裂）
+        let exclusive = crate::storage::write_lock();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let store_reader = Arc::clone(&store);
+        let reader = thread::spawn(move || {
+            let items = store_reader.load_all_shared().unwrap();
+            tx.send(items.len()).unwrap();
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(50)).is_err());
+
+        // 同线程可重入读/写不会死锁
+        store
+            .insert(TestItem {
+                id: "compact-2".into(),
+                name: "Bob".into(),
+            })
+            .unwrap();
+        assert_eq!(store.load_all_shared().unwrap().len(), 2);
+
+        drop(exclusive);
+        let seen_len = rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
+        assert_eq!(seen_len, 2);
+        reader.join().unwrap();
     }
 }

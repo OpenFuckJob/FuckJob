@@ -128,12 +128,21 @@ pub struct JobListItem {
     pub extracted_interview_hint: Option<ExtractedInterviewHint>,
 }
 
-pub(crate) fn is_explicit_rejection(text: &str) -> bool {
-    let normalized = text
-        .to_lowercase()
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MessageSignalKind {
+    Rejection,
+    InterviewInvite,
+    Neutral,
+}
+
+fn normalize_signal_text(text: &str) -> String {
+    text.to_lowercase()
         .chars()
         .filter(|character| !character.is_whitespace())
-        .collect::<String>();
+        .collect()
+}
+
+fn is_explicit_rejection_normalized(normalized: &str) -> bool {
     const REJECTION_PHRASES: &[&str] = &[
         "不太合适",
         "不合适",
@@ -159,16 +168,7 @@ pub(crate) fn is_explicit_rejection(text: &str) -> bool {
         .any(|phrase| normalized.contains(phrase))
 }
 
-/// 识别招聘方发来的强约面信号（面试邀约卡片或明确约面话术）。
-pub(crate) fn is_interview_invite(text: &str) -> bool {
-    if is_explicit_rejection(text) {
-        return false;
-    }
-    let normalized = text
-        .to_lowercase()
-        .chars()
-        .filter(|character| !character.is_whitespace())
-        .collect::<String>();
+fn is_interview_invite_normalized_after_rejection(normalized: &str) -> bool {
     const INTERVIEW_PHRASES: &[&str] = &[
         "邀请您参加面试",
         "邀请你参加面试",
@@ -211,6 +211,27 @@ pub(crate) fn is_interview_invite(text: &str) -> bool {
         && ["面试", "一面", "二面", "三面", "初面", "复试", "终面"]
             .iter()
             .any(|token| normalized.contains(token))
+}
+
+/// 单次归一化完成婉拒/约面分类，避免热点循环对同一消息反复 `to_lowercase` 与去空白。
+fn classify_message_signal(text: &str) -> MessageSignalKind {
+    let normalized = normalize_signal_text(text);
+    if is_explicit_rejection_normalized(&normalized) {
+        MessageSignalKind::Rejection
+    } else if is_interview_invite_normalized_after_rejection(&normalized) {
+        MessageSignalKind::InterviewInvite
+    } else {
+        MessageSignalKind::Neutral
+    }
+}
+
+pub(crate) fn is_explicit_rejection(text: &str) -> bool {
+    is_explicit_rejection_normalized(&normalize_signal_text(text))
+}
+
+/// 识别招聘方发来的强约面信号（面试邀约卡片或明确约面话术）。
+pub(crate) fn is_interview_invite(text: &str) -> bool {
+    classify_message_signal(text) == MessageSignalKind::InterviewInvite
 }
 
 const MEETING_LINK_HOSTS: &[&str] = &[
@@ -599,11 +620,20 @@ pub(crate) fn extract_interview_hint_from_text(text: &str) -> Option<ExtractedIn
 /// 零 LLM 成本地从招聘方最新沟通消息中提取面试时间与会议链接。
 ///
 /// 仅在存在明确约面话术或会议平台链接时触发；若最新招聘方消息已明确婉拒则返回 `None`。
+#[cfg(test)]
 pub(crate) fn extract_interview_hint_from_messages(
     messages: &[ChatMessageRecord],
 ) -> Option<ExtractedInterviewHint> {
+    let refs: Vec<&ChatMessageRecord> = messages.iter().collect();
+    extract_interview_hint_from_message_refs(&refs)
+}
+
+fn extract_interview_hint_from_message_refs(
+    messages: &[&ChatMessageRecord],
+) -> Option<ExtractedInterviewHint> {
     let mut incoming: Vec<&ChatMessageRecord> = messages
         .iter()
+        .copied()
         .filter(|message| message.received && !message.text.trim().is_empty())
         .collect();
     if incoming.is_empty() {
@@ -767,24 +797,28 @@ fn build_job_list_items_with_signals(
                     }
                 })
                 .or_insert(message.time);
-            if is_explicit_rejection(&message.text) {
-                latest_rejected_at
-                    .entry(job_id)
-                    .and_modify(|cur| {
-                        if key > *cur {
-                            *cur = key;
-                        }
-                    })
-                    .or_insert(key);
-            } else if is_interview_invite(&message.text) {
-                latest_interview_at
-                    .entry(job_id)
-                    .and_modify(|cur| {
-                        if key > *cur {
-                            *cur = key;
-                        }
-                    })
-                    .or_insert(key);
+            match classify_message_signal(&message.text) {
+                MessageSignalKind::Rejection => {
+                    latest_rejected_at
+                        .entry(job_id)
+                        .and_modify(|cur| {
+                            if key > *cur {
+                                *cur = key;
+                            }
+                        })
+                        .or_insert(key);
+                }
+                MessageSignalKind::InterviewInvite => {
+                    latest_interview_at
+                        .entry(job_id)
+                        .and_modify(|cur| {
+                            if key > *cur {
+                                *cur = key;
+                            }
+                        })
+                        .or_insert(key);
+                }
+                MessageSignalKind::Neutral => {}
             }
         }
 
@@ -809,10 +843,15 @@ fn build_job_list_items_with_signals(
                 .filter(|text| !text.is_empty());
             let signal_received = signal.and_then(|s| s.last_message_received);
             let signal_replied = unread_count > 0 || signal_received == Some(true);
+            let signal_preview_kind = if signal_replied {
+                signal_preview.map(classify_message_signal)
+            } else {
+                None
+            };
             let signal_rejected = signal.is_some_and(|s| s.rejected_by_platform)
-                || (signal_replied && signal_preview.is_some_and(is_explicit_rejection));
+                || signal_preview_kind == Some(MessageSignalKind::Rejection);
             let signal_interview = signal.is_some_and(|s| s.interview_invited)
-                || (signal_replied && signal_preview.is_some_and(is_interview_invite));
+                || signal_preview_kind == Some(MessageSignalKind::InterviewInvite);
 
             let msg_latest = latest_messages_by_job_id.get(job_id).copied();
             let msg_ts = msg_latest.map(|m| m.time).unwrap_or(0);
@@ -843,7 +882,7 @@ fn build_job_list_items_with_signals(
                         CommunicationStatus::InterviewInvited
                     } else if r > i {
                         CommunicationStatus::Rejected
-                    } else if signal_replied && signal_preview.is_some_and(is_interview_invite) {
+                    } else if signal_preview_kind == Some(MessageSignalKind::InterviewInvite) {
                         CommunicationStatus::InterviewInvited
                     } else {
                         CommunicationStatus::Rejected
@@ -896,11 +935,9 @@ fn build_job_list_items_with_signals(
                     JobPipelineStage::Rejected | JobPipelineStage::Archived
                 )
             {
-                let msg_hint = received_messages_by_job_id.get(job_id).and_then(|refs| {
-                    let owned: Vec<ChatMessageRecord> =
-                        refs.iter().map(|record| (*record).clone()).collect();
-                    extract_interview_hint_from_messages(&owned)
-                });
+                let msg_hint = received_messages_by_job_id
+                    .get(job_id)
+                    .and_then(|refs| extract_interview_hint_from_message_refs(refs));
                 let signal_hint = signal_replied
                     .then_some(signal_preview)
                     .flatten()
@@ -1010,6 +1047,14 @@ fn enrich_company_siblings_and_stats(items: &mut [JobListItem]) {
             ));
         }
 
+        // 每个公司组仅排序一次 O(K log K)，避免为同公司每个岗位重复排序 O(K^2 log K)
+        entries.sort_by(|(_, left), (_, right)| {
+            right
+                .created_at
+                .cmp(&left.created_at)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+
         let stats = CompanyReplyStats {
             total_jobs,
             replied_jobs,
@@ -1018,17 +1063,11 @@ fn enrich_company_siblings_and_stats(items: &mut [JobListItem]) {
         };
 
         for &idx in indices {
-            let mut siblings: Vec<CrossPlatformSibling> = entries
+            let siblings: Vec<CrossPlatformSibling> = entries
                 .iter()
                 .filter(|(other_idx, _)| *other_idx != idx)
                 .map(|(_, sibling)| sibling.clone())
                 .collect();
-            siblings.sort_by(|left, right| {
-                right
-                    .created_at
-                    .cmp(&left.created_at)
-                    .then_with(|| left.id.cmp(&right.id))
-            });
             items[idx].cross_platform_siblings = siblings;
             items[idx].company_reply_stats = Some(stats.clone());
         }
@@ -3105,6 +3144,83 @@ mod communication_status_tests {
         assert!(disabled_err.message.contains("已停用"));
     }
 
+    #[test]
+    fn classify_message_signal_matches_rejection_and_interview_with_single_pass() {
+        assert_eq!(
+            super::classify_message_signal("抱歉，暂时 不太合适 这次岗位"),
+            super::MessageSignalKind::Rejection
+        );
+        // 拒信优先于约面关键词
+        assert_eq!(
+            super::classify_message_signal("很遗憾本次面试不通过，暂不考虑"),
+            super::MessageSignalKind::Rejection
+        );
+        assert_eq!(
+            super::classify_message_signal("您好，邀请你参加一面，腾讯会议时间发你"),
+            super::MessageSignalKind::InterviewInvite
+        );
+        assert_eq!(
+            super::classify_message_signal("收到简历了，我看一下"),
+            super::MessageSignalKind::Neutral
+        );
+    }
+
+    #[test]
+    fn truncate_chat_context_tail_keeps_recent_utf8_chars_safely() {
+        assert_eq!(super::truncate_chat_context_tail("短消息", 10), "短消息");
+        assert_eq!(
+            super::truncate_chat_context_tail("一二三四五六七八", 3),
+            "六七八"
+        );
+        assert_eq!(
+            super::truncate_chat_context_tail("abc中文xyz", 5),
+            "中文xyz"
+        );
+        assert_eq!(super::truncate_chat_context_tail("abc", 0), "");
+    }
+
+    #[test]
+    fn build_persisted_analysis_clears_raw_response_on_success_and_truncates_chat_context() {
+        let output = crate::agent::tasks::JobAnalysisOutput {
+            fit_summary: "高度匹配".into(),
+            match_score: 88,
+            strengths: vec!["Rust".into()],
+            risks: vec![],
+            skill_matrix: vec![],
+            likely_questions: vec![],
+            questions_to_ask_interviewer: vec![],
+        };
+        let long_chat = format!(
+            "{}尾部关键沟通",
+            "甲".repeat(super::PERSISTED_ANALYSIS_CHAT_CONTEXT_MAX_CHARS + 200)
+        );
+
+        let ok_record = super::build_persisted_analysis(
+            "job-ok".into(),
+            "2026-12-16 18:00:00".into(),
+            output.clone(),
+            &long_chat,
+            "{\"huge\":\"raw\"}".into(),
+            None,
+        );
+        assert!(ok_record.raw_response.is_empty());
+        assert_eq!(
+            ok_record.chat_context.chars().count(),
+            super::PERSISTED_ANALYSIS_CHAT_CONTEXT_MAX_CHARS
+        );
+        assert!(ok_record.chat_context.ends_with("尾部关键沟通"));
+
+        let err_record = super::build_persisted_analysis(
+            "job-err".into(),
+            "2026-12-16 18:00:00".into(),
+            output,
+            &long_chat,
+            "raw-for-debug".into(),
+            Some("json parse failed".into()),
+        );
+        assert_eq!(err_record.raw_response, "raw-for-debug");
+        assert_eq!(err_record.parse_error.as_deref(), Some("json parse failed"));
+    }
 }
 
 fn parse_local_datetime(value: &str) -> Option<chrono::DateTime<Local>> {
@@ -3544,17 +3660,18 @@ fn batch_update_stage_in_stores(
     now_ms: i64,
 ) -> anyhow::Result<usize> {
     let updated = job_detail_dao::batch_update_stage_in(jobs_store, job_ids, stage, now_str)?;
-    if stage == JobPipelineStage::Rejected {
-        for job in &updated {
-            crate::dao::company_history_dao::mark_rejected_in(
-                history_store,
-                &job.id,
-                &job.company_name,
-                normalized_job_platform(job),
-                &job.title,
-                now_ms,
-            )?;
-        }
+    if stage == JobPipelineStage::Rejected && !updated.is_empty() {
+        let rejected_entries: Vec<crate::dao::company_history_dao::RejectedCompanyEntry> = updated
+            .iter()
+            .map(|job| crate::dao::company_history_dao::RejectedCompanyEntry {
+                job_id: job.id.clone(),
+                company_name: job.company_name.clone(),
+                platform: normalized_job_platform(job).to_string(),
+                title: job.title.clone(),
+                rejected_at_ms: now_ms,
+            })
+            .collect();
+        crate::dao::company_history_dao::batch_mark_rejected_in(history_store, &rejected_entries)?;
     }
     Ok(updated.len())
 }
@@ -3596,17 +3713,20 @@ pub fn job_batch_update_stage(
     let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     match job_detail_dao::batch_update_stage(&job_ids, stage, &now) {
         Ok(updated) => {
-            if stage == JobPipelineStage::Rejected {
+            if stage == JobPipelineStage::Rejected && !updated.is_empty() {
                 let now_ms = chrono::Utc::now().timestamp_millis();
-                for job in &updated {
-                    let _ = crate::dao::company_history_dao::mark_rejected(
-                        &job.id,
-                        &job.company_name,
-                        normalized_job_platform(job),
-                        &job.title,
-                        now_ms,
-                    );
-                }
+                let rejected_entries: Vec<crate::dao::company_history_dao::RejectedCompanyEntry> =
+                    updated
+                        .iter()
+                        .map(|job| crate::dao::company_history_dao::RejectedCompanyEntry {
+                            job_id: job.id.clone(),
+                            company_name: job.company_name.clone(),
+                            platform: normalized_job_platform(job).to_string(),
+                            title: job.title.clone(),
+                            rejected_at_ms: now_ms,
+                        })
+                        .collect();
+                let _ = crate::dao::company_history_dao::batch_mark_rejected(&rejected_entries);
             }
             CommandResult::ok(updated.len())
         }
@@ -3960,6 +4080,60 @@ pub async fn job_analyze_batch(
     CommandResult::ok(result)
 }
 
+const PERSISTED_ANALYSIS_CHAT_CONTEXT_MAX_CHARS: usize = 4_000;
+
+/// 保留沟通上下文末尾（最近）不超过 `max_chars` 个字符，按 UTF-8 字符边界安全截断。
+fn truncate_chat_context_tail(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 || text.is_empty() {
+        return String::new();
+    }
+    let total_chars = text.chars().count();
+    if total_chars <= max_chars {
+        return text.to_string();
+    }
+    let skip_chars = total_chars - max_chars;
+    let byte_start = text
+        .char_indices()
+        .nth(skip_chars)
+        .map(|(idx, _)| idx)
+        .unwrap_or(0);
+    text[byte_start..].to_string()
+}
+
+fn build_persisted_analysis(
+    job_id: String,
+    analyzed_at: String,
+    output: crate::agent::tasks::JobAnalysisOutput,
+    chat_context: &str,
+    raw_response: String,
+    parse_error: Option<String>,
+) -> InterviewJobAnalysis {
+    let persisted_raw = if parse_error.is_some() {
+        raw_response
+    } else {
+        String::new()
+    };
+    let persisted_chat_context =
+        truncate_chat_context_tail(chat_context, PERSISTED_ANALYSIS_CHAT_CONTEXT_MAX_CHARS);
+    InterviewJobAnalysis {
+        job_id,
+        analyzed_at,
+        fit_summary: output.fit_summary,
+        match_score: output.match_score,
+        strengths: output.strengths,
+        risks: output.risks,
+        skill_matrix: output.skill_matrix,
+        likely_questions: output.likely_questions,
+        questions_to_ask_interviewer: output.questions_to_ask_interviewer,
+        search_summary: String::new(),
+        search_sources: vec![],
+        chat_context: persisted_chat_context,
+        raw_response: persisted_raw,
+        parse_error,
+        prep_pack: None,
+    }
+}
+
 /// 跑一次岗位分析并落库。
 ///
 /// 界面手动触发和 RPA 自动触发共用这条路径，区别只在于谁提供配置快照——
@@ -3994,24 +4168,14 @@ pub async fn analyze_job(
         Err(e) => anyhow::bail!("生成分析失败: {}", e),
     };
     let analyzed_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-    let output = outcome.output;
-    let analysis = InterviewJobAnalysis {
-        job_id: job_id.clone(),
+    let analysis = build_persisted_analysis(
+        job_id.clone(),
         analyzed_at,
-        fit_summary: output.fit_summary,
-        match_score: output.match_score,
-        strengths: output.strengths,
-        risks: output.risks,
-        skill_matrix: output.skill_matrix,
-        likely_questions: output.likely_questions,
-        questions_to_ask_interviewer: output.questions_to_ask_interviewer,
-        search_summary: String::new(),
-        search_sources: vec![],
-        chat_context,
-        raw_response: outcome.raw,
-        parse_error: None,
-        prep_pack: None,
-    };
+        outcome.output,
+        &chat_context,
+        outcome.raw,
+        None,
+    );
 
     let saved = analysis_dao::upsert_analysis(analysis)
         .map_err(|e| anyhow::anyhow!("保存分析结果失败: {}", e))?;
@@ -4127,10 +4291,9 @@ pub async fn job_generate_interview_prep(
     let recent_start = chat_messages.len().saturating_sub(20);
     let mut chat_context = format_chat_context(&chat_messages[recent_start..]);
     if chat_context.trim().is_empty() {
-        if let Some(preview) = sync_state_dao::list_signals()
-            .get(&job_id)
-            .and_then(|s| s.last_message_preview.as_deref())
-            .map(str::trim)
+        if let Some(preview) = sync_state_dao::get_signal(&job_id)
+            .and_then(|s| s.last_message_preview)
+            .map(|text| text.trim().to_string())
             .filter(|text| !text.is_empty())
         {
             chat_context = format!("最近同步消息预览：{preview}");
@@ -4546,7 +4709,7 @@ pub(crate) async fn draft_followup_with_config(
     style: &str,
     app_config: Option<&config::AppRuntimeConfig>,
 ) -> DraftFollowUpResult {
-    let signal = sync_state_dao::list_signals().remove(&job.id);
+    let signal = sync_state_dao::get_signal(&job.id);
     let hr_read = signal
         .as_ref()
         .is_some_and(|s| s.hr_read && s.unread_count == 0 && s.last_message_received != Some(true));

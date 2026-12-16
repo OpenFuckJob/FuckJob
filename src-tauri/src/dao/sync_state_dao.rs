@@ -92,14 +92,52 @@ fn legacy_path(data_dir: &Path) -> PathBuf {
     data_dir.join("sync_state.json")
 }
 
+fn backup_corrupt_sync_state(path: &Path) -> Option<PathBuf> {
+    let file_name = path.file_name()?.to_str()?;
+    let parent = path.parent()?;
+    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ");
+    let backup_path = parent.join(format!("{file_name}.corrupt.{stamp}"));
+    fs::copy(path, &backup_path).ok()?;
+    Some(backup_path)
+}
+
 fn load_or_migrate_state(data_dir: &Path) -> (PathBuf, SyncStateFile) {
     let target = target_path(data_dir);
     let legacy = legacy_path(data_dir);
 
     if target.exists() {
-        let raw = fs::read_to_string(&target).unwrap_or_default();
-        let state = serde_json::from_str::<SyncStateFile>(&raw).unwrap_or_default();
-        return (target, state);
+        match fs::read_to_string(&target) {
+            Ok(raw) => {
+                if raw.trim().is_empty() {
+                    return (target, SyncStateFile::default());
+                }
+                match serde_json::from_str::<SyncStateFile>(&raw) {
+                    Ok(state) => return (target, state),
+                    Err(err) => {
+                        let backup = backup_corrupt_sync_state(&target);
+                        let detail = backup
+                            .as_ref()
+                            .map(|p| format!("，已保留损坏副本：{}", p.display()))
+                            .unwrap_or_default();
+                        let _ = crate::logger::warning(format!(
+                            "同步状态文件损坏（{err}）{detail}，已恢复为空状态"
+                        ));
+                        return (target, SyncStateFile::default());
+                    }
+                }
+            }
+            Err(err) => {
+                let backup = backup_corrupt_sync_state(&target);
+                let detail = backup
+                    .as_ref()
+                    .map(|p| format!("，已保留副本：{}", p.display()))
+                    .unwrap_or_default();
+                let _ = crate::logger::warning(format!(
+                    "读取同步状态文件失败（{err}）{detail}，已恢复为空状态"
+                ));
+                return (target, SyncStateFile::default());
+            }
+        }
     }
 
     if legacy.exists() {
@@ -129,8 +167,8 @@ pub fn init(data_dir: &Path) -> Result<()> {
 
 fn persist_locked(path: &Path, state: &SyncStateFile) -> Result<()> {
     let _permit = crate::storage::read_lock();
-    let json = serde_json::to_string_pretty(state).context("序列化同步状态失败")?;
-    crate::storage::atomic::atomic_write(path, json.as_bytes())
+    let json = serde_json::to_vec(state).context("序列化同步状态失败")?;
+    crate::storage::atomic::atomic_write(path, &json)
         .map_err(anyhow::Error::from)
         .context("写入同步状态文件失败")
 }
@@ -139,8 +177,27 @@ pub fn export_state() -> SyncStateFile {
     let Some(store) = STORE.get() else {
         return SyncStateFile::default();
     };
+    let _permit = crate::storage::read_lock();
     let guard = store.state.lock().unwrap_or_else(|e| e.into_inner());
     guard.clone()
+}
+
+/// 严格导出同步状态：校验持久化文件（若存在）未损坏后返回最新快照。
+pub fn export_state_checked() -> Result<SyncStateFile> {
+    let Some(store) = STORE.get() else {
+        return Ok(SyncStateFile::default());
+    };
+    let _permit = crate::storage::read_lock();
+    let guard = store.state.lock().unwrap_or_else(|e| e.into_inner());
+    if store.path.exists() {
+        let raw = fs::read_to_string(&store.path)
+            .with_context(|| format!("读取同步状态文件失败: {}", store.path.display()))?;
+        if !raw.trim().is_empty() {
+            let _: SyncStateFile = serde_json::from_str(&raw)
+                .with_context(|| format!("解析同步状态文件失败: {}", store.path.display()))?;
+        }
+    }
+    Ok(guard.clone())
 }
 
 pub fn replace_state(state: SyncStateFile) -> Result<()> {
@@ -306,6 +363,7 @@ pub fn list_platform_meta() -> Vec<PlatformSyncMeta> {
     let Some(store) = STORE.get() else {
         return Vec::new();
     };
+    let _permit = crate::storage::read_lock();
     let guard = store.state.lock().unwrap_or_else(|e| e.into_inner());
     let mut items: Vec<PlatformSyncMeta> = guard.platforms.values().cloned().collect();
     items.sort_by(|a, b| a.platform.cmp(&b.platform));
@@ -319,6 +377,7 @@ pub fn get_platform_meta(platform: &str) -> PlatformSyncMeta {
             ..Default::default()
         };
     };
+    let _permit = crate::storage::read_lock();
     let guard = store.state.lock().unwrap_or_else(|e| e.into_inner());
     guard
         .platforms
@@ -474,8 +533,21 @@ pub fn list_signals() -> HashMap<String, SyncedJobSignal> {
     let Some(store) = STORE.get() else {
         return HashMap::new();
     };
+    let _permit = crate::storage::read_lock();
     let guard = store.state.lock().unwrap_or_else(|e| e.into_inner());
     guard.signals.clone()
+}
+
+fn get_signal_in_store(store: &SyncStateStore, job_id: &str) -> Option<SyncedJobSignal> {
+    let _permit = crate::storage::read_lock();
+    let guard = store.state.lock().unwrap_or_else(|e| e.into_inner());
+    guard.signals.get(job_id).cloned()
+}
+
+/// 按岗位 ID 点查单条同步信号，避免为查单条记录深拷贝整张 `signals` 哈希表。
+pub fn get_signal(job_id: &str) -> Option<SyncedJobSignal> {
+    let store = STORE.get()?;
+    get_signal_in_store(store, job_id)
 }
 
 pub(crate) fn signal_semantically_eq(a: &SyncedJobSignal, b: &SyncedJobSignal) -> bool {
@@ -652,6 +724,7 @@ pub fn total_unread_count() -> usize {
     let Some(store) = STORE.get() else {
         return 0;
     };
+    let _permit = crate::storage::read_lock();
     let guard = store.state.lock().unwrap_or_else(|e| e.into_inner());
     total_unread_count_from(&guard)
 }
@@ -680,6 +753,7 @@ pub fn load_reminder_watermarks() -> (HashSet<String>, Option<String>) {
     let Some(store) = STORE.get() else {
         return (HashSet::new(), None);
     };
+    let _permit = crate::storage::read_lock();
     let guard = store.state.lock().unwrap_or_else(|e| e.into_inner());
     load_reminder_watermarks_from(&guard)
 }
@@ -1289,5 +1363,69 @@ mod tests {
         // Clearing already-cleared job is a no-op
         assert!(!clear_unread_for_job_in(&mut state, "liepin:1"));
         assert_eq!(total_unread_count_from(&state), 2);
+    }
+
+    #[test]
+    fn corrupt_target_sync_state_backs_up_corrupt_copy_before_recovering_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = target_path(dir.path());
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, "{corrupt json").unwrap();
+
+        let (resolved_path, loaded) = load_or_migrate_state(dir.path());
+        assert_eq!(resolved_path, target);
+        assert!(loaded.platforms.is_empty());
+        assert!(loaded.signals.is_empty());
+
+        let backups: Vec<_> = fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with("sync_state.json.corrupt."))
+            })
+            .collect();
+        assert_eq!(backups.len(), 1, "损坏的目标 sync_state.json 必须保留 .corrupt 备份副本");
+        assert_eq!(fs::read_to_string(backups[0].path()).unwrap(), "{corrupt json");
+    }
+
+    #[test]
+    fn get_signal_in_store_returns_single_entry_and_respects_exclusive_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = target_path(dir.path());
+        let mut initial = SyncStateFile::default();
+        initial.signals.insert(
+            "boss:1".into(),
+            SyncedJobSignal {
+                job_id: "boss:1".into(),
+                platform: "boss".into(),
+                unread_count: 3,
+                last_message_preview: Some("你好".into()),
+                ..Default::default()
+            },
+        );
+        let store = std::sync::Arc::new(SyncStateStore {
+            path,
+            state: Mutex::new(initial),
+        });
+
+        let found = get_signal_in_store(&store, "boss:1").unwrap();
+        assert_eq!(found.unread_count, 3);
+        assert_eq!(found.last_message_preview.as_deref(), Some("你好"));
+        assert!(get_signal_in_store(&store, "missing").is_none());
+
+        let exclusive = crate::storage::write_lock();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let store_reader = std::sync::Arc::clone(&store);
+        let handle = std::thread::spawn(move || {
+            let sig = get_signal_in_store(&store_reader, "boss:1");
+            tx.send(sig.map(|s| s.unread_count)).unwrap();
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(50)).is_err());
+        drop(exclusive);
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap(), Some(3));
+        handle.join().unwrap();
     }
 }

@@ -306,6 +306,154 @@ pub fn record_greet(
     record_greet_in(store, job_id, platform, company_name, title, now_ms)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RejectedCompanyEntry {
+    pub job_id: String,
+    pub company_name: String,
+    pub platform: String,
+    pub title: String,
+    pub rejected_at_ms: i64,
+}
+
+struct PreparedRejectedEntry {
+    rec_id: String,
+    canonical: String,
+    raw_company: String,
+    normalized_title: String,
+    raw_title: String,
+    job_id_trimmed: String,
+    norm_platform: String,
+    rejected_at_ms: i64,
+}
+
+pub(crate) fn batch_mark_rejected_in(
+    store: &JsonStore<CompanyHistoryRecord>,
+    entries: &[RejectedCompanyEntry],
+) -> Result<usize> {
+    if entries.is_empty() {
+        return Ok(0);
+    }
+
+    let mut prepared = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let canonical = verify::normalize_company_name(&entry.company_name);
+        let job_id_trimmed = entry.job_id.trim().to_string();
+        if canonical.is_empty() && job_id_trimmed.is_empty() {
+            continue;
+        }
+        let normalized_title = verify::normalize_job_title(&entry.title);
+        let norm_platform = normalize_platform(&entry.platform).to_string();
+        let rec_id = build_record_id(&entry.job_id, &norm_platform, &canonical, &normalized_title);
+        prepared.push(PreparedRejectedEntry {
+            rec_id,
+            canonical,
+            raw_company: entry.company_name.trim().to_string(),
+            normalized_title,
+            raw_title: entry.title.trim().to_string(),
+            job_id_trimmed,
+            norm_platform,
+            rejected_at_ms: entry.rejected_at_ms,
+        });
+    }
+
+    if prepared.is_empty() {
+        return Ok(0);
+    }
+
+    store.transaction(|records| {
+        let mut id_index: HashMap<String, usize> = HashMap::with_capacity(records.len());
+        let mut job_id_index: HashMap<String, usize> = HashMap::with_capacity(records.len());
+        for (idx, record) in records.iter().enumerate() {
+            id_index.entry(record.id.clone()).or_insert(idx);
+            if !record.job_id.is_empty() {
+                job_id_index.entry(record.job_id.clone()).or_insert(idx);
+            }
+        }
+
+        let mut touched = 0usize;
+        let mut any_changed = false;
+
+        for entry in prepared {
+            let existing_idx = match (
+                id_index.get(&entry.rec_id).copied(),
+                if entry.job_id_trimmed.is_empty() {
+                    None
+                } else {
+                    job_id_index.get(&entry.job_id_trimmed).copied()
+                },
+            ) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            };
+
+            if let Some(idx) = existing_idx {
+                let existing = &mut records[idx];
+                let next_rejected = existing
+                    .rejected_at
+                    .map_or(entry.rejected_at_ms, |prev| prev.max(entry.rejected_at_ms));
+                let mut changed = existing.rejected_at != Some(next_rejected);
+                existing.rejected_at = Some(next_rejected);
+                if existing.canonical_company.is_empty() && !entry.canonical.is_empty() {
+                    existing.canonical_company = entry.canonical;
+                    changed = true;
+                }
+                if existing.raw_company_name.is_empty() && !entry.raw_company.is_empty() {
+                    existing.raw_company_name = entry.raw_company;
+                    changed = true;
+                }
+                if existing.normalized_title.is_empty() && !entry.normalized_title.is_empty() {
+                    existing.normalized_title = entry.normalized_title;
+                    changed = true;
+                }
+                if existing.raw_title.is_empty() && !entry.raw_title.is_empty() {
+                    existing.raw_title = entry.raw_title;
+                    changed = true;
+                }
+                if changed {
+                    any_changed = true;
+                    touched += 1;
+                }
+                continue;
+            }
+
+            if entry.canonical.is_empty() {
+                continue;
+            }
+
+            let new_idx = records.len();
+            id_index.entry(entry.rec_id.clone()).or_insert(new_idx);
+            if !entry.job_id_trimmed.is_empty() {
+                job_id_index
+                    .entry(entry.job_id_trimmed.clone())
+                    .or_insert(new_idx);
+            }
+            records.push(CompanyHistoryRecord {
+                id: entry.rec_id,
+                canonical_company: entry.canonical,
+                raw_company_name: entry.raw_company,
+                normalized_title: entry.normalized_title,
+                raw_title: entry.raw_title,
+                job_id: entry.job_id_trimmed,
+                platform: entry.norm_platform,
+                greeted_at: 0,
+                rejected_at: Some(entry.rejected_at_ms),
+            });
+            any_changed = true;
+            touched += 1;
+        }
+
+        Ok((touched, any_changed))
+    })
+}
+
+pub fn batch_mark_rejected(entries: &[RejectedCompanyEntry]) -> Result<usize> {
+    let Some(store) = STORE.get() else {
+        return Ok(0);
+    };
+    batch_mark_rejected_in(store, entries)
+}
+
 pub(crate) fn mark_rejected_in(
     store: &JsonStore<CompanyHistoryRecord>,
     job_id: &str,
@@ -314,64 +462,14 @@ pub(crate) fn mark_rejected_in(
     title: &str,
     now_ms: i64,
 ) -> Result<()> {
-    let canonical = verify::normalize_company_name(company_name);
-    let normalized_title = verify::normalize_job_title(title);
-    let norm_platform = normalize_platform(platform).to_string();
-    let job_id_trimmed = job_id.trim().to_string();
-    let raw_company = company_name.trim().to_string();
-    let raw_title = title.trim().to_string();
-
-    if canonical.is_empty() && job_id_trimmed.is_empty() {
-        return Ok(());
-    }
-    let rec_id = build_record_id(job_id, &norm_platform, &canonical, &normalized_title);
-
-    store.transaction(|records| {
-        if let Some(existing) = records
-            .iter_mut()
-            .find(|r| r.id == rec_id || (!job_id_trimmed.is_empty() && r.job_id == job_id_trimmed))
-        {
-            let next_rejected = existing
-                .rejected_at
-                .map_or(now_ms, |prev| prev.max(now_ms));
-            let mut changed = existing.rejected_at != Some(next_rejected);
-            existing.rejected_at = Some(next_rejected);
-            if existing.canonical_company.is_empty() && !canonical.is_empty() {
-                existing.canonical_company = canonical;
-                changed = true;
-            }
-            if existing.raw_company_name.is_empty() && !raw_company.is_empty() {
-                existing.raw_company_name = raw_company;
-                changed = true;
-            }
-            if existing.normalized_title.is_empty() && !normalized_title.is_empty() {
-                existing.normalized_title = normalized_title;
-                changed = true;
-            }
-            if existing.raw_title.is_empty() && !raw_title.is_empty() {
-                existing.raw_title = raw_title;
-                changed = true;
-            }
-            return Ok(((), changed));
-        }
-
-        if canonical.is_empty() {
-            return Ok(((), false));
-        }
-
-        records.push(CompanyHistoryRecord {
-            id: rec_id,
-            canonical_company: canonical,
-            raw_company_name: raw_company,
-            normalized_title,
-            raw_title,
-            job_id: job_id_trimmed,
-            platform: norm_platform,
-            greeted_at: 0,
-            rejected_at: Some(now_ms),
-        });
-        Ok(((), true))
-    })
+    let entry = RejectedCompanyEntry {
+        job_id: job_id.to_string(),
+        company_name: company_name.to_string(),
+        platform: platform.to_string(),
+        title: title.to_string(),
+        rejected_at_ms: now_ms,
+    };
+    batch_mark_rejected_in(store, &[entry]).map(|_| ())
 }
 
 pub fn mark_rejected(
@@ -900,5 +998,63 @@ mod tests {
                 "placeholder `{placeholder}` must never trigger company guard"
             );
         }
+    }
+
+    #[test]
+    fn batch_mark_rejected_in_updates_existing_inserts_new_and_deduplicates_in_single_tx() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonStore::<CompanyHistoryRecord>::new(dir.path(), "company_history.json")
+            .unwrap();
+        let day0 = 1_760_000_000_000i64;
+        record_greet_in(&store, "boss-1", "boss", "字节跳动(上海)", "后端工程师", day0).unwrap();
+
+        let entries = vec![
+            RejectedCompanyEntry {
+                job_id: "boss-1".into(),
+                company_name: "字节跳动(上海)".into(),
+                platform: "boss".into(),
+                title: "后端工程师".into(),
+                rejected_at_ms: day0 + 10_000,
+            },
+            // 同批次重复且更晚的时间戳应合并取最大值
+            RejectedCompanyEntry {
+                job_id: "boss-1".into(),
+                company_name: "字节跳动(上海)".into(),
+                platform: "boss".into(),
+                title: "后端工程师".into(),
+                rejected_at_ms: day0 + 50_000,
+            },
+            // 新公司记录应一次性插入
+            RejectedCompanyEntry {
+                job_id: "boss-2".into(),
+                company_name: "美团科技".into(),
+                platform: "boss".into(),
+                title: "Rust 开发".into(),
+                rejected_at_ms: day0 + 20_000,
+            },
+            // 占位公司名且无既有记录应被忽略
+            RejectedCompanyEntry {
+                job_id: "boss-placeholder".into(),
+                company_name: "未知公司".into(),
+                platform: "boss".into(),
+                title: "Rust 开发".into(),
+                rejected_at_ms: day0 + 30_000,
+            },
+        ];
+
+        let touched = batch_mark_rejected_in(&store, &entries).unwrap();
+        assert_eq!(touched, 3);
+
+        let records = store.load_all().unwrap();
+        assert_eq!(records.len(), 2);
+        let byte_rec = records.iter().find(|r| r.job_id == "boss-1").unwrap();
+        assert_eq!(byte_rec.greeted_at, day0);
+        assert_eq!(byte_rec.rejected_at, Some(day0 + 50_000));
+        let meituan_rec = records.iter().find(|r| r.job_id == "boss-2").unwrap();
+        assert_eq!(meituan_rec.rejected_at, Some(day0 + 20_000));
+
+        // 幂等重放不触发写盘也不计数
+        let repeat = batch_mark_rejected_in(&store, &entries).unwrap();
+        assert_eq!(repeat, 0);
     }
 }
