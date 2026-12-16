@@ -32,11 +32,135 @@ use crate::{
             hold_for_review, incoming_reply_notification_event, record_auto_send,
             release_if_handled, wait_before_reply,
         },
-        run_flow::{is_job_task_stop_requested, PlatformKind},
+        run_flow::{is_job_task_stop_requested, should_abort_reply_round, PlatformKind},
     },
 };
 
 const PLATFORM: &str = "boss";
+const CONVERSATION_PACKET_TIMEOUT: Duration = Duration::from_secs(10);
+const BOSS_DATA_GRACE_AFTER_HISTORY: Duration = Duration::from_secs(3);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GeekChatPacketKind {
+    HistoryMsg,
+    BossData,
+    Other,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ConversationPackets {
+    Ready {
+        boss_data: Option<String>,
+        history_body: Option<Vec<u8>>,
+    },
+    HistoryTimeout,
+}
+
+fn classify_geek_packet_url(url: &str) -> GeekChatPacketKind {
+    if url.contains("zpchat/geek/historyMsg") {
+        GeekChatPacketKind::HistoryMsg
+    } else if url.contains("zpchat/geek/getBossData") {
+        GeekChatPacketKind::BossData
+    } else {
+        GeekChatPacketKind::Other
+    }
+}
+
+fn drain_stale_chat_packets(listener: &rust_drission::Listener) -> Result<(), anyhow::Error> {
+    while listener
+        .try_recv()
+        .context("清空 BOSS 沟通监听积压包失败")?
+        .is_some()
+    {}
+    Ok(())
+}
+
+fn collect_conversation_packets(
+    listener: &rust_drission::Listener,
+) -> Result<ConversationPackets, anyhow::Error> {
+    collect_conversation_packets_with(
+        CONVERSATION_PACKET_TIMEOUT,
+        BOSS_DATA_GRACE_AFTER_HISTORY,
+        |timeout| {
+            listener
+                .wait(timeout)
+                .context("监听 BOSS 沟通数据包失败")
+                .map(|maybe| {
+                    maybe.map(|packet| {
+                        let url = if !packet.response.url.is_empty() {
+                            packet.response.url
+                        } else {
+                            packet.request.url
+                        };
+                        (url, packet.body, packet.is_failed)
+                    })
+                })
+        },
+    )
+}
+
+fn collect_conversation_packets_with<F>(
+    total_timeout: Duration,
+    boss_data_grace: Duration,
+    mut recv_next: F,
+) -> Result<ConversationPackets, anyhow::Error>
+where
+    F: FnMut(Duration) -> Result<Option<(String, Option<Vec<u8>>, bool)>, anyhow::Error>,
+{
+    let overall_deadline = std::time::Instant::now() + total_timeout;
+    let mut boss_data: Option<String> = None;
+    let mut boss_data_seen = false;
+    let mut history_packet: Option<Option<Vec<u8>>> = None;
+    let mut boss_data_deadline: Option<std::time::Instant> = None;
+
+    loop {
+        if history_packet.is_some() && boss_data_seen {
+            break;
+        }
+        let now = std::time::Instant::now();
+        let effective_deadline = match boss_data_deadline {
+            Some(grace_deadline) => overall_deadline.min(grace_deadline),
+            None => overall_deadline,
+        };
+        let Some(remaining) = effective_deadline.checked_duration_since(now) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        let Some((url, body, is_failed)) = recv_next(remaining)? else {
+            break;
+        };
+        if is_failed {
+            continue;
+        }
+        match classify_geek_packet_url(&url) {
+            GeekChatPacketKind::BossData => {
+                if !boss_data_seen {
+                    boss_data_seen = true;
+                    boss_data = body.and_then(|bytes| String::from_utf8(bytes).ok());
+                }
+            }
+            GeekChatPacketKind::HistoryMsg => {
+                if history_packet.is_none() {
+                    history_packet = Some(body);
+                    if !boss_data_seen {
+                        boss_data_deadline = Some(std::time::Instant::now() + boss_data_grace);
+                    }
+                }
+            }
+            GeekChatPacketKind::Other => {}
+        }
+    }
+
+    match history_packet {
+        Some(history_body) => Ok(ConversationPackets::Ready {
+            boss_data,
+            history_body,
+        }),
+        None => Ok(ConversationPackets::HistoryTimeout),
+    }
+}
 
 pub async fn reply_unread(
     app_runtime_config: &AppRuntimeConfig,
@@ -55,6 +179,10 @@ pub async fn reply_unread_on_page(
 ) -> Result<Vec<UnreadChat>, anyhow::Error> {
     let app_runtime_config = app_runtime_config.clone();
     ensure_chat_page(page)?;
+    // 整轮未读复用单个 CDP 监听器，避免循环内每条会话新建 Listener 导致后台线程与 WebSocket 永久泄漏
+    let chat_listener = page
+        .listen_url("zpchat/geek/")
+        .context("启动 BOSS 沟通消息监听失败")?;
 
     // 每轮重新拉一次未读列表再处理一个会话。两个原因：点开会话会让它变已读、
     // 从未读列表消失，整列 DOM 跟着重排，一次性取出的卡片快照从第二个起就指向
@@ -119,44 +247,53 @@ pub async fn reply_unread_on_page(
         };
         handled.insert(key.clone());
 
-        let history_listener = page.listen_url("zpchat/geek/historyMsg")?;
-        let boss_data_listener = page.listen_url("zpchat/geek/getBossData")?;
+        drain_stale_chat_packets(&chat_listener)?;
         user_card_ele.click()?;
         sleep_random_ms(500, 800);
 
-        let boss_data = match boss_data_listener.wait(Duration::from_secs(10)) {
-            Ok(Some(packet)) => packet
-                .body
-                .and_then(|body| String::from_utf8(body).ok()),
-            _ => None,
+        let (boss_data, history_body) = match collect_conversation_packets(&chat_listener) {
+            Ok(ConversationPackets::Ready {
+                boss_data,
+                history_body,
+            }) => (boss_data, history_body),
+            Ok(ConversationPackets::HistoryTimeout) => {
+                logger::warning("等待 historyMsg 响应超时，跳过")?;
+                continue;
+            }
+            Err(e) => {
+                if should_abort_reply_round(&e) {
+                    return Err(e);
+                }
+                logger::warning(format!("监听 BOSS 沟通消息失败: {e}，跳过"))?;
+                continue;
+            }
         };
         let job_id = boss_data.as_deref().and_then(parse_encrypt_job_id);
         if let Some(id) = job_id.as_deref() {
             crate::dao::sync_state_dao::clear_unread_for_job(id);
         }
 
-        let packet = match history_listener.wait(Duration::from_secs(10)) {
-            Ok(Some(p)) => p,
-            Ok(None) => {
-                logger::warning("等待 historyMsg 响应超时，跳过")?;
-                continue;
-            }
-            Err(e) => {
-                logger::warning(format!("监听 historyMsg 失败: {e}，跳过"))?;
-                continue;
-            }
-        };
-        let Some(body_bytes) = packet.body else {
+        let Some(body_bytes) = history_body else {
             logger::warning("historyMsg 响应 body 为空，跳过")?;
             continue;
         };
         let body_str = String::from_utf8(body_bytes).context("historyMsg 响应非 UTF-8 编码")?;
         let fresh = parse_chat_messages(&body_str, &mut direction)?;
 
-        // 处理这一个会话时出的错不该让整轮未读中断：后面还有别的会话等着
-        if let Err(error) =
-            handle_conversation(page, &app_runtime_config, job_id.as_deref(), &key, fresh, boss_data.as_deref()).await
+        // 普通单会话失败不中断整轮，但断连、登录失效、风控验证或平台日上限必须立即向上透传
+        if let Err(error) = handle_conversation(
+            page,
+            &app_runtime_config,
+            job_id.as_deref(),
+            &key,
+            fresh,
+            boss_data.as_deref(),
+        )
+        .await
         {
+            if should_abort_reply_round(&error) {
+                return Err(error);
+            }
             logger::warning(format!("处理会话失败，跳过该会话继续：{error}"))?;
         }
 
@@ -1046,5 +1183,147 @@ mod tests {
         ] {
             assert!(!describe_resume_state(state).is_empty());
         }
+    }
+
+    #[test]
+    fn shared_geek_listener_demuxes_history_and_boss_data_in_either_order() {
+        assert_eq!(
+            classify_geek_packet_url("https://www.zhipin.com/wapi/zpchat/geek/historyMsg?page=1"),
+            GeekChatPacketKind::HistoryMsg
+        );
+        assert_eq!(
+            classify_geek_packet_url("https://www.zhipin.com/wapi/zpchat/geek/getBossData?bossId=1"),
+            GeekChatPacketKind::BossData
+        );
+        assert_eq!(
+            classify_geek_packet_url("https://www.zhipin.com/wapi/zpchat/geek/getGeekInfo"),
+            GeekChatPacketKind::Other
+        );
+
+        // Case 1: unrelated + failed packets skipped, historyMsg arrives before getBossData
+        let mut queue = VecDeque::from(vec![
+            Ok(Some((
+                "https://www.zhipin.com/wapi/zpchat/geek/getGeekInfo".to_string(),
+                Some(b"{}".to_vec()),
+                false,
+            ))),
+            Ok(Some((
+                "https://www.zhipin.com/wapi/zpchat/geek/historyMsg?failed=1".to_string(),
+                Some(b"bad".to_vec()),
+                true,
+            ))),
+            Ok(Some((
+                "https://www.zhipin.com/wapi/zpchat/geek/historyMsg?page=1".to_string(),
+                Some(b"{\"code\":0,\"zpData\":{\"messages\":[]}}".to_vec()),
+                false,
+            ))),
+            Ok(Some((
+                "https://www.zhipin.com/wapi/zpchat/geek/getBossData?id=1".to_string(),
+                Some(b"{\"code\":0,\"zpData\":{\"data\":{\"encryptJobId\":\"job-1\"}}}".to_vec()),
+                false,
+            ))),
+        ]);
+        let collected = collect_conversation_packets_with(
+            Duration::from_secs(5),
+            Duration::from_secs(1),
+            |_| queue.pop_front().unwrap_or(Ok(None)),
+        )
+        .expect("should demux both packets");
+        assert_eq!(
+            collected,
+            ConversationPackets::Ready {
+                boss_data: Some(
+                    r#"{"code":0,"zpData":{"data":{"encryptJobId":"job-1"}}}"#.to_string()
+                ),
+                history_body: Some(br#"{"code":0,"zpData":{"messages":[]}}"#.to_vec()),
+            }
+        );
+
+        // Case 2: getBossData arrives first, then historyMsg
+        let mut reverse_queue = VecDeque::from(vec![
+            Ok(Some((
+                "https://www.zhipin.com/wapi/zpchat/geek/getBossData?id=2".to_string(),
+                Some(b"boss-2".to_vec()),
+                false,
+            ))),
+            Ok(Some((
+                "https://www.zhipin.com/wapi/zpchat/geek/historyMsg?page=1".to_string(),
+                Some(b"hist-2".to_vec()),
+                false,
+            ))),
+        ]);
+        let reverse_collected = collect_conversation_packets_with(
+            Duration::from_secs(5),
+            Duration::from_secs(1),
+            |_| reverse_queue.pop_front().unwrap_or(Ok(None)),
+        )
+        .expect("should demux reverse order");
+        assert_eq!(
+            reverse_collected,
+            ConversationPackets::Ready {
+                boss_data: Some("boss-2".to_string()),
+                history_body: Some(b"hist-2".to_vec()),
+            }
+        );
+
+        // Case 3: historyMsg arrives alone, grace window expires without getBossData
+        let mut history_only = VecDeque::from(vec![
+            Ok(Some((
+                "https://www.zhipin.com/wapi/zpchat/geek/historyMsg?page=1".to_string(),
+                Some(b"hist-only".to_vec()),
+                false,
+            ))),
+            Ok(None),
+        ]);
+        let only_collected = collect_conversation_packets_with(
+            Duration::from_secs(5),
+            Duration::from_millis(50),
+            |_| history_only.pop_front().unwrap_or(Ok(None)),
+        )
+        .expect("historyMsg alone should still succeed");
+        assert_eq!(
+            only_collected,
+            ConversationPackets::Ready {
+                boss_data: None,
+                history_body: Some(b"hist-only".to_vec()),
+            }
+        );
+
+        // Case 4: only getBossData arrives, historyMsg times out
+        let mut no_history = VecDeque::from(vec![
+            Ok(Some((
+                "https://www.zhipin.com/wapi/zpchat/geek/getBossData".to_string(),
+                Some(b"boss-only".to_vec()),
+                false,
+            ))),
+            Ok(None),
+        ]);
+        let timed_out = collect_conversation_packets_with(
+            Duration::from_secs(5),
+            Duration::from_millis(50),
+            |_| no_history.pop_front().unwrap_or(Ok(None)),
+        )
+        .expect("missing historyMsg should report timeout");
+        assert_eq!(timed_out, ConversationPackets::HistoryTimeout);
+    }
+
+    #[test]
+    fn boss_reply_round_aborts_on_disconnect_auth_risk_and_cap_errors() {
+        assert!(should_abort_reply_round(&anyhow!(
+            "Trying to work with closed connection"
+        )));
+        assert!(should_abort_reply_round(&anyhow!(
+            "页面出现安全验证，已暂停当前任务并保留验证页面"
+        )));
+        assert!(should_abort_reply_round(&anyhow!("BOSS 登录态已失效")));
+        assert!(should_abort_reply_round(&anyhow!(
+            "检测到 BOSS 风控熔断（code=37）"
+        )));
+        assert!(should_abort_reply_round(&anyhow!(
+            "[PLATFORM_DAILY_CAP] 今日沟通人数已达上限"
+        )));
+        assert!(!should_abort_reply_round(&anyhow!(
+            "本会话回复生成超时，跳过"
+        )));
     }
 }

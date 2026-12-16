@@ -1005,14 +1005,91 @@ pub(crate) fn is_fatal_risk_or_auth_error(error_text: &str) -> bool {
         "code=37",
         "风控",
         "安全验证",
+        "网页验证",
         "滑块",
         "滑动验证",
         "人机验证",
         "访问验证",
         "验证码",
         "captcha",
+        "blocked-modal",
+        "要求处理：blocked",
+        "投递中断：blocked",
     ];
     KEYWORDS.iter().any(|keyword| lower.contains(keyword))
+}
+
+/// 判断回复未读链路中单个会话或发送步骤抛出的错误是否必须立即中断整轮并向上透传
+/// （浏览器断连、登录态失效、风控/安全验证拦截或平台每日上限）。
+pub(crate) fn should_abort_reply_round(error: &anyhow::Error) -> bool {
+    if crate::browser::is_browser_disconnected_error(error) {
+        return true;
+    }
+    let error_text = format!("{error:#}");
+    is_platform_daily_cap_error(&error_text)
+        || is_auth_expired_error(&error_text)
+        || is_soft_risk_cooldown_error(&error_text)
+        || is_fatal_risk_or_auth_error(&error_text)
+}
+
+const MAX_CONSECUTIVE_REPLY_FAILURES: u32 = 5;
+const REPLY_FAILURE_BACKOFF_MAX_SECS: u64 = 30 * 60;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdlePolicy {
+    /// 正常轮间/非投递时段空闲：允许间歇状态同步与自动回复。
+    NormalWithChat,
+    /// 今日已达投递/沟通上限：冻结投递，空闲期仍可同步状态与回复已有未读会话。
+    DailyCapChatOnly,
+    /// 风控冷却期（如 BOSS code=37）：严格静默休眠，零浏览器与接口请求。
+    RiskCooldownSilent,
+}
+
+impl IdlePolicy {
+    fn allows_chat_activity(self, supports_chat: bool) -> bool {
+        supports_chat && !matches!(self, Self::RiskCooldownSilent)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplyErrorDisposition {
+    /// 登录态失效：暂停任务等待人工重新登录（无任务上下文时中止）。
+    PauseForAuth,
+    /// 软风控限流（如 BOSS code=37）：记录冷却期并静默休眠，零请求。
+    SoftRiskCooldown,
+    /// 致命风控/安全验证（滑块、验证码、安全验证弹窗等）：立即告警并中止，绝不吞掉重撞。
+    AbortFatalRisk,
+    /// 平台每日沟通/投递上限：记录今日冻结标记，避免同日继续空转重撞。
+    PlatformDailyCap,
+    /// 普通瞬时错误（超时、网络抖动等）：计数并指数退避，超过熔断上限后中止。
+    RetryWithBackoff,
+}
+
+fn classify_reply_error(error_text: &str) -> ReplyErrorDisposition {
+    if is_platform_daily_cap_error(error_text) {
+        ReplyErrorDisposition::PlatformDailyCap
+    } else if is_auth_expired_error(error_text) {
+        ReplyErrorDisposition::PauseForAuth
+    } else if is_soft_risk_cooldown_error(error_text) {
+        ReplyErrorDisposition::SoftRiskCooldown
+    } else if is_fatal_risk_or_auth_error(error_text) {
+        ReplyErrorDisposition::AbortFatalRisk
+    } else {
+        ReplyErrorDisposition::RetryWithBackoff
+    }
+}
+
+/// 连续普通失败时的退避等待秒数（指数退避，上限 30 分钟）。
+/// 在常规轮询间隔 `base_wake_secs` 基础上按 2^failures 放大，避免固定频率反复重试。
+fn reply_failure_sleep_seconds(base_wake_secs: u64, consecutive_failures: u32) -> u64 {
+    if consecutive_failures == 0 {
+        return base_wake_secs;
+    }
+    let multiplier = 1u64 << consecutive_failures.min(4);
+    let base = base_wake_secs.max(30);
+    base.saturating_mul(multiplier)
+        .min(REPLY_FAILURE_BACKOFF_MAX_SECS)
+        .max(base_wake_secs)
 }
 
 enum ReplyTarget {
@@ -1042,8 +1119,8 @@ async fn run_reply_round(
 
 /// 只轮询回复、不投递的长驻任务。
 ///
-/// 单轮失败不终止整个轮询：会话页加载超时、平台偶发风控这类错误下一轮多半就好了，
-/// 为此让用户重新点一次开始任务并不合理
+/// 偶发瞬时超时允许指数退避重试，但遇到登录失效、软风控冷却（code=37）、安全验证/致命风控、
+/// 平台每日上限或连续失败达到熔断上限时必须立即暂停/静默冷却/中止，绝不吞错高频重撞。
 async fn polling_reply(
     target: &ReplyTarget,
     config: &AppRuntimeConfig,
@@ -1054,6 +1131,8 @@ async fn polling_reply(
     // 初值取 true 而不是 None：任务刚启动就打一句「恢复轮询」读着像是从中断里
     // 爬起来，而这时它才刚开始。真正该说话的是第一次停下来
     let mut was_active = true;
+    let mut consecutive_failures = 0u32;
+    let platform_str = target.platform().as_str();
 
     loop {
         if is_job_task_stop_requested() {
@@ -1061,43 +1140,155 @@ async fn polling_reply(
             return Ok(());
         }
 
+        if let Some(until_ms) = crate::dao::sync_state_dao::active_cooldown_until_ms(platform_str) {
+            let cooldown_until = local_datetime_from_millis(until_ms).unwrap_or_else(|| {
+                Local::now() + chrono::Duration::seconds(SOFT_RISK_COOLDOWN_SECS)
+            });
+            logger::info(format!(
+                "{platform_str} 正处于风控冷却期，轮询回复静默休眠至 {}",
+                cooldown_until.format("%m-%d %H:%M")
+            ))?;
+            crate::task::set_current_task_phase(format!(
+                "风控冷却中 · {}",
+                cooldown_until.format("%H:%M")
+            ));
+            if !sleep_until_interruptible(cooldown_until).await {
+                logger::info("轮询回复任务已结束")?;
+                return Ok(());
+            }
+            continue;
+        }
+
         if polling::is_active_now(&config.reply_polling_config) {
             crate::task::set_current_task_phase("轮询未读回复中");
-            if let Err(error) = run_reply_round(target, config).await {
-                let error_text = format!("{error:#}");
-                if is_auth_expired_error(&error_text) {
-                    logger::warning(format!(
-                        "检测到登录态失效，轮询回复已暂停等待重新登录：{error_text}"
-                    ))?;
-                    if !crate::notification::risk_alert_sent_recently(Duration::from_secs(5)) {
-                        crate::notification::notify_current(
-                            crate::notification::NotificationEvent::RiskAlert,
-                            format!(
-                                "{} 轮询回复检测到登录态失效，已暂停等待重新登录",
-                                target.platform().as_str()
-                            ),
-                            error_text.clone(),
-                        );
-                    }
-                    if current_job_task_id().is_some() {
-                        crate::task::pause_current_for_auth(error_text);
-                        if !crate::task::wait_while_current_auth_paused() {
-                            logger::info("轮询回复任务已结束")?;
-                            return Ok(());
+            match run_reply_round(target, config).await {
+                Ok(()) => {
+                    consecutive_failures = 0;
+                }
+                Err(error) => {
+                    let error_text = format!("{error:#}");
+                    match classify_reply_error(&error_text) {
+                        ReplyErrorDisposition::PauseForAuth => {
+                            logger::warning(format!(
+                                "检测到登录态失效，轮询回复已暂停等待重新登录：{error_text}"
+                            ))?;
+                            if !crate::notification::risk_alert_sent_recently(Duration::from_secs(
+                                5,
+                            )) {
+                                crate::notification::notify_current(
+                                    crate::notification::NotificationEvent::RiskAlert,
+                                    format!(
+                                        "{platform_str} 轮询回复检测到登录态失效，已暂停等待重新登录"
+                                    ),
+                                    error_text.clone(),
+                                );
+                            }
+                            if current_job_task_id().is_some() {
+                                crate::task::pause_current_for_auth(error_text);
+                                if !crate::task::wait_while_current_auth_paused() {
+                                    logger::info("轮询回复任务已结束")?;
+                                    return Ok(());
+                                }
+                                consecutive_failures = 0;
+                                logger::info("检测到人工恢复指令，继续执行轮询回复")?;
+                                continue;
+                            }
+                            return Err(error.context("检测到登录态失效，轮询回复已中止"));
                         }
-                        logger::info("检测到人工恢复指令，继续执行轮询回复")?;
-                        continue;
-                    }
-                } else {
-                    logger::warning(format!("本轮自动回复失败，等待下一轮重试: {error_text}"))?;
-                    if is_fatal_risk_or_auth_error(&error_text)
-                        && !crate::notification::risk_alert_sent_recently(Duration::from_secs(5))
-                    {
-                        crate::notification::notify_current(
-                            crate::notification::NotificationEvent::RiskAlert,
-                            format!("{} 轮询回复检测到风控/登录异常", target.platform().as_str()),
-                            error_text,
-                        );
+                        ReplyErrorDisposition::SoftRiskCooldown => {
+                            let cooldown_until =
+                                Local::now() + chrono::Duration::seconds(SOFT_RISK_COOLDOWN_SECS);
+                            let _ = crate::dao::sync_state_dao::set_cooldown_until(
+                                platform_str,
+                                cooldown_until.timestamp_millis(),
+                            );
+                            consecutive_failures = 0;
+                            logger::warning(format!(
+                                "{platform_str} 轮询回复触发风控限制（code=37），已进入 2 小时静默冷却至 {}（冷却期零请求）：{error_text}",
+                                cooldown_until.format("%m-%d %H:%M")
+                            ))?;
+                            if !crate::notification::risk_alert_sent_recently(Duration::from_secs(
+                                5,
+                            )) {
+                                crate::notification::notify_current(
+                                    crate::notification::NotificationEvent::RiskAlert,
+                                    format!(
+                                        "{platform_str} 轮询回复触发风控冷却（code=37），静默冷却至 {}",
+                                        cooldown_until.format("%m-%d %H:%M")
+                                    ),
+                                    error_text,
+                                );
+                            }
+                            crate::task::set_current_task_phase(format!(
+                                "风控冷却中 · {}",
+                                cooldown_until.format("%H:%M")
+                            ));
+                            if !sleep_until_interruptible(cooldown_until).await {
+                                logger::info("轮询回复任务已结束")?;
+                                return Ok(());
+                            }
+                            continue;
+                        }
+                        ReplyErrorDisposition::AbortFatalRisk => {
+                            logger::error(format!(
+                                "轮询回复检测到风控/安全验证，任务已立即中止：{error_text}"
+                            ))?;
+                            if !crate::notification::risk_alert_sent_recently(Duration::from_secs(
+                                5,
+                            )) {
+                                crate::notification::notify_current(
+                                    crate::notification::NotificationEvent::RiskAlert,
+                                    format!("{platform_str} 轮询回复触发风控/验证中断"),
+                                    error_text,
+                                );
+                            }
+                            return Err(
+                                error.context("检测到风控/安全验证，轮询回复已立即中止")
+                            );
+                        }
+                        ReplyErrorDisposition::PlatformDailyCap => {
+                            let today = Local::now().format("%Y-%m-%d").to_string();
+                            let _ =
+                                crate::dao::sync_state_dao::mark_daily_cap_hit(platform_str, &today);
+                            logger::error(format!(
+                                "{platform_str} 轮询回复触发平台每日沟通上限，已中止任务：{error_text}"
+                            ))?;
+                            if !crate::notification::risk_alert_sent_recently(Duration::from_secs(
+                                5,
+                            )) {
+                                crate::notification::notify_current(
+                                    crate::notification::NotificationEvent::RiskAlert,
+                                    format!("{platform_str} 轮询回复触发平台每日上限"),
+                                    error_text,
+                                );
+                            }
+                            return Err(error.context("触发平台每日沟通上限，轮询回复已中止"));
+                        }
+                        ReplyErrorDisposition::RetryWithBackoff => {
+                            consecutive_failures += 1;
+                            if consecutive_failures >= MAX_CONSECUTIVE_REPLY_FAILURES {
+                                logger::error(format!(
+                                    "轮询回复连续 {MAX_CONSECUTIVE_REPLY_FAILURES} 轮失败，已触发熔断中止任务：{error_text}"
+                                ))?;
+                                if !crate::notification::risk_alert_sent_recently(
+                                    Duration::from_secs(5),
+                                ) {
+                                    crate::notification::notify_current(
+                                        crate::notification::NotificationEvent::RiskAlert,
+                                        format!(
+                                            "{platform_str} 轮询回复连续失败熔断"
+                                        ),
+                                        error_text,
+                                    );
+                                }
+                                return Err(error.context(format!(
+                                    "轮询回复连续 {MAX_CONSECUTIVE_REPLY_FAILURES} 轮失败，已触发熔断中止任务"
+                                )));
+                            }
+                            logger::warning(format!(
+                                "本轮自动回复失败（连续第 {consecutive_failures}/{MAX_CONSECUTIVE_REPLY_FAILURES} 次），将指数退避后重试: {error_text}"
+                            ))?;
+                        }
                     }
                 }
             }
@@ -1114,14 +1305,20 @@ async fn polling_reply(
             was_active = active;
         }
 
-        let wake_at = Local::now() + chrono::Duration::seconds(wake.seconds().min(i64::MAX as u64) as i64);
+        let sleep_secs = if active {
+            reply_failure_sleep_seconds(wake.seconds(), consecutive_failures)
+        } else {
+            wake.seconds()
+        };
+        let wake_at =
+            Local::now() + chrono::Duration::seconds(sleep_secs.min(i64::MAX as u64) as i64);
         crate::task::set_current_task_phase(if active {
             format!("等待下轮 · {}", wake_at.format("%H:%M"))
         } else {
             format!("等待回复时段 · {}", wake_at.format("%H:%M"))
         });
 
-        if !sleep_interruptible(wake.seconds()).await {
+        if !sleep_interruptible(sleep_secs).await {
             logger::info("轮询回复任务已结束")?;
             return Ok(());
         }
@@ -1279,7 +1476,15 @@ async fn periodic_job_hunting(
                     pause_announced = true;
                 }
                 let idle_phase = format!("等待投递时段 · {}", open_at.format("%H:%M"));
-                if !idle_until(target, config, open_at, &idle_phase).await? {
+                if !idle_until(
+                    target,
+                    config,
+                    open_at,
+                    &idle_phase,
+                    IdlePolicy::NormalWithChat,
+                )
+                .await?
+                {
                     logger::info("周期性投递任务已结束")?;
                     return Ok(());
                 }
@@ -1310,6 +1515,7 @@ async fn periodic_job_hunting(
                         &round_config,
                         next_day_at,
                         "已达今日上限 · 仅盯回复",
+                        IdlePolicy::DailyCapChatOnly,
                     )
                     .await?
                     {
@@ -1319,7 +1525,7 @@ async fn periodic_job_hunting(
                     continue;
                 }
 
-                // 2. 软风控冷却期检查（如 code=37 触发的 2 小时冷却）
+                // 2. 软风控冷却期检查（如 code=37 触发的 2 小时静默冷却）
                 if let Some(until_ms) =
                     crate::dao::sync_state_dao::active_cooldown_until_ms(platform_str)
                 {
@@ -1330,12 +1536,20 @@ async fn periodic_job_hunting(
                         cooldown_until = cooldown_until.min(deadline);
                     }
                     logger::info(format!(
-                        "{} 正处于风控冷却期，暂停投递至 {}（等待期间继续处理未读消息）",
+                        "{} 正处于风控冷却期，静默休眠至 {}（冷却期零请求，暂停同步与自动回复）",
                         platform_str,
                         cooldown_until.format("%m-%d %H:%M")
                     ))?;
                     let cooldown_phase = format!("风控冷却中 · {}", cooldown_until.format("%H:%M"));
-                    if !idle_until(target, &round_config, cooldown_until, &cooldown_phase).await? {
+                    if !idle_until(
+                        target,
+                        &round_config,
+                        cooldown_until,
+                        &cooldown_phase,
+                        IdlePolicy::RiskCooldownSilent,
+                    )
+                    .await?
+                    {
                         logger::info("周期性投递任务已结束")?;
                         return Ok(());
                     }
@@ -1370,6 +1584,7 @@ async fn periodic_job_hunting(
                         &round_config,
                         next_day_at,
                         "已达今日上限 · 仅盯回复",
+                        IdlePolicy::DailyCapChatOnly,
                     )
                     .await?
                     {
@@ -1452,6 +1667,7 @@ async fn periodic_job_hunting(
                                 &round_config,
                                 next_day_at,
                                 "已达今日上限 · 仅盯回复",
+                                IdlePolicy::DailyCapChatOnly,
                             )
                             .await?
                             {
@@ -1501,7 +1717,7 @@ async fn periodic_job_hunting(
                             force_cautious_humanize = true;
                             consecutive_failures = 0;
                             logger::warning(format!(
-                                "{} 触发风控限制（code=37），已进入 2 小时冷却至 {}，后续轮次自动降档为谨慎模式：{error_text}",
+                                "{} 触发风控限制（code=37），已进入 2 小时静默冷却至 {}（冷却期零请求，后续轮次自动降档为谨慎模式）：{error_text}",
                                 platform_str,
                                 cooldown_until.format("%m-%d %H:%M")
                             ))?;
@@ -1511,7 +1727,7 @@ async fn periodic_job_hunting(
                                 crate::notification::notify_current(
                                     crate::notification::NotificationEvent::RiskAlert,
                                     format!(
-                                        "{} 触发风控冷却（code=37），冷却至 {}",
+                                        "{} 触发风控冷却（code=37），静默冷却至 {}",
                                         platform_str,
                                         cooldown_until.format("%m-%d %H:%M")
                                     ),
@@ -1520,8 +1736,14 @@ async fn periodic_job_hunting(
                             }
                             let cooldown_phase =
                                 format!("风控冷却中 · {}", cooldown_until.format("%H:%M"));
-                            if !idle_until(target, &round_config, cooldown_until, &cooldown_phase)
-                                .await?
+                            if !idle_until(
+                                target,
+                                &round_config,
+                                cooldown_until,
+                                &cooldown_phase,
+                                IdlePolicy::RiskCooldownSilent,
+                            )
+                            .await?
                             {
                                 logger::info("周期性投递任务已结束")?;
                                 return Ok(());
@@ -1587,7 +1809,15 @@ async fn periodic_job_hunting(
                     next_at.format("%m-%d %H:%M"),
                 ))?;
                 let next_phase = format!("等待下轮 · {}", next_at.format("%H:%M"));
-                if !idle_until(target, &round_config, next_at, &next_phase).await? {
+                if !idle_until(
+                    target,
+                    &round_config,
+                    next_at,
+                    &next_phase,
+                    IdlePolicy::NormalWithChat,
+                )
+                .await?
+                {
                     logger::info("周期性投递任务已结束")?;
                     return Ok(());
                 }
@@ -1610,49 +1840,111 @@ async fn idle_until(
     config: &AppRuntimeConfig,
     deadline: DateTime<Local>,
     idle_phase: &str,
+    policy: IdlePolicy,
 ) -> Result<bool, anyhow::Error> {
     crate::task::set_current_task_phase(idle_phase);
-    if !target.supports_chat() {
+    if !policy.allows_chat_activity(target.supports_chat()) {
         return Ok(sleep_until_interruptible(deadline).await);
     }
+
+    let platform_str = target.platform().as_str();
+    if let Some(until_ms) = crate::dao::sync_state_dao::active_cooldown_until_ms(platform_str) {
+        let cooldown_until = local_datetime_from_millis(until_ms)
+            .unwrap_or_else(|| Local::now() + chrono::Duration::seconds(SOFT_RISK_COOLDOWN_SECS));
+        let silent_until = cooldown_until.min(deadline);
+        crate::task::set_current_task_phase(format!(
+            "风控冷却中 · {}",
+            silent_until.format("%H:%M")
+        ));
+        if !sleep_until_interruptible(silent_until).await {
+            return Ok(false);
+        }
+        if Local::now() >= deadline {
+            return Ok(true);
+        }
+        crate::task::set_current_task_phase(idle_phase);
+    }
+
     // 同步历史对话放在空闲期之内而不是之外：它一样要占用浏览器，摆在外面等于
     // 每轮都在周期预算之上再加一笔，投递间隔就名不副实了
     if let Err(error) = target.sync_chat_history().await {
         let error_text = format!("{error:#}");
-        if is_auth_expired_error(&error_text) && current_job_task_id().is_some() {
-            logger::warning(format!(
-                "周期间歇同步检测到登录态失效，任务已暂停等待重新登录：{error_text}"
-            ))?;
-            if !crate::notification::risk_alert_sent_recently(Duration::from_secs(5)) {
-                crate::notification::notify_current(
-                    crate::notification::NotificationEvent::RiskAlert,
-                    format!(
-                        "{} 间歇状态同步检测到登录态失效，已暂停等待重新登录",
-                        target.platform().as_str()
-                    ),
-                    error_text.clone(),
-                );
+        match classify_reply_error(&error_text) {
+            ReplyErrorDisposition::PauseForAuth => {
+                logger::warning(format!(
+                    "周期间歇同步检测到登录态失效，任务已暂停等待重新登录：{error_text}"
+                ))?;
+                if !crate::notification::risk_alert_sent_recently(Duration::from_secs(5)) {
+                    crate::notification::notify_current(
+                        crate::notification::NotificationEvent::RiskAlert,
+                        format!("{platform_str} 间歇状态同步检测到登录态失效，已暂停等待重新登录"),
+                        error_text.clone(),
+                    );
+                }
+                if current_job_task_id().is_some() {
+                    crate::task::pause_current_for_auth(error_text);
+                    if !crate::task::wait_while_current_auth_paused() {
+                        return Ok(false);
+                    }
+                    logger::info("检测到人工恢复指令，继续周期空闲期")?;
+                } else {
+                    return Err(error.context("周期间歇状态同步检测到登录态失效，任务已中止"));
+                }
             }
-            crate::task::pause_current_for_auth(error_text);
-            if !crate::task::wait_while_current_auth_paused() {
-                return Ok(false);
-            }
-            logger::info("检测到人工恢复指令，继续周期空闲期")?;
-        } else {
-            logger::warning(format!("周期间歇同步历史对话失败，本轮继续：{error_text}"))?;
-            if is_fatal_risk_or_auth_error(&error_text)
-                && !crate::notification::risk_alert_sent_recently(Duration::from_secs(5))
-            {
-                crate::notification::notify_current(
-                    crate::notification::NotificationEvent::RiskAlert,
-                    format!("{} 间歇状态同步检测到风控/登录异常", target.platform().as_str()),
-                    error_text,
+            ReplyErrorDisposition::SoftRiskCooldown => {
+                let cooldown_until =
+                    Local::now() + chrono::Duration::seconds(SOFT_RISK_COOLDOWN_SECS);
+                let _ = crate::dao::sync_state_dao::set_cooldown_until(
+                    platform_str,
+                    cooldown_until.timestamp_millis(),
                 );
+                logger::warning(format!(
+                    "{platform_str} 周期间歇同步触发风控冷却（code=37），本空闲期转入静默休眠：{error_text}"
+                ))?;
+                if !crate::notification::risk_alert_sent_recently(Duration::from_secs(5)) {
+                    crate::notification::notify_current(
+                        crate::notification::NotificationEvent::RiskAlert,
+                        format!(
+                            "{platform_str} 间歇状态同步触发风控冷却（code=37），静默冷却至 {}",
+                            cooldown_until.format("%m-%d %H:%M")
+                        ),
+                        error_text,
+                    );
+                }
+                crate::task::set_current_task_phase(format!(
+                    "风控冷却中 · {}",
+                    cooldown_until.min(deadline).format("%H:%M")
+                ));
+                return Ok(sleep_until_interruptible(deadline).await);
+            }
+            ReplyErrorDisposition::AbortFatalRisk => {
+                logger::error(format!(
+                    "周期间歇状态同步检测到风控/安全验证，周期任务已立即中止：{error_text}"
+                ))?;
+                if !crate::notification::risk_alert_sent_recently(Duration::from_secs(5)) {
+                    crate::notification::notify_current(
+                        crate::notification::NotificationEvent::RiskAlert,
+                        format!("{platform_str} 间歇状态同步触发风控/验证中断"),
+                        error_text,
+                    );
+                }
+                return Err(error.context("周期间歇状态同步检测到风控/安全验证，周期任务已立即中止"));
+            }
+            ReplyErrorDisposition::PlatformDailyCap => {
+                let today = Local::now().format("%Y-%m-%d").to_string();
+                let _ = crate::dao::sync_state_dao::mark_daily_cap_hit(platform_str, &today);
+                logger::warning(format!(
+                    "周期间歇同步检测到平台每日上限，已记录冻结标记：{error_text}"
+                ))?;
+            }
+            ReplyErrorDisposition::RetryWithBackoff => {
+                logger::warning(format!("周期间歇同步历史对话失败，本轮继续：{error_text}"))?;
             }
         }
     }
 
     let mut was_active = true;
+    let mut consecutive_failures = 0u32;
     loop {
         if is_job_task_stop_requested() {
             return Ok(false);
@@ -1667,37 +1959,128 @@ async fn idle_until(
         // 先睡的写法会让这一整段空闲期一次都不回复
         if polling::is_active_now(&config.reply_polling_config) {
             crate::task::set_current_task_phase("轮询未读回复中");
-            if let Err(error) = run_reply_round(&target.reply_target(), config).await {
-                let error_text = format!("{error:#}");
-                if is_auth_expired_error(&error_text) && current_job_task_id().is_some() {
-                    logger::warning(format!(
-                        "周期间歇自动回复检测到登录态失效，任务已暂停等待重新登录：{error_text}"
-                    ))?;
-                    if !crate::notification::risk_alert_sent_recently(Duration::from_secs(5)) {
-                        crate::notification::notify_current(
-                            crate::notification::NotificationEvent::RiskAlert,
-                            format!(
-                                "{} 间歇自动回复检测到登录态失效，已暂停等待重新登录",
-                                target.platform().as_str()
-                            ),
-                            error_text.clone(),
-                        );
-                    }
-                    crate::task::pause_current_for_auth(error_text);
-                    if !crate::task::wait_while_current_auth_paused() {
-                        return Ok(false);
-                    }
-                    logger::info("检测到人工恢复指令，继续周期间歇自动回复")?;
-                } else {
-                    logger::warning(format!("周期间歇自动回复失败，稍后重试：{error_text}"))?;
-                    if is_fatal_risk_or_auth_error(&error_text)
-                        && !crate::notification::risk_alert_sent_recently(Duration::from_secs(5))
-                    {
-                        crate::notification::notify_current(
-                            crate::notification::NotificationEvent::RiskAlert,
-                            format!("{} 间歇自动回复检测到风控/登录异常", target.platform().as_str()),
-                            error_text,
-                        );
+            match run_reply_round(&target.reply_target(), config).await {
+                Ok(()) => {
+                    consecutive_failures = 0;
+                }
+                Err(error) => {
+                    let error_text = format!("{error:#}");
+                    match classify_reply_error(&error_text) {
+                        ReplyErrorDisposition::PauseForAuth => {
+                            logger::warning(format!(
+                                "周期间歇自动回复检测到登录态失效，任务已暂停等待重新登录：{error_text}"
+                            ))?;
+                            if !crate::notification::risk_alert_sent_recently(Duration::from_secs(
+                                5,
+                            )) {
+                                crate::notification::notify_current(
+                                    crate::notification::NotificationEvent::RiskAlert,
+                                    format!(
+                                        "{platform_str} 间歇自动回复检测到登录态失效，已暂停等待重新登录"
+                                    ),
+                                    error_text.clone(),
+                                );
+                            }
+                            if current_job_task_id().is_some() {
+                                crate::task::pause_current_for_auth(error_text);
+                                if !crate::task::wait_while_current_auth_paused() {
+                                    return Ok(false);
+                                }
+                                consecutive_failures = 0;
+                                logger::info("检测到人工恢复指令，继续周期间歇自动回复")?;
+                            } else {
+                                return Err(error.context(
+                                    "周期间歇自动回复检测到登录态失效，周期任务已中止",
+                                ));
+                            }
+                        }
+                        ReplyErrorDisposition::SoftRiskCooldown => {
+                            let cooldown_until =
+                                Local::now() + chrono::Duration::seconds(SOFT_RISK_COOLDOWN_SECS);
+                            let _ = crate::dao::sync_state_dao::set_cooldown_until(
+                                platform_str,
+                                cooldown_until.timestamp_millis(),
+                            );
+                            logger::warning(format!(
+                                "{platform_str} 周期间歇自动回复触发风控冷却（code=37），转入静默休眠：{error_text}"
+                            ))?;
+                            if !crate::notification::risk_alert_sent_recently(Duration::from_secs(
+                                5,
+                            )) {
+                                crate::notification::notify_current(
+                                    crate::notification::NotificationEvent::RiskAlert,
+                                    format!(
+                                        "{platform_str} 间歇自动回复触发风控冷却（code=37），静默冷却至 {}",
+                                        cooldown_until.format("%m-%d %H:%M")
+                                    ),
+                                    error_text,
+                                );
+                            }
+                            crate::task::set_current_task_phase(format!(
+                                "风控冷却中 · {}",
+                                cooldown_until.min(deadline).format("%H:%M")
+                            ));
+                            return Ok(sleep_until_interruptible(deadline).await);
+                        }
+                        ReplyErrorDisposition::AbortFatalRisk => {
+                            logger::error(format!(
+                                "周期间歇自动回复检测到风控/安全验证，周期任务已立即中止：{error_text}"
+                            ))?;
+                            if !crate::notification::risk_alert_sent_recently(Duration::from_secs(
+                                5,
+                            )) {
+                                crate::notification::notify_current(
+                                    crate::notification::NotificationEvent::RiskAlert,
+                                    format!("{platform_str} 间歇自动回复触发风控/验证中断"),
+                                    error_text,
+                                );
+                            }
+                            return Err(error.context(
+                                "周期间歇自动回复检测到风控/安全验证，周期任务已立即中止",
+                            ));
+                        }
+                        ReplyErrorDisposition::PlatformDailyCap => {
+                            let today = Local::now().format("%Y-%m-%d").to_string();
+                            let _ =
+                                crate::dao::sync_state_dao::mark_daily_cap_hit(platform_str, &today);
+                            logger::warning(format!(
+                                "{platform_str} 周期间歇自动回复触发平台每日沟通上限，本空闲期暂停自动回复：{error_text}"
+                            ))?;
+                            if !crate::notification::risk_alert_sent_recently(Duration::from_secs(
+                                5,
+                            )) {
+                                crate::notification::notify_current(
+                                    crate::notification::NotificationEvent::RiskAlert,
+                                    format!("{platform_str} 间歇自动回复触发平台每日上限"),
+                                    error_text,
+                                );
+                            }
+                            crate::task::set_current_task_phase(idle_phase);
+                            return Ok(sleep_until_interruptible(deadline).await);
+                        }
+                        ReplyErrorDisposition::RetryWithBackoff => {
+                            consecutive_failures += 1;
+                            if consecutive_failures >= MAX_CONSECUTIVE_REPLY_FAILURES {
+                                logger::error(format!(
+                                    "周期间歇自动回复连续 {MAX_CONSECUTIVE_REPLY_FAILURES} 轮失败，已触发熔断中止任务：{error_text}"
+                                ))?;
+                                if !crate::notification::risk_alert_sent_recently(
+                                    Duration::from_secs(5),
+                                ) {
+                                    crate::notification::notify_current(
+                                        crate::notification::NotificationEvent::RiskAlert,
+                                        format!("{platform_str} 间歇自动回复连续失败熔断"),
+                                        error_text,
+                                    );
+                                }
+                                return Err(error.context(format!(
+                                    "周期间歇自动回复连续 {MAX_CONSECUTIVE_REPLY_FAILURES} 轮失败，已触发熔断中止任务"
+                                )));
+                            }
+                            logger::warning(format!(
+                                "周期间歇自动回复失败（连续第 {consecutive_failures}/{MAX_CONSECUTIVE_REPLY_FAILURES} 次），指数退避后重试：{error_text}"
+                            ))?;
+                        }
                     }
                 }
             }
@@ -1718,7 +2101,12 @@ async fn idle_until(
             was_active = active;
         }
 
-        let wake_secs = wake.seconds().min(remaining).min(i64::MAX as u64) as i64;
+        let planned_secs = if active {
+            reply_failure_sleep_seconds(wake.seconds(), consecutive_failures)
+        } else {
+            wake.seconds()
+        };
+        let wake_secs = planned_secs.min(remaining).min(i64::MAX as u64) as i64;
         let wake_deadline = (Local::now() + chrono::Duration::seconds(wake_secs)).min(deadline);
         crate::task::set_current_task_phase(idle_phase);
         if !sleep_until_interruptible(wake_deadline).await {
@@ -2308,5 +2696,99 @@ mod tests {
 
         drop(liepin_guard);
         assert!(!is_platform_sync_running(PlatformKind::Liepin));
+    }
+
+    #[test]
+    fn idle_policy_disables_all_chat_and_sync_during_risk_cooldown() {
+        assert!(IdlePolicy::NormalWithChat.allows_chat_activity(true));
+        assert!(!IdlePolicy::NormalWithChat.allows_chat_activity(false));
+        assert!(IdlePolicy::DailyCapChatOnly.allows_chat_activity(true));
+        assert!(!IdlePolicy::DailyCapChatOnly.allows_chat_activity(false));
+        assert!(!IdlePolicy::RiskCooldownSilent.allows_chat_activity(true));
+        assert!(!IdlePolicy::RiskCooldownSilent.allows_chat_activity(false));
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let config = default_app_config();
+        let target = PeriodicTarget::NewTab(PlatformKind::Boss);
+
+        // Even for a chat-capable platform (BOSS), RiskCooldownSilent returns cleanly without
+        // touching sync_chat_history or browser/CDP when deadline has passed.
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let _guard = enter_job_task_context(
+            "test-risk-cooldown-silent".into(),
+            Arc::clone(&cancelled),
+        );
+        let past = Local::now() - chrono::Duration::seconds(1);
+        assert!(rt
+            .block_on(idle_until(
+                &target,
+                &config,
+                past,
+                "风控冷却中",
+                IdlePolicy::RiskCooldownSilent,
+            ))
+            .expect("RiskCooldownSilent must not fail or touch browser"));
+
+        // Cancellation interrupts silent cooldown immediately without touching browser.
+        cancelled.store(true, Ordering::SeqCst);
+        let future = Local::now() + chrono::Duration::hours(2);
+        assert!(!rt
+            .block_on(idle_until(
+                &target,
+                &config,
+                future,
+                "风控冷却中",
+                IdlePolicy::RiskCooldownSilent,
+            ))
+            .expect("cancelled RiskCooldownSilent returns Ok(false)"));
+    }
+
+    #[test]
+    fn reply_error_classification_separates_auth_cooldown_fatal_cap_and_backoff() {
+        assert_eq!(
+            classify_reply_error("[PLATFORM_DAILY_CAP] 猎聘今日沟通已达上限"),
+            ReplyErrorDisposition::PlatformDailyCap
+        );
+        assert_eq!(
+            classify_reply_error("BOSS 登录态已失效，请重新登录"),
+            ReplyErrorDisposition::PauseForAuth
+        );
+        assert_eq!(
+            classify_reply_error("historyMsg 接口业务错误: code=37, message=您的账号存在异常行为"),
+            ReplyErrorDisposition::SoftRiskCooldown
+        );
+        assert_eq!(
+            classify_reply_error("页面出现安全验证，已暂停当前任务并保留验证页面"),
+            ReplyErrorDisposition::AbortFatalRisk
+        );
+        assert_eq!(
+            classify_reply_error("51job 人工安全验证等待超时（已超过 10 分钟），已保留验证页面"),
+            ReplyErrorDisposition::AbortFatalRisk
+        );
+        assert_eq!(
+            classify_reply_error("51job 需要完成网页验证"),
+            ReplyErrorDisposition::AbortFatalRisk
+        );
+        assert_eq!(
+            classify_reply_error("消息发送失败：blocked-modal:请完成滑块验证"),
+            ReplyErrorDisposition::AbortFatalRisk
+        );
+        assert_eq!(
+            classify_reply_error("打开 BOSS 沟通页面失败：timeout"),
+            ReplyErrorDisposition::RetryWithBackoff
+        );
+
+        // Exponential backoff scales above base interval and caps at 30 minutes
+        assert_eq!(reply_failure_sleep_seconds(300, 0), 300);
+        assert_eq!(reply_failure_sleep_seconds(300, 1), 600);
+        assert_eq!(reply_failure_sleep_seconds(300, 2), 1200);
+        assert_eq!(reply_failure_sleep_seconds(300, 3), 1800);
+        assert_eq!(reply_failure_sleep_seconds(300, 4), 1800);
+        assert_eq!(reply_failure_sleep_seconds(60, 1), 120);
+        assert_eq!(reply_failure_sleep_seconds(60, 2), 240);
+        assert_eq!(reply_failure_sleep_seconds(3600, 1), 3600);
     }
 }

@@ -39,15 +39,22 @@ fn marked_click(page: &Page, platform: &str, action: &str, candidate: Option<&Ca
 pub fn cleanup(page: &Page, platform: &str) -> Result<()> {
     cleanup_inner(page, platform)
 }
-fn cleanup_inner(page: &Page, platform: &str) -> Result<()> {
-    if ui(page, "resumeSecurityBlocked(document)")?.as_bool()==Some(true) {
-        let _ = crate::browser::retain_task_tab(page);
+fn abort_on_security_blocked(platform: &str) -> Result<()> {
+    crate::rpa::run_flow::request_current_job_task_stop();
+    if !crate::notification::risk_alert_sent_recently(Duration::from_secs(5)) {
         crate::notification::notify_current(
             crate::notification::NotificationEvent::RiskAlert,
             format!("{platform} 检测到安全验证"),
             "页面出现安全验证，已暂停当前任务并保留验证页面，请在浏览器中完成验证",
         );
-        bail!("页面出现安全验证，已暂停当前任务并保留验证页面");
+    }
+    bail!("页面出现安全验证，已暂停当前任务并保留验证页面");
+}
+
+fn cleanup_inner(page: &Page, platform: &str) -> Result<()> {
+    if ui(page, "resumeSecurityBlocked(document)")?.as_bool()==Some(true) {
+        let _ = crate::browser::retain_task_tab(page);
+        return abort_on_security_blocked(platform);
     }
     for action in ["close-preview", "close"] {
         if marked_click(page, platform, action, None)? {
@@ -547,5 +554,31 @@ mod tests {
         )
         .unwrap();
         assert_eq!(deferred, None);
+    }
+
+    #[test]
+    fn security_blocked_cleanup_requests_current_task_stop_and_returns_fatal_risk_error() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let _guard = crate::rpa::run_flow::enter_job_task_context(
+            "test-resume-security-stop".into(),
+            Arc::clone(&cancelled),
+        );
+        assert!(!is_job_task_stop_requested());
+
+        let err = abort_on_security_blocked("boss").expect_err("security block must return error");
+        assert!(
+            cancelled.load(Ordering::SeqCst),
+            "abort_on_security_blocked must stop the current worker so polling cannot re-enter"
+        );
+        assert!(is_job_task_stop_requested());
+        assert!(crate::rpa::run_flow::is_fatal_risk_or_auth_error(
+            &err.to_string()
+        ));
+        assert!(crate::rpa::run_flow::should_abort_reply_round(&err));
     }
 }

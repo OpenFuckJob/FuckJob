@@ -140,6 +140,10 @@ export function sliderPassed51(doc) {
   if (!['jobs.51job.com','we.51job.com'].includes(doc.location.hostname)) return false;
   const state=applyState51(doc,'').kind;
   if (['blocked','blocked_timeout','login','limit'].includes(state)) return false;
+  if (doc.location.hostname==='we.51job.com' && (doc.location.pathname || '').startsWith('/pc/my/myjob')) {
+    const myJobKind = myJobPageReady51(doc).kind;
+    if (myJobKind === 'ready' || myJobKind === 'empty') return true;
+  }
   return ['success','selection'].includes(state)
     || Array.from(doc.querySelectorAll('.job_msg,.joblist-item')).some(el=>visible51(el) && text51(el).length>0)
     || (doc.location.hostname==='we.51job.com' && /暂无职位|没有找到/.test(text51(doc.body)));
