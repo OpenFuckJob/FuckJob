@@ -91,19 +91,39 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function matchesRiskKeyword(normalizedText: string, keyword: string): boolean {
-  const lower = keyword.trim().toLowerCase();
-  if (!lower) return false;
-  if (/^[a-z0-9]+$/.test(lower)) {
-    const boundaryRe = new RegExp(`(?<![a-z0-9])${escapeRegExp(lower)}(?![a-z0-9])`, "i");
-    return boundaryRe.test(normalizedText);
+interface CompiledRiskKeyword {
+  raw: string;
+  lower: string;
+  boundaryRe: RegExp | null;
+}
+
+function compileRiskKeywords(keywords: readonly string[]): CompiledRiskKeyword[] {
+  const compiled: CompiledRiskKeyword[] = [];
+  for (const raw of keywords) {
+    const lower = raw.trim().toLowerCase();
+    if (!lower) continue;
+    const boundaryRe = /^[a-z0-9]+$/.test(lower)
+      ? new RegExp(`(?<![a-z0-9])${escapeRegExp(lower)}(?![a-z0-9])`, "i")
+      : null;
+    compiled.push({ raw, lower, boundaryRe });
   }
-  return normalizedText.includes(lower);
+  return compiled;
+}
+
+function matchesCompiledRiskKeyword(normalizedText: string, kw: CompiledRiskKeyword): boolean {
+  return kw.boundaryRe ? kw.boundaryRe.test(normalizedText) : normalizedText.includes(kw.lower);
 }
 
 function getPresetKeywords(id: string): string[] {
   return BLACKLIST_PRESETS.find((preset) => preset.id === id)?.keywords ?? [];
 }
+
+const COMPILED_OUTSOURCE_COMPANIES = compileRiskKeywords(getPresetKeywords("outsource_companies"));
+const COMPILED_OUTSOURCE_TITLES = compileRiskKeywords([
+  ...EXTRA_OUTSOURCING_PHRASES,
+  ...getPresetKeywords("outsource_titles"),
+]);
+const COMPILED_TRAINING_KEYWORDS = compileRiskKeywords(getPresetKeywords("training_scam"));
 
 /**
  * 零 LLM 岗位风险信号识别：复用内置外包与招转培词表，支持否定词免疫与 ASCII 词边界匹配。
@@ -126,24 +146,20 @@ export function detectJobRiskSignals(job: {
 
   const signals: JobRiskSignal[] = [];
 
-  const outsourceCompanies = getPresetKeywords("outsource_companies");
-  const outsourceTitles = [
-    ...EXTRA_OUTSOURCING_PHRASES,
-    ...getPresetKeywords("outsource_titles"),
-  ];
-  const trainingKeywords = getPresetKeywords("training_scam");
-
   let outsourcingMatched: string | null = null;
-  for (const company of outsourceCompanies) {
-    if (matchesRiskKeyword(companyLower, company) || matchesRiskKeyword(titleLower, company)) {
-      outsourcingMatched = company;
+  for (const company of COMPILED_OUTSOURCE_COMPANIES) {
+    if (
+      matchesCompiledRiskKeyword(companyLower, company) ||
+      matchesCompiledRiskKeyword(titleLower, company)
+    ) {
+      outsourcingMatched = company.raw;
       break;
     }
   }
   if (!outsourcingMatched) {
-    for (const kw of outsourceTitles) {
-      if (matchesRiskKeyword(combinedLower, kw)) {
-        outsourcingMatched = kw;
+    for (const kw of COMPILED_OUTSOURCE_TITLES) {
+      if (matchesCompiledRiskKeyword(combinedLower, kw)) {
+        outsourcingMatched = kw.raw;
         break;
       }
     }
@@ -156,12 +172,12 @@ export function detectJobRiskSignals(job: {
     });
   }
 
-  for (const kw of trainingKeywords) {
-    if (matchesRiskKeyword(combinedLower, kw)) {
+  for (const kw of COMPILED_TRAINING_KEYWORDS) {
+    if (matchesCompiledRiskKeyword(combinedLower, kw)) {
       signals.push({
         kind: "training",
         label: "招转培风险",
-        matched: kw,
+        matched: kw.raw,
       });
       break;
     }

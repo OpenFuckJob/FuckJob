@@ -40,7 +40,7 @@ export function useJobDataRefresh(
         pending = false;
         if (dirty) {
           dirty = false;
-          if (!disposed && enabledRef.current) {
+          if (!disposed && enabledRef.current && !document.hidden) {
             void run();
           }
         }
@@ -64,11 +64,34 @@ export function useJobDataRefresh(
 
   useEffect(() => {
     if (!enabled) return;
-    const timer = window.setInterval(() => {
-      wakeRef.current();
-    }, intervalMs);
+    let timer: number | undefined;
+    const stopTimer = () => {
+      if (timer !== undefined) {
+        window.clearInterval(timer);
+        timer = undefined;
+      }
+    };
+    const startTimer = () => {
+      stopTimer();
+      if (document.hidden) return;
+      timer = window.setInterval(() => {
+        if (!document.hidden) {
+          wakeRef.current();
+        }
+      }, intervalMs);
+    };
+    const handleVisibility = () => {
+      if (document.hidden) {
+        stopTimer();
+      } else {
+        startTimer();
+      }
+    };
+    startTimer();
+    document.addEventListener("visibilitychange", handleVisibility);
     return () => {
-      window.clearInterval(timer);
+      stopTimer();
+      document.removeEventListener("visibilitychange", handleVisibility);
     };
   }, [enabled, intervalMs]);
 }

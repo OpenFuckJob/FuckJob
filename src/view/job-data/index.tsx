@@ -1,4 +1,4 @@
-import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Badge,
   Button,
@@ -13,6 +13,7 @@ import {
   Segmented,
   Select,
   Space,
+  Spin,
   Table,
   Tabs,
   Tag,
@@ -67,11 +68,12 @@ import {
   type InterviewJobAnalysis,
 } from "../../types/analysis";
 import { DEFAULT_HIGH_MATCH_SCORE } from "../../types/app-config";
-import AnalysisReport, { type AnalysisReportTab } from "./AnalysisReport";
-import { ChatThreadPanel } from "./ChatThread";
-import ConversionInsightsDrawer from "./ConversionInsightsDrawer";
-import JobBrief, { PRESET_JOB_TAGS } from "./JobBrief";
-import OfferComparisonDrawer, { hasOfferPackage } from "./OfferComparisonDrawer";
+import { ErrorBoundary } from "../../components/ErrorBoundary";
+import {
+  hasOfferPackage,
+  PRESET_JOB_TAGS,
+  type AnalysisReportTab,
+} from "./job-helpers";
 import { useJobDataRefresh } from "../../hooks/useJobDataRefresh";
 import { IconRefreshSync, PlatformBadgeIcon } from "../../components/icons";
 import { isSafeExternalUrl, openExternalUrl } from "../../lib/external-link";
@@ -90,7 +92,58 @@ import {
 import { detectJobRiskSignals } from "../../lib/blacklist-presets";
 import "./style.css";
 
+const LazyJobBrief = lazy(() => import("./JobBrief"));
+const LazyAnalysisReport = lazy(() => import("./AnalysisReport"));
+const LazyChatThreadPanel = lazy(() =>
+  import("./ChatThread").then((mod) => ({ default: mod.ChatThreadPanel })),
+);
+const LazyConversionInsightsDrawer = lazy(() => import("./ConversionInsightsDrawer"));
+const LazyOfferComparisonDrawer = lazy(() => import("./OfferComparisonDrawer"));
 const LazyInterviewAgendaDrawer = lazy(() => import("./InterviewAgendaDrawer"));
+
+const drawerBodyFallback = (
+  <div style={{ display: "flex", justifyContent: "center", padding: "48px 0" }}>
+    <Spin />
+  </div>
+);
+
+function isAnalysisSummaryEqual(
+  a: InterviewJobAnalysis,
+  b: InterviewJobAnalysis,
+): boolean {
+  if (a === b) return true;
+  return (
+    a.job_id === b.job_id &&
+    a.analyzed_at === b.analyzed_at &&
+    a.match_score === b.match_score &&
+    (a.parse_error ?? null) === (b.parse_error ?? null) &&
+    a.fit_summary === b.fit_summary &&
+    (a.prep_pack?.generated_at ?? null) === (b.prep_pack?.generated_at ?? null)
+  );
+}
+
+/**
+ * 按 job_id 做分析列表的结构共享：未变更条目复用旧引用，整表未变时返回原 prev 对象，
+ * 避免 3s/20s 轮询触发全页筛选、排序与看板卡片无意义重渲染。
+ */
+export function reconcileAnalysesMap(
+  prev: Record<string, InterviewJobAnalysis>,
+  incoming: InterviewJobAnalysis[],
+): Record<string, InterviewJobAnalysis> {
+  const prevKeys = Object.keys(prev);
+  let changed = incoming.length !== prevKeys.length;
+  const next: Record<string, InterviewJobAnalysis> = {};
+  for (const item of incoming) {
+    const existing = prev[item.job_id];
+    if (existing && isAnalysisSummaryEqual(existing, item)) {
+      next[item.job_id] = existing;
+    } else {
+      next[item.job_id] = item;
+      changed = true;
+    }
+  }
+  return changed ? next : prev;
+}
 
 /** 与 Rust 侧 BatchAnalysisResult 对应 */
 interface BatchAnalysisResult {
@@ -418,41 +471,6 @@ function getUpcomingInterviewMs(job: JobListItem, now: Date): number | null {
   return next ? next.date.getTime() : null;
 }
 
-/**
- * Priority sorting inside `replied` and `interview` lanes:
- * 1. unread_count > 0 first (higher unread first)
- * 2. soonest upcoming interview_at ascending
- * 3. newest latest_message_at descending
- * 4. newest created_at descending
- */
-function comparePriorityLaneJobs(a: JobListItem, b: JobListItem, now: Date): number {
-  const unreadA = a.unread_count ?? 0;
-  const unreadB = b.unread_count ?? 0;
-  if (unreadA > 0 !== unreadB > 0) {
-    return unreadB > 0 ? 1 : -1;
-  }
-  if (unreadA !== unreadB) {
-    return unreadB - unreadA;
-  }
-
-  const interviewA = getUpcomingInterviewMs(a, now);
-  const interviewB = getUpcomingInterviewMs(b, now);
-  if (interviewA !== null && interviewB !== null && interviewA !== interviewB) {
-    return interviewA - interviewB;
-  }
-  if (interviewA !== null !== (interviewB !== null)) {
-    return interviewA !== null ? -1 : 1;
-  }
-
-  const msgA = a.latest_message_at ?? 0;
-  const msgB = b.latest_message_at ?? 0;
-  if (msgA !== msgB) {
-    return msgB - msgA;
-  }
-
-  return b.created_at.localeCompare(a.created_at);
-}
-
 export type KanbanSortMode =
   | "default"
   | "match_score"
@@ -546,28 +564,60 @@ function groupByLane(
   sortMode: KanbanSortMode,
 ): Array<KanbanLane & { jobs: JobListItem[] }> {
   const lanes = KANBAN_LANES.map((lane) => ({ ...lane, jobs: [] as JobListItem[] }));
+  const laneByStage = new Map<JobPipelineStage, (typeof lanes)[number]>();
+  for (const lane of lanes) {
+    for (const stage of lane.stages) {
+      laneByStage.set(stage, lane);
+    }
+  }
   for (const job of jobs) {
     const stage = resolveEffectiveStage(job);
-    const lane = lanes.find((candidate) => candidate.stages.includes(stage)) ?? lanes[0];
+    const lane = laneByStage.get(stage) ?? lanes[0];
     lane.jobs.push(job);
   }
   const now = new Date();
   const nowMs = now.getTime();
+  // Schwarzian transform: precompute O(N) sort keys once before .sort() so regex/date parsing never runs O(N log N) times.
   for (const lane of lanes) {
+    if (lane.jobs.length <= 1) continue;
     if (sortMode === "default") {
       if (lane.key === "replied" || lane.key === "interview") {
-        lane.jobs.sort((a, b) => comparePriorityLaneJobs(a, b, now));
+        const decorated = lane.jobs.map((job) => ({
+          job,
+          unread: job.unread_count ?? 0,
+          interviewMs: getUpcomingInterviewMs(job, now),
+          msgAt: job.latest_message_at ?? 0,
+        }));
+        decorated.sort((a, b) => {
+          if (a.unread > 0 !== b.unread > 0) return b.unread > 0 ? 1 : -1;
+          if (a.unread !== b.unread) return b.unread - a.unread;
+          if (a.interviewMs !== null && b.interviewMs !== null && a.interviewMs !== b.interviewMs) {
+            return a.interviewMs - b.interviewMs;
+          }
+          if ((a.interviewMs !== null) !== (b.interviewMs !== null)) {
+            return a.interviewMs !== null ? -1 : 1;
+          }
+          if (a.msgAt !== b.msgAt) return b.msgAt - a.msgAt;
+          return b.job.created_at.localeCompare(a.job.created_at);
+        });
+        lane.jobs = decorated.map((entry) => entry.job);
       } else {
         lane.jobs.sort(compareDefaultGeneralLane);
       }
     } else if (sortMode === "match_score") {
-      lane.jobs.sort((a, b) => {
-        const diff = getEffectiveMatchScore(b, analyses) - getEffectiveMatchScore(a, analyses);
+      const decorated = lane.jobs.map((job) => ({
+        job,
+        score: getEffectiveMatchScore(job, analyses),
+        msgAt: job.latest_message_at ?? 0,
+      }));
+      decorated.sort((a, b) => {
+        const diff = b.score - a.score;
         if (diff !== 0) return diff;
-        const msgDiff = (b.latest_message_at ?? 0) - (a.latest_message_at ?? 0);
+        const msgDiff = b.msgAt - a.msgAt;
         if (msgDiff !== 0) return msgDiff;
-        return b.created_at.localeCompare(a.created_at);
+        return b.job.created_at.localeCompare(a.job.created_at);
       });
+      lane.jobs = decorated.map((entry) => entry.job);
     } else if (sortMode === "latest_message") {
       lane.jobs.sort((a, b) => {
         const msgDiff = (b.latest_message_at ?? 0) - (a.latest_message_at ?? 0);
@@ -577,22 +627,29 @@ function groupByLane(
         return b.created_at.localeCompare(a.created_at);
       });
     } else if (sortMode === "salary") {
-      lane.jobs.sort((a, b) => {
-        const salDiff = parseSalaryMonthlyK(b.salary) - parseSalaryMonthlyK(a.salary);
+      const decorated = lane.jobs.map((job) => ({
+        job,
+        salaryK: parseSalaryMonthlyK(job.salary),
+      }));
+      decorated.sort((a, b) => {
+        const salDiff = b.salaryK - a.salaryK;
         if (salDiff !== 0) return salDiff;
-        return b.created_at.localeCompare(a.created_at);
+        return b.job.created_at.localeCompare(a.job.created_at);
       });
+      lane.jobs = decorated.map((entry) => entry.job);
     } else if (sortMode === "silent_longest") {
-      lane.jobs.sort((a, b) => {
+      const decorated = lane.jobs.map((job) => ({
+        job,
+        hrRead: job.hr_read ? 1 : 0,
+        silent: getSilentHours(job, nowMs) ?? -1,
+      }));
+      decorated.sort((a, b) => {
         // 已查看未回优先：HR 看过没回比单纯沉默更值得跟进
-        const readA = a.hr_read ? 1 : 0;
-        const readB = b.hr_read ? 1 : 0;
-        if (readB !== readA) return readB - readA;
-        const silentA = getSilentHours(a, nowMs) ?? -1;
-        const silentB = getSilentHours(b, nowMs) ?? -1;
-        if (silentB !== silentA) return silentB - silentA;
-        return b.created_at.localeCompare(a.created_at);
+        if (b.hrRead !== a.hrRead) return b.hrRead - a.hrRead;
+        if (b.silent !== a.silent) return b.silent - a.silent;
+        return b.job.created_at.localeCompare(a.job.created_at);
       });
+      lane.jobs = decorated.map((entry) => entry.job);
     }
   }
   return lanes;
@@ -954,6 +1011,272 @@ const JobKanbanCard = memo(function JobKanbanCard({
 
 const KANBAN_LANE_INITIAL_LIMIT = 40;
 const KANBAN_LANE_PAGE_SIZE = 40;
+const KANBAN_ESTIMATED_CARD_HEIGHT = 158;
+const KANBAN_CARD_GAP = 8;
+const KANBAN_VIRTUAL_OVERSCAN = 5;
+
+function findFirstIndexAtOrAbove(offsets: number[], targetY: number, count: number): number {
+  let lo = 0;
+  let hi = count - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (offsets[mid + 1] <= targetY) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
+const KanbanLaneBody = memo(function KanbanLaneBody({
+  lane,
+  laneLimit,
+  isDragOver,
+  analyses,
+  draggingId,
+  selectMode,
+  selectedIdSet,
+  focusedJobId,
+  searchHitsByJobId,
+  silentThreshold,
+  onLoadMore,
+  onToggleSelect,
+  onDragStart,
+  onDragEnd,
+  onOpenCard,
+  onOpenChat,
+  onOpenSource,
+  onBlacklist,
+  onDelete,
+  onChangeStage,
+}: {
+  lane: KanbanLane & { jobs: JobListItem[] };
+  laneLimit: number;
+  isDragOver: boolean;
+  analyses: Record<string, InterviewJobAnalysis>;
+  draggingId: string | null;
+  selectMode: boolean;
+  selectedIdSet: ReadonlySet<string>;
+  focusedJobId: string | null;
+  searchHitsByJobId: Record<string, WorkspaceSearchHit>;
+  silentThreshold: SilentThreshold;
+  onLoadMore: (laneKey: string) => void;
+  onToggleSelect: (jobId: string) => void;
+  onDragStart: (jobId: string) => void;
+  onDragEnd: () => void;
+  onOpenCard: (job: JobListItem) => void;
+  onOpenChat: (job: JobListItem) => void;
+  onOpenSource: (job: JobListItem) => void;
+  onBlacklist?: (companyName: string) => void;
+  onDelete: (job: JobListItem) => void;
+  onChangeStage: (job: JobListItem, stage: JobPipelineStage) => void;
+}) {
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const rafRef = useRef<number | null>(null);
+  const measuredHeightsRef = useRef<Map<string, number>>(new Map());
+  const [viewportHeight, setViewportHeight] = useState(0);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [measureTick, setMeasureTick] = useState(0);
+
+  useEffect(() => {
+    const el = bodyRef.current;
+    if (!el) return;
+    const updateHeight = () => {
+      const next = el.clientHeight;
+      setViewportHeight((prev) => (prev === next ? prev : next));
+    };
+    updateHeight();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(updateHeight);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (rafRef.current !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(rafRef.current);
+      }
+    };
+  }, []);
+
+  const handleScroll = useCallback(() => {
+    const el = bodyRef.current;
+    if (!el) return;
+    const nextTop = el.scrollTop;
+    if (typeof requestAnimationFrame === "function") {
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+      rafRef.current = requestAnimationFrame(() => {
+        rafRef.current = null;
+        setScrollTop((prev) => (prev === nextTop ? prev : nextTop));
+      });
+    } else {
+      setScrollTop((prev) => (prev === nextTop ? prev : nextTop));
+    }
+  }, []);
+
+  // Only enable virtual windowing when the lane container has a real measured height
+  // (jsdom tests report clientHeight === 0 and gracefully fall back to the 40-card window).
+  const shouldVirtualize =
+    viewportHeight > 0 && lane.jobs.length > KANBAN_LANE_INITIAL_LIMIT;
+
+  const { offsets, totalHeight } = useMemo(() => {
+    if (!shouldVirtualize) {
+      return { offsets: [] as number[], totalHeight: 0 };
+    }
+    const count = lane.jobs.length;
+    const nextOffsets = new Array<number>(count + 1);
+    nextOffsets[0] = 0;
+    const heights = measuredHeightsRef.current;
+    for (let i = 0; i < count; i += 1) {
+      const h = heights.get(lane.jobs[i].id) ?? KANBAN_ESTIMATED_CARD_HEIGHT;
+      nextOffsets[i + 1] = nextOffsets[i] + h + KANBAN_CARD_GAP;
+    }
+    return {
+      offsets: nextOffsets,
+      totalHeight: Math.max(0, nextOffsets[count] - KANBAN_CARD_GAP),
+    };
+  }, [lane.jobs, measureTick, shouldVirtualize]);
+
+  const focusedIdx = useMemo(
+    () => (focusedJobId ? lane.jobs.findIndex((item) => item.id === focusedJobId) : -1),
+    [focusedJobId, lane.jobs],
+  );
+
+  // Keep keyboard-focused card scrolled into view when virtualized
+  useEffect(() => {
+    if (!shouldVirtualize || focusedIdx < 0) return;
+    const el = bodyRef.current;
+    if (!el || offsets.length <= focusedIdx + 1) return;
+    const itemTop = offsets[focusedIdx];
+    const itemBottom = offsets[focusedIdx + 1] - KANBAN_CARD_GAP;
+    if (itemTop < el.scrollTop) {
+      el.scrollTop = itemTop;
+      setScrollTop(itemTop);
+    } else if (itemBottom > el.scrollTop + viewportHeight) {
+      const targetTop = Math.max(0, itemBottom - viewportHeight);
+      el.scrollTop = targetTop;
+      setScrollTop(targetTop);
+    }
+  }, [focusedIdx, offsets, shouldVirtualize, viewportHeight]);
+
+  const measureCardRef = useCallback(
+    (jobId: string) => (node: HTMLDivElement | null) => {
+      if (!node || !shouldVirtualize) return;
+      const h = node.offsetHeight;
+      if (h > 0 && measuredHeightsRef.current.get(jobId) !== h) {
+        measuredHeightsRef.current.set(jobId, h);
+        setMeasureTick((t) => t + 1);
+      }
+    },
+    [shouldVirtualize],
+  );
+
+  const renderCard = (job: JobListItem) => {
+    const hit = searchHitsByJobId[job.id];
+    const showDeepHit = Boolean(
+      hit &&
+        hit.snippet?.trim() &&
+        hit.match_field !== "title" &&
+        hit.match_field !== "company",
+    );
+    return (
+      <JobKanbanCard
+        key={job.id}
+        job={job}
+        analysis={analyses[job.id]}
+        dragging={draggingId === job.id}
+        selectMode={selectMode}
+        selected={selectedIdSet.has(job.id)}
+        focused={focusedJobId === job.id}
+        searchMatchField={
+          showDeepHit ? formatWorkspaceSearchField(hit!.match_field) : undefined
+        }
+        searchMatchSnippet={showDeepHit ? hit!.snippet.trim() : undefined}
+        silentThreshold={silentThreshold}
+        onToggleSelect={onToggleSelect}
+        onDragStart={onDragStart}
+        onDragEnd={onDragEnd}
+        onOpenCard={onOpenCard}
+        onOpenChat={onOpenChat}
+        onOpenSource={onOpenSource}
+        onBlacklist={onBlacklist}
+        onDelete={onDelete}
+        onChangeStage={onChangeStage}
+      />
+    );
+  };
+
+  if (lane.jobs.length === 0) {
+    return (
+      <div ref={bodyRef} className="kanban-lane-body">
+        <div className="kanban-empty">
+          <InboxOutlined />
+          <span>{isDragOver ? "松开移入此阶段" : lane.hint}</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (shouldVirtualize) {
+    const count = lane.jobs.length;
+    const rawStart = findFirstIndexAtOrAbove(offsets, scrollTop, count);
+    const rawEnd = findFirstIndexAtOrAbove(offsets, scrollTop + viewportHeight, count) + 1;
+    let startIdx = Math.max(0, rawStart - KANBAN_VIRTUAL_OVERSCAN);
+    let endIdx = Math.min(count, rawEnd + KANBAN_VIRTUAL_OVERSCAN);
+    if (focusedIdx >= 0) {
+      if (focusedIdx < startIdx) startIdx = focusedIdx;
+      if (focusedIdx >= endIdx) endIdx = Math.min(count, focusedIdx + 1);
+    }
+    const topPad = offsets[startIdx] ?? 0;
+    const renderedEndY = endIdx > 0 ? (offsets[endIdx] ?? totalHeight) - KANBAN_CARD_GAP : 0;
+    const bottomPad = endIdx < count ? Math.max(0, totalHeight - renderedEndY) : 0;
+    const slice = lane.jobs.slice(startIdx, endIdx);
+
+    return (
+      <div ref={bodyRef} className="kanban-lane-body" onScroll={handleScroll}>
+        <div
+          className="kanban-virtual-list"
+          data-virtualized="true"
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            gap: KANBAN_CARD_GAP,
+            paddingTop: topPad,
+            paddingBottom: bottomPad,
+            boxSizing: "border-box",
+          }}
+        >
+          {slice.map((job) => (
+            <div key={job.id} ref={measureCardRef(job.id)}>
+              {renderCard(job)}
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
+  const visibleLaneJobs = lane.jobs.slice(0, laneLimit);
+  const remainingCount = lane.jobs.length - visibleLaneJobs.length;
+
+  return (
+    <div ref={bodyRef} className="kanban-lane-body">
+      {visibleLaneJobs.map(renderCard)}
+      {remainingCount > 0 && (
+        <Button
+          size="small"
+          block
+          className="kanban-load-more-btn"
+          onClick={() => onLoadMore(lane.key)}
+        >
+          {`显示更多 · 剩余 ${remainingCount}`}
+        </Button>
+      )}
+    </div>
+  );
+});
 
 const KanbanView = memo(function KanbanView({
   jobs,
@@ -1048,6 +1371,13 @@ const KanbanView = memo(function KanbanView({
     [draggingId, jobs, onChangeStage],
   );
 
+  const handleLoadMoreLane = useCallback((laneKey: string) => {
+    setLaneLimits((prev) => ({
+      ...prev,
+      [laneKey]: (prev[laneKey] ?? KANBAN_LANE_INITIAL_LIMIT) + KANBAN_LANE_PAGE_SIZE,
+    }));
+  }, []);
+
   if (hideEmptyLanes && visibleLanes.length === 0) {
     return (
       <div className="kanban-empty-board">
@@ -1099,8 +1429,6 @@ const KanbanView = memo(function KanbanView({
         }
 
         const laneLimit = laneLimits[lane.key] ?? KANBAN_LANE_INITIAL_LIMIT;
-        const visibleLaneJobs = lane.jobs.slice(0, laneLimit);
-        const remainingCount = lane.jobs.length - visibleLaneJobs.length;
 
         return (
           <div
@@ -1144,67 +1472,28 @@ const KanbanView = memo(function KanbanView({
                 />
               )}
             </div>
-            <div className="kanban-lane-body">
-              {lane.jobs.length === 0 ? (
-                <div className="kanban-empty">
-                  <InboxOutlined />
-                  <span>{isDragOver ? "松开移入此阶段" : lane.hint}</span>
-                </div>
-              ) : (
-                <>
-                  {visibleLaneJobs.map((job) => {
-                    const hit = searchHitsByJobId[job.id];
-                    const showDeepHit = Boolean(
-                      hit &&
-                        hit.snippet?.trim() &&
-                        hit.match_field !== "title" &&
-                        hit.match_field !== "company",
-                    );
-                    return (
-                      <JobKanbanCard
-                        key={job.id}
-                        job={job}
-                        analysis={analyses[job.id]}
-                        dragging={draggingId === job.id}
-                        selectMode={selectMode}
-                        selected={selectedIdSet.has(job.id)}
-                        focused={focusedJobId === job.id}
-                        searchMatchField={
-                          showDeepHit ? formatWorkspaceSearchField(hit!.match_field) : undefined
-                        }
-                        searchMatchSnippet={showDeepHit ? hit!.snippet.trim() : undefined}
-                        silentThreshold={silentThreshold}
-                        onToggleSelect={onToggleSelect}
-                        onDragStart={setDraggingId}
-                        onDragEnd={handleDragEnd}
-                        onOpenCard={onOpenCard}
-                        onOpenChat={onOpenChat}
-                        onOpenSource={onOpenSource}
-                        onBlacklist={onBlacklist}
-                        onDelete={onDelete}
-                        onChangeStage={onChangeStage}
-                      />
-                    );
-                  })}
-                  {remainingCount > 0 && (
-                    <Button
-                      size="small"
-                      block
-                      className="kanban-load-more-btn"
-                      onClick={() =>
-                        setLaneLimits((prev) => ({
-                          ...prev,
-                          [lane.key]:
-                            (prev[lane.key] ?? KANBAN_LANE_INITIAL_LIMIT) + KANBAN_LANE_PAGE_SIZE,
-                        }))
-                      }
-                    >
-                      {`显示更多 · 剩余 ${remainingCount}`}
-                    </Button>
-                  )}
-                </>
-              )}
-            </div>
+            <KanbanLaneBody
+              lane={lane}
+              laneLimit={laneLimit}
+              isDragOver={isDragOver}
+              analyses={analyses}
+              draggingId={draggingId}
+              selectMode={selectMode}
+              selectedIdSet={selectedIdSet}
+              focusedJobId={focusedJobId}
+              searchHitsByJobId={searchHitsByJobId}
+              silentThreshold={silentThreshold}
+              onLoadMore={handleLoadMoreLane}
+              onToggleSelect={onToggleSelect}
+              onDragStart={setDraggingId}
+              onDragEnd={handleDragEnd}
+              onOpenCard={onOpenCard}
+              onOpenChat={onOpenChat}
+              onOpenSource={onOpenSource}
+              onBlacklist={onBlacklist}
+              onDelete={onDelete}
+              onChangeStage={onChangeStage}
+            />
           </div>
         );
       })}
@@ -1497,11 +1786,10 @@ const JobDataPage = ({
       const result = await invoke<CommandResult<InterviewJobAnalysis[]>>("analysis_list");
       if (request !== analysesRequest.current) return;
       if (!result.success || !result.data) return;
-      setAnalyses(
-        Object.fromEntries(result.data.map((item) => [item.job_id, item])),
-      );
+      const incoming = result.data;
+      setAnalyses((prev) => reconcileAnalysesMap(prev, incoming));
     } catch {
-      if (request === analysesRequest.current) setAnalyses({});
+      // 保留已有分析结果，避免瞬时 IPC 异常清空页面匹配度评分
     }
   }, []);
 
@@ -1685,6 +1973,40 @@ const JobDataPage = ({
     async (stage: JobPipelineStage) => {
       const jobIds = selectedJobIds.map(String);
       if (jobIds.length === 0) return;
+      const idSet = new Set(jobIds);
+      const rollbackSnapshots = new Map<
+        string,
+        { pipeline_stage?: JobPipelineStage | null; effective_stage?: JobPipelineStage }
+      >();
+      updateJobs((prev) =>
+        prev.map((item) => {
+          if (!idSet.has(item.id)) return item;
+          rollbackSnapshots.set(item.id, {
+            pipeline_stage: item.pipeline_stage,
+            effective_stage: item.effective_stage,
+          });
+          return {
+            ...item,
+            pipeline_stage: stage,
+            effective_stage: stage,
+          };
+        }),
+      );
+      const rollback = () => {
+        if (rollbackSnapshots.size === 0) return;
+        updateJobs((prev) =>
+          prev.map((item) => {
+            const snap = rollbackSnapshots.get(item.id);
+            return snap
+              ? {
+                  ...item,
+                  pipeline_stage: snap.pipeline_stage,
+                  effective_stage: snap.effective_stage,
+                }
+              : item;
+          }),
+        );
+      };
       setBatchUpdatingStage(true);
       try {
         const result = await invoke<CommandResult<number>>("job_batch_update_stage", {
@@ -1692,6 +2014,7 @@ const JobDataPage = ({
           stage,
         });
         if (!result.success) {
+          rollback();
           messageApi.error(commandErrorMessage(result.error, "批量更新阶段失败"));
           return;
         }
@@ -1701,12 +2024,13 @@ const JobDataPage = ({
         setSelectedJobIds([]);
         void loadJobs(false);
       } catch (error: unknown) {
+        rollback();
         messageApi.error(error instanceof Error ? error.message : "批量更新阶段失败");
       } finally {
         setBatchUpdatingStage(false);
       }
     },
-    [loadJobs, messageApi, selectedJobIds],
+    [loadJobs, messageApi, selectedJobIds, updateJobs],
   );
 
   const handleBatchBlacklist = useCallback(async () => {
@@ -1833,30 +2157,67 @@ const JobDataPage = ({
 
   const handleChangeStage = useCallback(
     async (job: JobListItem, nextStage: JobPipelineStage) => {
+      let previousSnapshot: {
+        pipeline_stage?: JobPipelineStage | null;
+        effective_stage?: JobPipelineStage;
+      } | null = null;
+      updateJobs((prev) =>
+        prev.map((item) => {
+          if (item.id !== job.id) return item;
+          previousSnapshot = {
+            pipeline_stage: item.pipeline_stage,
+            effective_stage: item.effective_stage,
+          };
+          return {
+            ...item,
+            pipeline_stage: nextStage,
+            effective_stage: nextStage,
+          };
+        }),
+      );
+      const rollback = () => {
+        if (!previousSnapshot) return;
+        const snap = previousSnapshot;
+        updateJobs((prev) =>
+          prev.map((item) =>
+            item.id === job.id
+              ? {
+                  ...item,
+                  pipeline_stage: snap.pipeline_stage,
+                  effective_stage: snap.effective_stage,
+                }
+              : item,
+          ),
+        );
+      };
       try {
         const result = await invoke<CommandResult<JobDetail>>("job_update_crm", {
           id: job.id,
           patch: { pipeline_stage: nextStage },
         });
         if (!result.success) {
+          rollback();
           messageApi.error(commandErrorMessage(result.error, "更新推进阶段失败"));
           return;
         }
         const updated = result.data;
-        updateJobs((prev) =>
-          prev.map((item) =>
-            item.id === job.id
-              ? {
-                  ...item,
-                  ...(updated ?? {}),
-                  pipeline_stage: updated?.pipeline_stage ?? nextStage,
-                  effective_stage: updated?.pipeline_stage ?? nextStage,
-                }
-              : item,
-          ),
-        );
+        if (updated) {
+          updateJobs((prev) =>
+            prev.map((item) =>
+              item.id === job.id
+                ? {
+                    ...item,
+                    ...updated,
+                    pipeline_stage: updated.pipeline_stage ?? nextStage,
+                    effective_stage: updated.pipeline_stage ?? nextStage,
+                  }
+                : item,
+            ),
+          );
+        }
         messageApi.success(`已更新为「${STAGE_META[nextStage].label}」`);
       } catch (error: unknown) {
+        rollback();
         messageApi.error(error instanceof Error ? error.message : "更新推进阶段失败");
       }
     },
@@ -2225,13 +2586,16 @@ const JobDataPage = ({
       return filteredJobs;
     }
     const dir = tableSorter.order === "ascend" ? 1 : -1;
-    const list = [...filteredJobs];
     if (tableSorter.columnKey === "match_score") {
-      list.sort(
-        (a, b) =>
-          (getEffectiveMatchScore(a, analyses) - getEffectiveMatchScore(b, analyses)) * dir,
-      );
-    } else if (tableSorter.columnKey === "latest_message") {
+      const decorated = filteredJobs.map((job) => ({
+        job,
+        score: getEffectiveMatchScore(job, analyses),
+      }));
+      decorated.sort((a, b) => (a.score - b.score) * dir);
+      return decorated.map((entry) => entry.job);
+    }
+    const list = [...filteredJobs];
+    if (tableSorter.columnKey === "latest_message") {
       list.sort(
         (a, b) => ((a.latest_message_at ?? 0) - (b.latest_message_at ?? 0)) * dir,
       );
@@ -2290,101 +2654,9 @@ const JobDataPage = ({
     [inspectorJobId, navigableJobIds],
   );
 
-  // Keyboard shortcuts: "/" search, "R" sync, "Esc" close drawers, "j/k/Arrow/Enter" triage
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.isComposing || event.keyCode === 229) return;
-      if (event.metaKey || event.ctrlKey || event.altKey) return;
-
-      if (event.key === "Escape") {
-        if (hasBlockingModalDialog()) return;
-        if (agendaOpen) {
-          setAgendaOpen(false);
-        } else if (offerDrawerOpen) {
-          setOfferDrawerOpen(false);
-        } else if (insightsOpen) {
-          setInsightsOpen(false);
-        } else if (inspectorJobId) {
-          setInspectorJobId(null);
-        }
-        return;
-      }
-
-      if (isEditableElement(event.target)) return;
-      if (insightsOpen || offerDrawerOpen || agendaOpen || hasBlockingModalDialog()) return;
-
-      if (event.key === "/") {
-        event.preventDefault();
-        searchInputRef.current?.focus();
-        return;
-      }
-      if (event.key === "r" || event.key === "R") {
-        event.preventDefault();
-        void handleSyncStatus(defaultSyncPlatform);
-        return;
-      }
-
-      if (inspectorJobId) {
-        if (!event.shiftKey && event.key === "j") {
-          event.preventDefault();
-          stepInspectorJob(1);
-        } else if (!event.shiftKey && event.key === "k") {
-          event.preventDefault();
-          stepInspectorJob(-1);
-        }
-        return;
-      }
-
-      if ((!event.shiftKey && event.key === "j") || event.key === "ArrowDown") {
-        if (navigableJobIds.length === 0) return;
-        event.preventDefault();
-        setFocusedJobId((prev) => {
-          const idx = prev ? navigableJobIds.indexOf(prev) : -1;
-          if (idx < 0) return navigableJobIds[0];
-          return navigableJobIds[Math.min(idx + 1, navigableJobIds.length - 1)];
-        });
-        return;
-      }
-
-      if ((!event.shiftKey && event.key === "k") || event.key === "ArrowUp") {
-        if (navigableJobIds.length === 0) return;
-        event.preventDefault();
-        setFocusedJobId((prev) => {
-          const idx = prev ? navigableJobIds.indexOf(prev) : -1;
-          if (idx <= 0) return navigableJobIds[0];
-          return navigableJobIds[idx - 1];
-        });
-        return;
-      }
-
-      if (event.key === "Enter" && focusedJobId) {
-        if (event.target instanceof HTMLElement) {
-          const interactive = event.target.closest(
-            'button, a, input, select, textarea, [role="button"], [role="tab"], [role="menuitem"], [role="option"], [role="checkbox"]',
-          );
-          if (interactive) {
-            const isFocusedCardOpenBtn =
-              interactive.classList.contains("job-card-open-btn") &&
-              Boolean(interactive.closest('[data-keyboard-focused="true"]'));
-            if (!isFocusedCardOpenBtn) {
-              return;
-            }
-          }
-        }
-        const targetJob = filteredJobs.find((item) => item.id === focusedJobId);
-        if (targetJob) {
-          event.preventDefault();
-          if (viewMode === "kanban" && kanbanSelectMode) {
-            handleToggleSelectJob(targetJob.id);
-          } else {
-            openInspector(targetJob);
-          }
-        }
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [
+  // Keyboard shortcuts: "/" search, "R" sync, "Esc" close drawers, "j/k/Arrow/Enter" triage.
+  // Keep latest state in a ref so window keydown listener is bound once instead of rebinding on every j/k keypress.
+  const keyboardStateRef = useRef({
     agendaOpen,
     defaultSyncPlatform,
     filteredJobs,
@@ -2400,7 +2672,125 @@ const JobDataPage = ({
     setOfferDrawerOpen,
     stepInspectorJob,
     viewMode,
-  ]);
+  });
+  useLayoutEffect(() => {
+    keyboardStateRef.current = {
+      agendaOpen,
+      defaultSyncPlatform,
+      filteredJobs,
+      focusedJobId,
+      handleSyncStatus,
+      handleToggleSelectJob,
+      insightsOpen,
+      inspectorJobId,
+      kanbanSelectMode,
+      navigableJobIds,
+      offerDrawerOpen,
+      openInspector,
+      setOfferDrawerOpen,
+      stepInspectorJob,
+      viewMode,
+    };
+  });
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+
+      const state = keyboardStateRef.current;
+
+      if (event.key === "Escape") {
+        if (hasBlockingModalDialog()) return;
+        if (state.agendaOpen) {
+          setAgendaOpen(false);
+        } else if (state.offerDrawerOpen) {
+          state.setOfferDrawerOpen(false);
+        } else if (state.insightsOpen) {
+          setInsightsOpen(false);
+        } else if (state.inspectorJobId) {
+          setInspectorJobId(null);
+        }
+        return;
+      }
+
+      if (isEditableElement(event.target)) return;
+      if (state.insightsOpen || state.offerDrawerOpen || state.agendaOpen || hasBlockingModalDialog()) {
+        return;
+      }
+
+      if (event.key === "/") {
+        event.preventDefault();
+        searchInputRef.current?.focus();
+        return;
+      }
+      if (event.key === "r" || event.key === "R") {
+        event.preventDefault();
+        void state.handleSyncStatus(state.defaultSyncPlatform);
+        return;
+      }
+
+      if (state.inspectorJobId) {
+        if (!event.shiftKey && event.key === "j") {
+          event.preventDefault();
+          state.stepInspectorJob(1);
+        } else if (!event.shiftKey && event.key === "k") {
+          event.preventDefault();
+          state.stepInspectorJob(-1);
+        }
+        return;
+      }
+
+      if ((!event.shiftKey && event.key === "j") || event.key === "ArrowDown") {
+        if (state.navigableJobIds.length === 0) return;
+        event.preventDefault();
+        setFocusedJobId((prev) => {
+          const idx = prev ? state.navigableJobIds.indexOf(prev) : -1;
+          if (idx < 0) return state.navigableJobIds[0];
+          return state.navigableJobIds[Math.min(idx + 1, state.navigableJobIds.length - 1)];
+        });
+        return;
+      }
+
+      if ((!event.shiftKey && event.key === "k") || event.key === "ArrowUp") {
+        if (state.navigableJobIds.length === 0) return;
+        event.preventDefault();
+        setFocusedJobId((prev) => {
+          const idx = prev ? state.navigableJobIds.indexOf(prev) : -1;
+          if (idx <= 0) return state.navigableJobIds[0];
+          return state.navigableJobIds[idx - 1];
+        });
+        return;
+      }
+
+      if (event.key === "Enter" && state.focusedJobId) {
+        if (event.target instanceof HTMLElement) {
+          const interactive = event.target.closest(
+            'button, a, input, select, textarea, [role="button"], [role="tab"], [role="menuitem"], [role="option"], [role="checkbox"]',
+          );
+          if (interactive) {
+            const isFocusedCardOpenBtn =
+              interactive.classList.contains("job-card-open-btn") &&
+              Boolean(interactive.closest('[data-keyboard-focused="true"]'));
+            if (!isFocusedCardOpenBtn) {
+              return;
+            }
+          }
+        }
+        const targetJob = state.filteredJobs.find((item) => item.id === state.focusedJobId);
+        if (targetJob) {
+          event.preventDefault();
+          if (state.viewMode === "kanban" && state.kanbanSelectMode) {
+            state.handleToggleSelectJob(targetJob.id);
+          } else {
+            state.openInspector(targetJob);
+          }
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   const upcomingAgendaItems = useMemo(() => collectAllUpcomingInterviews(jobs), [jobs]);
   const agendaConflicts = useMemo(
@@ -2681,9 +3071,8 @@ const JobDataPage = ({
         title: "匹配度",
         key: "match_score",
         width: 96,
-        sorter: (a, b) =>
-          getEffectiveMatchScore(a, analyses) -
-          getEffectiveMatchScore(b, analyses),
+        sorter: true,
+        sortOrder: tableSorter.columnKey === "match_score" ? tableSorter.order : null,
         render: (_: unknown, record: JobListItem) => (
           <MatchScoreTag
             analysis={analyses[record.id]}
@@ -2714,7 +3103,8 @@ const JobDataPage = ({
         title: "最新消息",
         key: "latest_message",
         width: 260,
-        sorter: (a, b) => (a.latest_message_at ?? 0) - (b.latest_message_at ?? 0),
+        sorter: true,
+        sortOrder: tableSorter.columnKey === "latest_message" ? tableSorter.order : null,
         render: (_: unknown, record: JobListItem) => renderLatestMessage(record),
       },
       {
@@ -2749,8 +3139,8 @@ const JobDataPage = ({
         dataIndex: "created_at",
         key: "created_at",
         width: 164,
-        sorter: (a, b) => a.created_at.localeCompare(b.created_at),
-        defaultSortOrder: "descend",
+        sorter: true,
+        sortOrder: tableSorter.columnKey === "created_at" ? tableSorter.order : null,
       },
       {
         title: "操作",
@@ -2823,6 +3213,7 @@ const JobDataPage = ({
     onBlacklistCompany,
     openInspector,
     silentHours,
+    tableSorter,
     viewMode,
   ]);
 
@@ -3544,7 +3935,7 @@ const JobDataPage = ({
             className="job-data-table"
             rowKey="id"
             columns={columns}
-            dataSource={filteredJobs}
+            dataSource={tableOrderedJobs}
             loading={
               loading ||
               batchAnalyzing ||
@@ -3685,27 +4076,31 @@ const JobDataPage = ({
                 key: "detail",
                 label: "岗位详情",
                 children: (
-                  <JobBrief
-                    job={inspectorJob}
-                    analysis={inspectorAnalysis}
-                    allJobs={jobs}
-                    hideHeader
-                    onDeliveryResolved={(updated) => {
-                      handleJobBriefUpdated(updated);
-                      void loadJobs(false);
-                    }}
-                    onJobUpdated={handleJobBriefUpdated}
-                    onBlacklistCompany={onBlacklistCompany}
-                    onSelectJob={(targetId) => {
-                      const target = jobs.find((item) => item.id === targetId);
-                      if (target) {
-                        setInspectorJobId(target.id);
-                        setInspectorTab("detail");
-                      } else {
-                        messageApi.warning("未找到该关联岗位");
-                      }
-                    }}
-                  />
+                  <ErrorBoundary variant="section" resetKey={`detail:${inspectorJob.id}`}>
+                    <Suspense fallback={drawerBodyFallback}>
+                      <LazyJobBrief
+                        job={inspectorJob}
+                        analysis={inspectorAnalysis}
+                        allJobs={jobs}
+                        hideHeader
+                        onDeliveryResolved={(updated) => {
+                          handleJobBriefUpdated(updated);
+                          void loadJobs(false);
+                        }}
+                        onJobUpdated={handleJobBriefUpdated}
+                        onBlacklistCompany={onBlacklistCompany}
+                        onSelectJob={(targetId) => {
+                          const target = jobs.find((item) => item.id === targetId);
+                          if (target) {
+                            setInspectorJobId(target.id);
+                            setInspectorTab("detail");
+                          } else {
+                            messageApi.warning("未找到该关联岗位");
+                          }
+                        }}
+                      />
+                    </Suspense>
+                  </ErrorBoundary>
                 ),
               },
               {
@@ -3715,12 +4110,16 @@ const JobDataPage = ({
                     ? `沟通记录 · ${inspectorJob.unread_count}`
                     : "沟通记录",
                 children: (
-                  <ChatThreadPanel
-                    job={inspectorJob}
-                    active={inspectorTab === "chat"}
-                    inline
-                    onJobUpdated={handleJobBriefUpdated}
-                  />
+                  <ErrorBoundary variant="section" resetKey={`chat:${inspectorJob.id}`}>
+                    <Suspense fallback={drawerBodyFallback}>
+                      <LazyChatThreadPanel
+                        job={inspectorJob}
+                        active={inspectorTab === "chat"}
+                        inline
+                        onJobUpdated={handleJobBriefUpdated}
+                      />
+                    </Suspense>
+                  </ErrorBoundary>
                 ),
               },
               {
@@ -3730,19 +4129,23 @@ const JobDataPage = ({
                     ? `面试分析 · ${inspectorAnalysis.match_score}`
                     : "面试分析",
                 children: (
-                  <AnalysisReport
-                    job={inspectorJob}
-                    aiConfigured={aiConfigured}
-                    llmConfigured={llmConfigured}
-                    onConfigureAi={onConfigureAi}
-                    requestedTab={analysisTabRequest}
-                    onAnalyzed={(analysis) =>
-                      setAnalyses((current) => ({
-                        ...current,
-                        [analysis.job_id]: analysis,
-                      }))
-                    }
-                  />
+                  <ErrorBoundary variant="section" resetKey={`analysis:${inspectorJob.id}`}>
+                    <Suspense fallback={drawerBodyFallback}>
+                      <LazyAnalysisReport
+                        job={inspectorJob}
+                        aiConfigured={aiConfigured}
+                        llmConfigured={llmConfigured}
+                        onConfigureAi={onConfigureAi}
+                        requestedTab={analysisTabRequest}
+                        onAnalyzed={(analysis) =>
+                          setAnalyses((current) => ({
+                            ...current,
+                            [analysis.job_id]: analysis,
+                          }))
+                        }
+                      />
+                    </Suspense>
+                  </ErrorBoundary>
                 ),
               },
             ]}
@@ -3752,35 +4155,45 @@ const JobDataPage = ({
 
       {/* ── Conversion Insights Drawer ── */}
       {insightsOpen && (
-        <ConversionInsightsDrawer
-          open={insightsOpen}
-          onClose={handleCloseInsights}
-          keyboard={false}
-          onApplyRecommendation={onApplyRecommendation}
-        />
+        <ErrorBoundary variant="section" resetKey="insights" onReset={handleCloseInsights}>
+          <Suspense fallback={null}>
+            <LazyConversionInsightsDrawer
+              open={insightsOpen}
+              onClose={handleCloseInsights}
+              keyboard={false}
+              onApplyRecommendation={onApplyRecommendation}
+            />
+          </Suspense>
+        </ErrorBoundary>
       )}
 
       {/* ── Cross-Job Offer Comparison Drawer ── */}
       {offerDrawerOpen && (
-        <OfferComparisonDrawer
-          open={offerDrawerOpen}
-          onClose={handleCloseOfferComparison}
-          jobs={jobs}
-          analyses={analyses}
-          onInspectJob={handleInspectOfferJob}
-        />
+        <ErrorBoundary variant="section" resetKey="offer-compare" onReset={handleCloseOfferComparison}>
+          <Suspense fallback={null}>
+            <LazyOfferComparisonDrawer
+              open={offerDrawerOpen}
+              onClose={handleCloseOfferComparison}
+              jobs={jobs}
+              analyses={analyses}
+              onInspectJob={handleInspectOfferJob}
+            />
+          </Suspense>
+        </ErrorBoundary>
       )}
 
       {/* ── Unified Interview Agenda Drawer ── */}
       {agendaOpen && (
-        <Suspense fallback={null}>
-          <LazyInterviewAgendaDrawer
-            open={agendaOpen}
-            onClose={handleCloseAgenda}
-            jobs={jobs}
-            onInspectJob={handleInspectAgendaJob}
-          />
-        </Suspense>
+        <ErrorBoundary variant="section" resetKey="agenda" onReset={handleCloseAgenda}>
+          <Suspense fallback={null}>
+            <LazyInterviewAgendaDrawer
+              open={agendaOpen}
+              onClose={handleCloseAgenda}
+              jobs={jobs}
+              onInspectJob={handleInspectAgendaJob}
+            />
+          </Suspense>
+        </ErrorBoundary>
       )}
     </div>
   );

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
   Button,
@@ -37,7 +37,6 @@ import { isSafeExternalUrl, openExternalUrl } from "../../lib/external-link";
 import {
   collectAllUpcomingInterviews,
   combineInterviewAt,
-  detectAgendaConflicts,
   exportInterviewIcsFile,
   formatInterviewDateTime,
   parseInterviewDateTime,
@@ -58,6 +57,9 @@ import {
 import { normalizeEpochMs } from "../../types/audit";
 import { formatRelativeTime } from "../../types/manual-review";
 import { detectJobRiskSignals } from "../../lib/blacklist-presets";
+import { PRESET_JOB_TAGS } from "./job-helpers";
+
+export { PRESET_JOB_TAGS };
 
 /* ── Native Date adapter for AntD DatePicker (avoids direct dayjs dependency) ── */
 
@@ -413,14 +415,6 @@ function normalizeOfferPackage(pkg?: OfferPackage | null): OfferPackage | null {
   };
 }
 
-export const PRESET_JOB_TAGS = [
-  "梦中情司",
-  "内推",
-  "重点跟进",
-  "已加微信",
-  "远程优先",
-] as const;
-
 const PRESET_JOB_TAG_OPTIONS: Array<{ value: string; label: string }> = PRESET_JOB_TAGS.map(
   (tag) => ({ value: tag, label: tag }),
 );
@@ -458,6 +452,54 @@ interface SavedCrmSnapshot {
   rounds_json: string;
   offer_json: string;
   tags_json: string;
+}
+
+function snapshotFromJob(job: JobDetail): SavedCrmSnapshot {
+  return {
+    jobId: job.id,
+    pipeline_stage: job.pipeline_stage ?? null,
+    interview_at: (job.interview_at ?? "").trim(),
+    notes: (job.notes ?? "").trim(),
+    rounds_json: serializeRounds(job.interview_rounds),
+    offer_json: serializeOfferPackage(job.offer_package),
+    tags_json: serializeTags(job.tags),
+  };
+}
+
+function buildCrmPatch(
+  baseline: SavedCrmSnapshot,
+  nextSnapshot: SavedCrmSnapshot,
+  nextRounds: InterviewRound[],
+  nextOffer: OfferPackage | null,
+  nextTags: string[],
+): { patch: JobCrmPatch; hasPatch: boolean } {
+  const patch: JobCrmPatch = {};
+  let hasPatch = false;
+  if (baseline.pipeline_stage !== nextSnapshot.pipeline_stage) {
+    patch.pipeline_stage = nextSnapshot.pipeline_stage;
+    hasPatch = true;
+  }
+  if (baseline.interview_at !== nextSnapshot.interview_at) {
+    patch.interview_at = nextSnapshot.interview_at || null;
+    hasPatch = true;
+  }
+  if (baseline.notes !== nextSnapshot.notes) {
+    patch.notes = nextSnapshot.notes || null;
+    hasPatch = true;
+  }
+  if (baseline.rounds_json !== nextSnapshot.rounds_json) {
+    patch.interview_rounds = nextRounds;
+    hasPatch = true;
+  }
+  if (baseline.offer_json !== nextSnapshot.offer_json) {
+    patch.offer_package = nextOffer;
+    hasPatch = true;
+  }
+  if (baseline.tags_json !== nextSnapshot.tags_json) {
+    patch.tags = nextTags;
+    hasPatch = true;
+  }
+  return { patch, hasPatch };
 }
 
 interface PendingCrmPersist {
@@ -531,24 +573,19 @@ const JobBrief = ({
   const [exportingCheatSheet, setExportingCheatSheet] = useState(false);
   const [messageApi, messageContextHolder] = message.useMessage();
   const messageApiRef = useRef(messageApi);
-  messageApiRef.current = messageApi;
 
-  const savedSnapshotRef = useRef<SavedCrmSnapshot>({
-    jobId: job.id,
-    pipeline_stage: job.pipeline_stage ?? null,
-    interview_at: (job.interview_at ?? "").trim(),
-    notes: (job.notes ?? "").trim(),
-    rounds_json: serializeRounds(job.interview_rounds),
-    offer_json: serializeOfferPackage(job.offer_package),
-    tags_json: serializeTags(job.tags),
-  });
+  const savedSnapshotRef = useRef<SavedCrmSnapshot>(snapshotFromJob(job));
+  const persistedSnapshotByJobRef = useRef<Map<string, SavedCrmSnapshot>>(
+    new Map([[job.id, savedSnapshotRef.current]]),
+  );
+  const writeQueueByJobRef = useRef<Map<string, Promise<void>>>(new Map());
+  const writeSeqByJobRef = useRef<Map<string, number>>(new Map());
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const prevJobIdRef = useRef(job.id);
   const loadedJobRef = useRef(job);
   const pendingPersistRef = useRef<PendingCrmPersist | null>(null);
   const mountedRef = useRef(true);
   const onJobUpdatedRef = useRef(onJobUpdated);
-  onJobUpdatedRef.current = onJobUpdated;
 
   const interviewAtCombined = useMemo(
     () => combineInterviewAt(interviewDateDraft, interviewNoteDraft),
@@ -581,10 +618,13 @@ const JobBrief = ({
     tagsJson,
   });
 
-  // Only keep loadedJobRef / pendingPersistRef synced while rendering the same job;
-  // on the render where `job.id` switches, preserve the previous job & its unsaved draft
-  // so the switch effect can flush them before loading the new job.
-  if (prevJobIdRef.current === job.id) {
+  // Keep refs synced in useLayoutEffect (never mutate refs during render) and only while
+  // rendering the same job; on the render where `job.id` switches, preserve the previous job
+  // & its unsaved draft so the switch effect can flush them before loading the new job.
+  useLayoutEffect(() => {
+    messageApiRef.current = messageApi;
+    onJobUpdatedRef.current = onJobUpdated;
+    if (prevJobIdRef.current !== job.id) return;
     loadedJobRef.current = job;
     draftRef.current = {
       stageDraft,
@@ -622,7 +662,7 @@ const JobBrief = ({
     } else {
       pendingPersistRef.current = null;
     }
-  }
+  });
 
   const isDirtyAgainstSnapshot = useCallback((snapshot: SavedCrmSnapshot) => {
     const current = draftRef.current;
@@ -662,52 +702,29 @@ const JobBrief = ({
       const nextTags = explicitPending
         ? normalizeTags(explicitPending.tags)
         : draftRef.current.normalizedTags;
-      const nextRoundsJson = JSON.stringify(nextRounds);
-      const nextOfferJson = JSON.stringify(nextOffer);
-      const nextTagsJson = JSON.stringify(nextTags);
+      const nextSnapshot: SavedCrmSnapshot = {
+        jobId: targetJob.id,
+        pipeline_stage: nextStage,
+        interview_at: nextInterviewAt,
+        notes: nextNotes,
+        rounds_json: JSON.stringify(nextRounds),
+        offer_json: JSON.stringify(nextOffer),
+        tags_json: JSON.stringify(nextTags),
+      };
 
       const isCurrentJob = prevJobIdRef.current === targetJob.id;
-      const snap = savedSnapshotRef.current;
-      const baseline: SavedCrmSnapshot = isCurrentJob
-        ? snap
-        : {
-            jobId: targetJob.id,
-            pipeline_stage: targetJob.pipeline_stage ?? null,
-            interview_at: (targetJob.interview_at ?? "").trim(),
-            notes: (targetJob.notes ?? "").trim(),
-            rounds_json: serializeRounds(targetJob.interview_rounds),
-            offer_json: serializeOfferPackage(targetJob.offer_package),
-            tags_json: serializeTags(targetJob.tags),
-          };
+      const initialBaseline: SavedCrmSnapshot = isCurrentJob
+        ? savedSnapshotRef.current
+        : (persistedSnapshotByJobRef.current.get(targetJob.id) ?? snapshotFromJob(targetJob));
 
-      const patch: JobCrmPatch = {};
-      let hasPatch = false;
-      if (baseline.pipeline_stage !== nextStage) {
-        patch.pipeline_stage = nextStage;
-        hasPatch = true;
-      }
-      if (baseline.interview_at !== nextInterviewAt) {
-        patch.interview_at = nextInterviewAt || null;
-        hasPatch = true;
-      }
-      if (baseline.notes !== nextNotes) {
-        patch.notes = nextNotes || null;
-        hasPatch = true;
-      }
-      if (baseline.rounds_json !== nextRoundsJson) {
-        patch.interview_rounds = nextRounds;
-        hasPatch = true;
-      }
-      if (baseline.offer_json !== nextOfferJson) {
-        patch.offer_package = nextOffer;
-        hasPatch = true;
-      }
-      if (baseline.tags_json !== nextTagsJson) {
-        patch.tags = nextTags;
-        hasPatch = true;
-      }
-
-      if (!hasPatch) {
+      const initialDiff = buildCrmPatch(
+        initialBaseline,
+        nextSnapshot,
+        nextRounds,
+        nextOffer,
+        nextTags,
+      );
+      if (!initialDiff.hasPatch) {
         if (isCurrentJob) {
           pendingPersistRef.current = null;
         }
@@ -716,58 +733,97 @@ const JobBrief = ({
 
       if (isCurrentJob) {
         // Advance snapshot immediately so unmount, job switch, or concurrent saves never double-fire
-        savedSnapshotRef.current = {
-          jobId: targetJob.id,
-          pipeline_stage: nextStage,
-          interview_at: nextInterviewAt,
-          notes: nextNotes,
-          rounds_json: nextRoundsJson,
-          offer_json: nextOfferJson,
-          tags_json: nextTagsJson,
-        };
+        savedSnapshotRef.current = nextSnapshot;
         pendingPersistRef.current = null;
         if (mountedRef.current) {
           setSaveState("saving");
         }
       }
 
-      try {
-        const result = await invoke<CommandResult<JobDetail>>("job_update_crm", {
-          id: targetJob.id,
-          patch,
-        });
-        if (!result.success) {
-          if (mountedRef.current && prevJobIdRef.current === targetJob.id) {
-            savedSnapshotRef.current = snap;
-            setSaveState("idle");
-          }
-          if (!silent) {
-            messageApiRef.current.error(commandErrorMessage(result.error, "保存面试进度失败"));
+      const seq = (writeSeqByJobRef.current.get(targetJob.id) ?? 0) + 1;
+      writeSeqByJobRef.current.set(targetJob.id, seq);
+
+      const runWrite = async (): Promise<void> => {
+        const persistedBaseline =
+          persistedSnapshotByJobRef.current.get(targetJob.id) ?? snapshotFromJob(targetJob);
+        const { patch, hasPatch } = buildCrmPatch(
+          persistedBaseline,
+          nextSnapshot,
+          nextRounds,
+          nextOffer,
+          nextTags,
+        );
+        if (!hasPatch) {
+          if (
+            mountedRef.current &&
+            prevJobIdRef.current === targetJob.id &&
+            writeSeqByJobRef.current.get(targetJob.id) === seq
+          ) {
+            setSaveState("saved");
           }
           return;
         }
-        if (mountedRef.current && prevJobIdRef.current === targetJob.id) {
-          setSaveState("saved");
+
+        try {
+          const result = await invoke<CommandResult<JobDetail>>("job_update_crm", {
+            id: targetJob.id,
+            patch,
+          });
+          const isLatest = writeSeqByJobRef.current.get(targetJob.id) === seq;
+          if (!result.success) {
+            if (mountedRef.current && prevJobIdRef.current === targetJob.id && isLatest) {
+              savedSnapshotRef.current = persistedBaseline;
+              setSaveState("idle");
+            }
+            if (!silent && isLatest) {
+              messageApiRef.current.error(commandErrorMessage(result.error, "保存面试进度失败"));
+            }
+            return;
+          }
+
+          persistedSnapshotByJobRef.current.set(targetJob.id, nextSnapshot);
+          if (!isLatest) {
+            // 已有更新的写请求排队在后，忽略过期回包，避免旧 JobDetail 回写覆盖新草稿
+            return;
+          }
+          if (mountedRef.current && prevJobIdRef.current === targetJob.id) {
+            setSaveState("saved");
+          }
+          const authoritativeUpdated: JobDetail = result.data ?? {
+            ...targetJob,
+            pipeline_stage: nextStage,
+            interview_at: nextInterviewAt || null,
+            notes: nextNotes || null,
+            interview_rounds: nextRounds,
+            offer_package: nextOffer,
+            tags: nextTags,
+          };
+          onJobUpdatedRef.current?.(authoritativeUpdated);
+        } catch (error) {
+          const isLatest = writeSeqByJobRef.current.get(targetJob.id) === seq;
+          if (mountedRef.current && prevJobIdRef.current === targetJob.id && isLatest) {
+            savedSnapshotRef.current = persistedBaseline;
+            setSaveState("idle");
+          }
+          if (!silent && isLatest) {
+            messageApiRef.current.error(String(error));
+          }
         }
-        const authoritativeUpdated: JobDetail = result.data ?? {
-          ...targetJob,
-          pipeline_stage: nextStage,
-          interview_at: nextInterviewAt || null,
-          notes: nextNotes || null,
-          interview_rounds: nextRounds,
-          offer_package: nextOffer,
-          tags: nextTags,
-        };
-        onJobUpdatedRef.current?.(authoritativeUpdated);
-      } catch (error) {
-        if (mountedRef.current && prevJobIdRef.current === targetJob.id) {
-          savedSnapshotRef.current = snap;
-          setSaveState("idle");
+      };
+
+      const existingQueue = writeQueueByJobRef.current.get(targetJob.id);
+      const writePromise = existingQueue ? existingQueue.then(runWrite, runWrite) : runWrite();
+      const tail = writePromise.then(
+        () => undefined,
+        () => undefined,
+      );
+      writeQueueByJobRef.current.set(targetJob.id, tail);
+      void tail.finally(() => {
+        if (writeQueueByJobRef.current.get(targetJob.id) === tail) {
+          writeQueueByJobRef.current.delete(targetJob.id);
         }
-        if (!silent) {
-          messageApiRef.current.error(String(error));
-        }
-      }
+      });
+      await writePromise;
     },
     [],
   );
@@ -795,15 +851,11 @@ const JobBrief = ({
       setTagsDraft(normalizeTags(job.tags));
       setTagsExpanded(false);
       setSaveState("idle");
-      savedSnapshotRef.current = {
-        jobId: job.id,
-        pipeline_stage: job.pipeline_stage ?? null,
-        interview_at: (job.interview_at ?? "").trim(),
-        notes: (job.notes ?? "").trim(),
-        rounds_json: serializeRounds(job.interview_rounds),
-        offer_json: serializeOfferPackage(job.offer_package),
-        tags_json: serializeTags(job.tags),
-      };
+      const nextSnap = snapshotFromJob(job);
+      savedSnapshotRef.current = nextSnap;
+      if (!writeQueueByJobRef.current.has(job.id)) {
+        persistedSnapshotByJobRef.current.set(job.id, nextSnap);
+      }
 
       if (pendingToFlush) {
         void persistCrm(true, pendingToFlush);
@@ -812,12 +864,17 @@ const JobBrief = ({
     }
 
     // Same job: reflect external changes (e.g., from Drawer header selector or background refresh)
-    if ((job.pipeline_stage ?? null) !== savedSnapshotRef.current.pipeline_stage) {
+    if (writeQueueByJobRef.current.has(job.id)) {
+      return;
+    }
+    const stageDirty = (draftRef.current.stageDraft ?? null) !== savedSnapshotRef.current.pipeline_stage;
+    if (!stageDirty && (job.pipeline_stage ?? null) !== savedSnapshotRef.current.pipeline_stage) {
       setStageDraft(job.pipeline_stage ?? undefined);
       savedSnapshotRef.current = {
         ...savedSnapshotRef.current,
         pipeline_stage: job.pipeline_stage ?? null,
       };
+      persistedSnapshotByJobRef.current.set(job.id, savedSnapshotRef.current);
     }
     if (!isDirtyAgainstSnapshot(savedSnapshotRef.current)) {
       const incomingInterview = (job.interview_at ?? "").trim();
@@ -825,6 +882,7 @@ const JobBrief = ({
       const incomingRoundsJson = serializeRounds(job.interview_rounds);
       const incomingOfferJson = serializeOfferPackage(job.offer_package);
       const incomingTagsJson = serializeTags(job.tags);
+      let updatedExternal = false;
       if (incomingInterview !== savedSnapshotRef.current.interview_at) {
         const split = splitInterviewDraft(job.interview_at);
         setInterviewDateDraft(split.date);
@@ -833,6 +891,7 @@ const JobBrief = ({
           ...savedSnapshotRef.current,
           interview_at: incomingInterview,
         };
+        updatedExternal = true;
       }
       if (incomingNotes !== savedSnapshotRef.current.notes) {
         setNotesDraft(job.notes ?? "");
@@ -840,6 +899,7 @@ const JobBrief = ({
           ...savedSnapshotRef.current,
           notes: incomingNotes,
         };
+        updatedExternal = true;
       }
       if (incomingRoundsJson !== savedSnapshotRef.current.rounds_json) {
         setRoundsDraft(job.interview_rounds ?? []);
@@ -847,6 +907,7 @@ const JobBrief = ({
           ...savedSnapshotRef.current,
           rounds_json: incomingRoundsJson,
         };
+        updatedExternal = true;
       }
       if (incomingOfferJson !== savedSnapshotRef.current.offer_json) {
         setOfferDraft(job.offer_package ?? {});
@@ -854,6 +915,7 @@ const JobBrief = ({
           ...savedSnapshotRef.current,
           offer_json: incomingOfferJson,
         };
+        updatedExternal = true;
       }
       if (incomingTagsJson !== savedSnapshotRef.current.tags_json) {
         setTagsDraft(normalizeTags(job.tags));
@@ -861,6 +923,10 @@ const JobBrief = ({
           ...savedSnapshotRef.current,
           tags_json: incomingTagsJson,
         };
+        updatedExternal = true;
+      }
+      if (updatedExternal) {
+        persistedSnapshotByJobRef.current.set(job.id, savedSnapshotRef.current);
       }
     }
   }, [
@@ -1035,8 +1101,15 @@ const JobBrief = ({
     });
   };
 
-  const inlineConflictPeers = useMemo(() => {
+  const otherJobsUpcomingInterviews = useMemo(() => {
     if (!allJobs || allJobs.length === 0) return [];
+    const others = allJobs.filter((item) => item.id !== job.id);
+    if (others.length === 0) return [];
+    return collectAllUpcomingInterviews(others);
+  }, [allJobs, job.id]);
+
+  const inlineConflictPeers = useMemo(() => {
+    if (otherJobsUpcomingInterviews.length === 0) return [];
     const currentAsListItem: JobListItem = {
       ...(job as JobListItem),
       communication_status:
@@ -1046,29 +1119,26 @@ const JobBrief = ({
       interview_at: interviewAtCombined.trim() || null,
       interview_rounds: normalizedRounds,
     };
-    const hasCurrent = allJobs.some((item) => item.id === job.id);
-    const mergedJobs = hasCurrent
-      ? allJobs.map((item) => (item.id === job.id ? { ...item, ...currentAsListItem } : item))
-      : [...allJobs, currentAsListItem];
-    if (mergedJobs.length < 2) return [];
+    const currentInterviews = collectAllUpcomingInterviews([currentAsListItem]);
+    if (currentInterviews.length === 0) return [];
 
-    const agendaItems = collectAllUpcomingInterviews(mergedJobs);
-    const conflictMap = detectAgendaConflicts(agendaItems, 60);
+    const bufferMs = 60 * 60_000;
     const peerMap = new Map<string, { company: string; time: string }>();
-    for (const item of agendaItems) {
-      if (item.job.id !== job.id) continue;
-      for (const peer of conflictMap.get(item.key) ?? []) {
-        if (peer.job.id === job.id) continue;
-        if (!peerMap.has(peer.key)) {
-          peerMap.set(peer.key, {
-            company: peer.job.company_name || "未知公司",
-            time: formatInterviewDateTime(peer.date),
-          });
+    for (const cur of currentInterviews) {
+      const curMs = cur.date.getTime();
+      for (const peer of otherJobsUpcomingInterviews) {
+        if (Math.abs(curMs - peer.date.getTime()) < bufferMs) {
+          if (!peerMap.has(peer.key)) {
+            peerMap.set(peer.key, {
+              company: peer.job.company_name || "未知公司",
+              time: formatInterviewDateTime(peer.date),
+            });
+          }
         }
       }
     }
     return Array.from(peerMap.values());
-  }, [allJobs, interviewAtCombined, job, normalizedRounds, stageDraft]);
+  }, [interviewAtCombined, job, normalizedRounds, otherJobsUpcomingInterviews, stageDraft]);
 
   const handleAppendNoteTemplate = (templateBody: string) => {
     setNotesDraft((prev) => {

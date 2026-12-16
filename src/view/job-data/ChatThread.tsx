@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button, Empty, Input, Modal, Spin, Tag, message } from "antd";
 import { CopyOutlined, LinkOutlined, LoadingOutlined, ReloadOutlined } from "@ant-design/icons";
 import { invoke } from "@tauri-apps/api/core";
@@ -104,7 +104,11 @@ const ChatBubble = ({ message: msg }: { message: ChatMessageRecord }) => {
 };
 
 export interface ChatThreadPanelProps {
-  job: JobDetail & { effective_stage?: JobPipelineStage };
+  job: JobDetail & {
+    effective_stage?: JobPipelineStage;
+    latest_message_at?: number | null;
+    unread_count?: number;
+  };
   active?: boolean;
   inline?: boolean;
   showFollowUpBar?: boolean;
@@ -138,6 +142,13 @@ export const ChatThreadPanel = ({
   const threadRef = useRef<HTMLDivElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const draftRequestRef = useRef(0);
+  const activeJobIdRef = useRef(job.id);
+  const loadedJobIdRef = useRef<string | null>(null);
+  const stageCueSeqRef = useRef(0);
+
+  useLayoutEffect(() => {
+    activeJobIdRef.current = job.id;
+  });
 
   useEffect(() => {
     setActiveStyle(null);
@@ -149,33 +160,56 @@ export const ChatThreadPanel = ({
     setStageCue(null);
     setUpdatingStage(false);
     draftRequestRef.current += 1;
+    stageCueSeqRef.current += 1;
   }, [job.id]);
+
+  const latestMessageAt = job.latest_message_at ?? null;
+  const unreadCount = job.unread_count ?? 0;
 
   useEffect(() => {
     if (!active) return;
     let stale = false;
-    setLoading(true);
+    const isJobSwitchOrInitial = loadedJobIdRef.current !== job.id;
+    if (isJobSwitchOrInitial) {
+      setLoading(true);
+    }
     invoke<CommandResult<ChatMessageRecord[]>>("chat_messages_by_job", {
       jobId: job.id,
     })
       .then((result) => {
         if (stale) return;
+        loadedJobIdRef.current = job.id;
         if (result.success && result.data) {
-          setMessages([...result.data].sort((a, b) => a.time - b.time));
-        } else {
+          const sorted = [...result.data].sort((a, b) => a.time - b.time);
+          setMessages((prev) => {
+            if (
+              !isJobSwitchOrInitial &&
+              prev.length === sorted.length &&
+              prev.every(
+                (item, idx) =>
+                  item.id === sorted[idx].id &&
+                  item.time === sorted[idx].time &&
+                  item.text === sorted[idx].text,
+              )
+            ) {
+              return prev;
+            }
+            return sorted;
+          });
+        } else if (isJobSwitchOrInitial) {
           setMessages([]);
         }
       })
       .catch(() => {
-        if (!stale) setMessages([]);
+        if (!stale && isJobSwitchOrInitial) setMessages([]);
       })
       .finally(() => {
-        if (!stale) setLoading(false);
+        if (!stale && isJobSwitchOrInitial) setLoading(false);
       });
     return () => {
       stale = true;
     };
-  }, [active, job.id]);
+  }, [active, job.id, latestMessageAt, unreadCount]);
 
   // Auto-scroll to bottom when messages load or tab becomes active
   useEffect(() => {
@@ -281,12 +315,19 @@ export const ChatThreadPanel = ({
 
   const handleApplyStageCue = useCallback(async () => {
     if (!stageCue || updatingStage) return;
+    const targetJobId = job.id;
+    const targetStage = stageCue.stage;
+    const label = stageCue.label;
+    const seq = ++stageCueSeqRef.current;
     setUpdatingStage(true);
     try {
       const result = await invoke<CommandResult<JobDetail>>("job_update_crm", {
-        id: job.id,
-        patch: { pipeline_stage: stageCue.stage },
+        id: targetJobId,
+        patch: { pipeline_stage: targetStage },
       });
+      if (activeJobIdRef.current !== targetJobId || stageCueSeqRef.current !== seq) {
+        return;
+      }
       if (!result?.success) {
         messageApi.error(commandErrorMessage(result?.error ?? null, "更新推进阶段失败"));
         return;
@@ -294,13 +335,15 @@ export const ChatThreadPanel = ({
       if (result.data) {
         onJobUpdated?.(result.data);
       }
-      const label = stageCue.label;
       setStageCue(null);
       messageApi.success(`已更新为「${label}」`);
     } catch (error: unknown) {
+      if (activeJobIdRef.current !== targetJobId || stageCueSeqRef.current !== seq) return;
       messageApi.error(error instanceof Error ? error.message : "更新推进阶段失败");
     } finally {
-      setUpdatingStage(false);
+      if (activeJobIdRef.current === targetJobId && stageCueSeqRef.current === seq) {
+        setUpdatingStage(false);
+      }
     }
   }, [job.id, messageApi, onJobUpdated, stageCue, updatingStage]);
 
@@ -514,6 +557,7 @@ const ChatThreadModal = ({
       onCancel={onClose}
       footer={null}
       width={680}
+      destroyOnHidden
       styles={{ body: { padding: "12px 20px 20px" } }}
     >
       <ChatThreadPanel job={job} active={open} onJobUpdated={onJobUpdated} />

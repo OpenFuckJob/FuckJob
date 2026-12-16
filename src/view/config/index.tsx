@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   Alert,
   Button,
@@ -162,6 +162,10 @@ export interface ConfigPageProps {
   onSetDefaultProfile: () => void;
   onArchiveProfile: () => void;
   onDeleteProfile: () => void;
+  updateProfileById?: (
+    profileId: string,
+    mutate: (profile: JobProfile) => JobProfile,
+  ) => void;
 }
 
 const configGroupKeys = [
@@ -328,6 +332,14 @@ export function ConfigPage(props: ConfigPageProps) {
   const activeProfile =
     profiles.find((profile) => profile.id === props.activeProfileId) ??
     profiles[0];
+  const latestPropsRef = useRef(props);
+  const latestProfilesRef = useRef(profiles);
+  const latestActiveProfileRef = useRef(activeProfile);
+  useLayoutEffect(() => {
+    latestPropsRef.current = props;
+    latestProfilesRef.current = profiles;
+    latestActiveProfileRef.current = activeProfile;
+  });
   const defaultProfileId =
     props.config.default_job_profile_id || profiles[0]?.id;
   const canArchive =
@@ -448,6 +460,7 @@ export function ConfigPage(props: ConfigPageProps) {
   };
 
   const selectResumePdf = async () => {
+    const targetProfileId = latestActiveProfileRef.current.id;
     const selected = await open({
       directory: false,
       multiple: false,
@@ -480,10 +493,22 @@ export function ConfigPage(props: ConfigPageProps) {
         throw new Error(commandErrorMessage(result.error, "简历解析失败"));
       }
 
-      props.updateResume({
+      const resumePatch: Partial<ResumeConfig> = {
         resume_path: selected,
         resume_content: result.data,
-      });
+      };
+      const latestProps = latestPropsRef.current;
+      if (latestProps.updateProfileById) {
+        latestProps.updateProfileById(targetProfileId, (profile) => ({
+          ...profile,
+          resume_config: {
+            ...profile.resume_config,
+            ...resumePatch,
+          },
+        }));
+      } else if (latestActiveProfileRef.current.id === targetProfileId) {
+        latestProps.updateResume(resumePatch);
+      }
       showNotice("success", "简历解析完成", "简历内容已写入配置。");
     } catch (error: unknown) {
       showNotice(
@@ -496,35 +521,119 @@ export function ConfigPage(props: ConfigPageProps) {
     }
   };
 
-  const applyBootstrapSuggestion = (suggestion: ResumeBootstrapSuggestion) => {
+  const applyBootstrapSuggestion = (
+    suggestion: ResumeBootstrapSuggestion,
+    targetProfileId?: string,
+  ) => {
+    const latestProps = latestPropsRef.current;
+    const latestProfiles = latestProfilesRef.current;
+    const resolvedTargetId = targetProfileId ?? latestActiveProfileRef.current.id;
+    const targetProfile = latestProfiles.find(
+      (profile) => profile.id === resolvedTargetId,
+    );
+    if (!targetProfile) return;
+
     const suggestedName = suggestion.suggested_profile_name?.trim();
-    if (suggestedName) {
-      const collides = profiles.some(
-        (profile) =>
-          profile.id !== activeProfile.id &&
-          profile.name.trim().toLowerCase() === suggestedName.toLowerCase(),
-      );
-      if (!collides && suggestedName !== activeProfile.name) {
-        props.onUpdateProfileMeta({ name: suggestedName });
-      }
-    }
+    const shouldRename = Boolean(
+      suggestedName &&
+        suggestedName !== targetProfile.name &&
+        !latestProfiles.some(
+          (profile) =>
+            profile.id !== targetProfile.id &&
+            profile.name.trim().toLowerCase() === suggestedName.toLowerCase(),
+        ),
+    );
 
     const queries = suggestion.target_queries
       .map((item) => item.trim())
       .filter(Boolean);
+    const greetingText = suggestion.greeting_template?.trim();
+
+    if (latestProps.updateProfileById) {
+      latestProps.updateProfileById(resolvedTargetId, (profile) => {
+        const nextFilterPatch: Partial<JobFilterConfig> = {};
+        if (queries.length > 0) {
+          nextFilterPatch.query = queries.join("、");
+        }
+        if (suggestion.include_keywords.length > 0) {
+          nextFilterPatch.keywords = mergeUniqueKeywords(
+            profile.job_filter_config.keywords,
+            suggestion.include_keywords,
+          );
+        }
+        if (suggestion.exclude_keywords.length > 0) {
+          nextFilterPatch.exclude_keywords = mergeUniqueKeywords(
+            profile.job_filter_config.exclude_keywords,
+            suggestion.exclude_keywords,
+          );
+        }
+        if (suggestion.min_salary_k != null && suggestion.min_salary_k > 0) {
+          nextFilterPatch.min_salary_k = suggestion.min_salary_k;
+        }
+        if (suggestion.semantic_filter_intent?.trim()) {
+          nextFilterPatch.enable_semantic_filter = true;
+          nextFilterPatch.semantic_filter_intent =
+            suggestion.semantic_filter_intent.trim();
+        }
+
+        let nextGreetConfig = profile.greet_config;
+        if (greetingText) {
+          const existing = profile.greet_config.default_template ?? [];
+          const textIdx = existing.findIndex((item) => item.resource_type === "Text");
+          const nextTemplate: GreetResource[] =
+            textIdx >= 0
+              ? existing.map((item, idx) =>
+                  idx === textIdx
+                    ? { ...item, content: greetingText, enabled: true }
+                    : item,
+                )
+              : [
+                  ...existing,
+                  { resource_type: "Text", content: greetingText, enabled: true },
+                ];
+          nextGreetConfig = {
+            ...profile.greet_config,
+            default_template: nextTemplate,
+          };
+        }
+
+        return {
+          ...profile,
+          ...(shouldRename && suggestedName ? { name: suggestedName } : {}),
+          job_filter_config:
+            Object.keys(nextFilterPatch).length > 0
+              ? { ...profile.job_filter_config, ...nextFilterPatch }
+              : profile.job_filter_config,
+          greet_config: nextGreetConfig,
+          resume_config: profile.resume_config.inject_llm_context
+            ? profile.resume_config
+            : { ...profile.resume_config, inject_llm_context: true },
+        };
+      });
+      return;
+    }
+
+    if (latestActiveProfileRef.current.id !== resolvedTargetId) {
+      return;
+    }
+
+    if (shouldRename && suggestedName) {
+      latestProps.onUpdateProfileMeta({ name: suggestedName });
+    }
+
     const nextFilterPatch: Partial<JobFilterConfig> = {};
     if (queries.length > 0) {
       nextFilterPatch.query = queries.join("、");
     }
     if (suggestion.include_keywords.length > 0) {
       nextFilterPatch.keywords = mergeUniqueKeywords(
-        props.config.job_filter_config.keywords,
+        latestProps.config.job_filter_config.keywords,
         suggestion.include_keywords,
       );
     }
     if (suggestion.exclude_keywords.length > 0) {
       nextFilterPatch.exclude_keywords = mergeUniqueKeywords(
-        props.config.job_filter_config.exclude_keywords,
+        latestProps.config.job_filter_config.exclude_keywords,
         suggestion.exclude_keywords,
       );
     }
@@ -537,12 +646,11 @@ export function ConfigPage(props: ConfigPageProps) {
         suggestion.semantic_filter_intent.trim();
     }
     if (Object.keys(nextFilterPatch).length > 0) {
-      props.updateJobFilter(nextFilterPatch);
+      latestProps.updateJobFilter(nextFilterPatch);
     }
 
-    const greetingText = suggestion.greeting_template?.trim();
     if (greetingText) {
-      const existing = props.config.greet_config.default_template ?? [];
+      const existing = latestProps.config.greet_config.default_template ?? [];
       const textIdx = existing.findIndex((item) => item.resource_type === "Text");
       const nextTemplate: GreetResource[] =
         textIdx >= 0
@@ -555,11 +663,11 @@ export function ConfigPage(props: ConfigPageProps) {
               ...existing,
               { resource_type: "Text", content: greetingText, enabled: true },
             ];
-      props.updateGreet({ default_template: nextTemplate });
+      latestProps.updateGreet({ default_template: nextTemplate });
     }
 
-    if (!props.config.resume_config.inject_llm_context) {
-      props.updateResume({ inject_llm_context: true });
+    if (!latestProps.config.resume_config.inject_llm_context) {
+      latestProps.updateResume({ inject_llm_context: true });
     }
   };
 
@@ -622,6 +730,7 @@ export function ConfigPage(props: ConfigPageProps) {
         return (
           <JobFilterConfigSection
             config={props.config}
+            activeProfileId={activeProfile.id}
             initialTab={props.initialJobFilterTab}
             navigationSeq={props.navigationSeq}
             llmActive={llmActive}
@@ -629,6 +738,7 @@ export function ConfigPage(props: ConfigPageProps) {
             onOpenLlmConfig={props.onOpenLlmConfig}
             onGoRuntime={() => setActiveGroup("runtime")}
             onNotify={showNotice}
+            updateProfileById={props.updateProfileById}
             updateJobFilter={props.updateJobFilter}
             updateGlobalCompanyBlacklist={props.updateGlobalCompanyBlacklist}
             importRulePack={props.importRulePack}
@@ -697,6 +807,7 @@ export function ConfigPage(props: ConfigPageProps) {
         return (
           <ResumeConfigSection
             config={props.config.resume_config}
+            activeProfileId={activeProfile.id}
             llmActive={llmActive}
             llmConfigured={llmConfigured}
             onOpenLlmConfig={props.onOpenLlmConfig}

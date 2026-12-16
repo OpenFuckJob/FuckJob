@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import {
   Alert,
   Button,
@@ -70,16 +70,21 @@ function createRoutingRule(): ResumeRoutingRule {
 
 export interface ResumeConfigSectionProps {
   config: ResumeConfig;
+  activeProfileId?: string;
   llmActive: boolean;
   llmConfigured: boolean;
   onOpenLlmConfig: () => void;
   onSelectResumePdf: () => Promise<void>;
   onChange: (next: Partial<ResumeConfig>) => void;
-  onApplyBootstrapSuggestion?: (suggestion: ResumeBootstrapSuggestion) => void;
+  onApplyBootstrapSuggestion?: (
+    suggestion: ResumeBootstrapSuggestion,
+    targetProfileId?: string,
+  ) => void;
 }
 
 export function ResumeConfigSection({
   config,
+  activeProfileId,
   llmActive,
   llmConfigured,
   onOpenLlmConfig,
@@ -88,8 +93,15 @@ export function ResumeConfigSection({
   onApplyBootstrapSuggestion,
 }: ResumeConfigSectionProps) {
   const [bootstrapping, setBootstrapping] = useState(false);
-  const [previewSuggestion, setPreviewSuggestion] =
-    useState<ResumeBootstrapSuggestion | null>(null);
+  const [previewState, setPreviewState] = useState<{
+    suggestion: ResumeBootstrapSuggestion;
+    targetProfileId?: string;
+  } | null>(null);
+  const previewSuggestion = previewState?.suggestion ?? null;
+  const activeProfileIdRef = useRef(activeProfileId);
+  useLayoutEffect(() => {
+    activeProfileIdRef.current = activeProfileId;
+  });
   const [messageApi, messageContextHolder] = message.useMessage();
   const [modalApi, modalContextHolder] = Modal.useModal();
 
@@ -134,6 +146,7 @@ export function ResumeConfigSection({
       return;
     }
 
+    const targetProfileId = activeProfileIdRef.current;
     setBootstrapping(true);
     try {
       const result = await invoke<CommandResult<ResumeBootstrapSuggestion>>(
@@ -144,7 +157,7 @@ export function ResumeConfigSection({
         messageApi.error(commandErrorMessage(result.error, "从简历生成方案失败"));
         return;
       }
-      setPreviewSuggestion(result.data);
+      setPreviewState({ suggestion: result.data, targetProfileId });
     } catch (error: unknown) {
       messageApi.error(
         error instanceof Error ? error.message : "从简历生成方案失败",
@@ -155,9 +168,16 @@ export function ResumeConfigSection({
   };
 
   const handleConfirmApply = () => {
-    if (!previewSuggestion) return;
-    onApplyBootstrapSuggestion?.(previewSuggestion);
-    setPreviewSuggestion(null);
+    if (!previewState) return;
+    if (previewState.targetProfileId !== undefined) {
+      onApplyBootstrapSuggestion?.(
+        previewState.suggestion,
+        previewState.targetProfileId,
+      );
+    } else {
+      onApplyBootstrapSuggestion?.(previewState.suggestion);
+    }
+    setPreviewState(null);
     messageApi.success("已应用 AI 生成的求职方案");
   };
 
@@ -198,11 +218,12 @@ export function ResumeConfigSection({
         open={previewSuggestion !== null}
         centered
         width={620}
+        destroyOnHidden
         mask={{ closable: true }}
         okText="应用到当前方案"
         cancelText="取消"
         onOk={handleConfirmApply}
-        onCancel={() => setPreviewSuggestion(null)}
+        onCancel={() => setPreviewState(null)}
       >
         {previewSuggestion && (
           <Space orientation="vertical" size={14} className="w-full">

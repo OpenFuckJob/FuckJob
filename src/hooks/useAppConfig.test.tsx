@@ -219,4 +219,102 @@ describe("useAppConfig", () => {
     // 已保存快照也必须换成落盘的那份，否则界面立刻显示为「未保存」
     expect(result.current.dirty).toBe(false);
   });
+
+  it("serializes overlapping functional saves so concurrent updates never clobber each other", async () => {
+    vi.mocked(api.loadAppConfig).mockResolvedValue(config);
+    let resolveFirst!: (value: AppRuntimeConfig) => void;
+    let resolveSecond!: (value: AppRuntimeConfig) => void;
+    const savedPayloads: AppRuntimeConfig[] = [];
+
+    vi.mocked(api.saveAppConfig)
+      .mockImplementationOnce((payload) => {
+        savedPayloads.push(payload);
+        return new Promise<AppRuntimeConfig>((resolve) => {
+          resolveFirst = resolve;
+        });
+      })
+      .mockImplementationOnce((payload) => {
+        savedPayloads.push(payload);
+        return new Promise<AppRuntimeConfig>((resolve) => {
+          resolveSecond = resolve;
+        });
+      });
+
+    const { result } = renderHook(() => useAppConfig());
+    await waitFor(() => expect(result.current.config).not.toBeNull());
+
+    let p1!: Promise<boolean>;
+    let p2!: Promise<boolean>;
+    act(() => {
+      p1 = result.current.save((cur) => ({
+        ...cur,
+        global_company_blacklist: [...(cur.global_company_blacklist ?? []), "外包A"],
+      }));
+      p2 = result.current.save((cur) => ({
+        ...cur,
+        llm_enabled: false,
+      }));
+    });
+
+    // Single-flight queue: second IPC must not start until first resolves
+    expect(api.saveAppConfig).toHaveBeenCalledTimes(1);
+    expect(savedPayloads[0].global_company_blacklist).toContain("外包A");
+    expect(savedPayloads[0].llm_enabled).not.toBe(false);
+
+    await act(async () => {
+      resolveFirst(savedPayloads[0]);
+      await p1;
+    });
+
+    // Second save sees the result of the first save and preserves both changes
+    expect(api.saveAppConfig).toHaveBeenCalledTimes(2);
+    expect(savedPayloads[1].global_company_blacklist).toContain("外包A");
+    expect(savedPayloads[1].llm_enabled).toBe(false);
+
+    await act(async () => {
+      resolveSecond(savedPayloads[1]);
+      await p2;
+    });
+
+    expect(result.current.config?.global_company_blacklist).toContain("外包A");
+    expect(result.current.config?.llm_enabled).toBe(false);
+    expect(result.current.dirty).toBe(false);
+    expect(result.current.status).toBe("saved");
+  });
+
+  it("replays functional save onto concurrent local edits without discarding them", async () => {
+    vi.mocked(api.loadAppConfig).mockResolvedValue(config);
+    let resolveSave!: (value: AppRuntimeConfig) => void;
+    vi.mocked(api.saveAppConfig).mockImplementationOnce(
+      () => new Promise<AppRuntimeConfig>((resolve) => { resolveSave = resolve; }),
+    );
+
+    const { result } = renderHook(() => useAppConfig());
+    await waitFor(() => expect(result.current.config).not.toBeNull());
+
+    let savePromise!: Promise<boolean>;
+    act(() => {
+      savePromise = result.current.save((cur) => ({
+        ...cur,
+        global_company_blacklist: ["建议屏蔽公司"],
+      }));
+      // Local edit happens while functional save is still in flight
+      result.current.updateConfig((cur) => ({
+        ...cur,
+        browser_config: { ...cur.browser_config, max_parallel_tasks: 4 },
+      }));
+    });
+
+    await act(async () => {
+      resolveSave({
+        ...config,
+        global_company_blacklist: ["建议屏蔽公司"],
+      });
+      await savePromise;
+    });
+
+    expect(result.current.config?.browser_config.max_parallel_tasks).toBe(4);
+    expect(result.current.config?.global_company_blacklist).toEqual(["建议屏蔽公司"]);
+    expect(result.current.dirty).toBe(true);
+  });
 });

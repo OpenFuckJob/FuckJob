@@ -1,4 +1,4 @@
-import { createContext, useContext, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { Alert, Button, Checkbox, Input, InputNumber, Select, Space, Typography } from "antd";
 import {
   BellOutlined,
@@ -12,22 +12,17 @@ import { invoke } from "@tauri-apps/api/core";
 import { commandErrorMessage, type CommandResult } from "@/types/command";
 import type { NotificationConfig, NotificationProvider } from "@/types/app-config";
 import { SettingGroup, SettingToggle } from "@/components/SettingField";
+import {
+  DesktopRuntimePrefsContext,
+  useDesktopRuntimePrefs,
+  type DesktopRuntimePrefsValue,
+} from "@/context/desktopRuntimePrefs";
 
-export interface DesktopRuntimePrefsValue {
-  desktopNotificationsEnabled: boolean;
-  closeToTray: boolean;
-  updateDesktopPrefs: (next: {
-    desktop_notifications_enabled?: boolean;
-    close_to_tray?: boolean;
-  }) => void;
-}
-
-export const DesktopRuntimePrefsContext =
-  createContext<DesktopRuntimePrefsValue | null>(null);
-
-export function useDesktopRuntimePrefs(): DesktopRuntimePrefsValue | null {
-  return useContext(DesktopRuntimePrefsContext);
-}
+export {
+  DesktopRuntimePrefsContext,
+  useDesktopRuntimePrefs,
+  type DesktopRuntimePrefsValue,
+};
 
 const { Text } = Typography;
 

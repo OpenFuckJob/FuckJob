@@ -499,4 +499,97 @@ describe("ChatThreadModal", () => {
     }
     expect(commands).not.toContain("start_job_task");
   });
+
+  it("silently refreshes messages when latest_message_at changes and drops stale stage-cue writes after switching jobs", async () => {
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: writeTextMock },
+      configurable: true,
+    });
+
+    const jobA: JobListItem = {
+      ...job,
+      id: "boss:chat-a",
+      communication_status: "replied",
+      effective_stage: "replied",
+      pipeline_stage: "replied",
+      latest_message_at: 1_700_000_000_000,
+      unread_count: 0,
+    };
+    const jobB: JobListItem = {
+      ...job,
+      id: "boss:chat-b",
+      title: "另一岗位",
+      communication_status: "replied",
+      effective_stage: "replied",
+      pipeline_stage: "replied",
+      latest_message_at: 1_700_000_000_000,
+      unread_count: 0,
+    };
+    setupBackend({
+      jobs: [jobA, jobB],
+      chatsByJob: {
+        "boss:chat-a": [
+          {
+            ...message("1", true, "初始消息内容", 1_700_000_000_000),
+            job_id: "boss:chat-a",
+          },
+        ],
+      },
+    });
+
+    const onJobUpdated = vi.fn();
+    const { rerender } = render(
+      <ChatThreadPanel job={jobA} inline onJobUpdated={onJobUpdated} />,
+    );
+    expect(await screen.findByText("初始消息内容")).toBeInTheDocument();
+
+    // Backend receives a new message; parent job prop gets updated latest_message_at / unread_count
+    backend.state.chatsByJob["boss:chat-a"] = [
+      ...backend.state.chatsByJob["boss:chat-a"],
+      {
+        ...message("2", true, "刚收到的新消息", 1_700_000_060_000),
+        job_id: "boss:chat-a",
+      },
+    ];
+    rerender(
+      <ChatThreadPanel
+        job={{ ...jobA, latest_message_at: 1_700_000_060_000, unread_count: 1 }}
+        inline
+        onJobUpdated={onJobUpdated}
+      />,
+    );
+    expect(await screen.findByText("刚收到的新消息")).toBeInTheDocument();
+    expect(screen.getByText("初始消息内容")).toBeInTheDocument();
+
+    // Generate confirm_interview cue, copy, then start stage update and switch to jobB before it resolves
+    fireEvent.click(screen.getByRole("button", { name: "确认面试" }));
+    await waitFor(() => expect(screen.getByText("本地模板")).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: /复制话术/ }));
+    const stageBtn = await screen.findByRole("button", { name: "标记为已约面" });
+
+    let resolveCrm!: (value: unknown) => void;
+    const prevImpl = vi.mocked(invoke).getMockImplementation()!;
+    vi.mocked(invoke).mockImplementation((cmd, args) => {
+      if (cmd === "job_update_crm") {
+        return new Promise((resolve) => {
+          resolveCrm = resolve;
+        });
+      }
+      return prevImpl(cmd, args);
+    });
+
+    fireEvent.click(stageBtn);
+    rerender(<ChatThreadPanel job={jobB} inline onJobUpdated={onJobUpdated} />);
+
+    resolveCrm({
+      success: true,
+      data: { ...jobA, pipeline_stage: "interview_scheduled" },
+      error: null,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Stale response for jobA must not trigger onJobUpdated after switching to jobB
+    expect(onJobUpdated).not.toHaveBeenCalled();
+  });
 });

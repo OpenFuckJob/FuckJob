@@ -98,6 +98,7 @@ import { useCityLabels } from "../../lib/city-catalog";
 import { isSilentFollowUpCandidate } from "../../lib/follow-up";
 import { findNextUpcomingInterview } from "../../lib/ics";
 import { describeSafetySummary } from "../../lib/safety-presets";
+import { ErrorBoundary } from "../../components/ErrorBoundary";
 import WorkspaceLogPanel, {
   filterLogLines,
   filterTaskLogContent,
@@ -611,6 +612,34 @@ export function formatNextInterviewHint(
   return `下一场 · ${dayLabel} ${hh}:${min}${roundSuffix}`;
 }
 
+function areTodayGreetCountsEqual(
+  prev: TodayGreetCounts,
+  next: TodayGreetCounts,
+): boolean {
+  return (
+    prev.boss === next.boss &&
+    prev.liepin === next.liepin &&
+    prev.job51 === next.job51
+  );
+}
+
+function areLlmUsageSummariesEqual(
+  prev: LlmUsageSummary | null,
+  next: LlmUsageSummary,
+): boolean {
+  if (!prev) return false;
+  return (
+    prev.days === next.days &&
+    prev.total_calls === next.total_calls &&
+    prev.total_tokens === next.total_tokens &&
+    prev.total_cost_cny === next.total_cost_cny &&
+    prev.today_tokens === next.today_tokens &&
+    prev.today_cost_cny === next.today_cost_cny &&
+    prev.daily_budget_cny === next.daily_budget_cny &&
+    prev.budget_exceeded === next.budget_exceeded
+  );
+}
+
 /* ────────── Component ────────── */
 
 export interface WorkspacePageProps {
@@ -795,7 +824,10 @@ const WorkspacePage = ({
         setLocalJobs(jobsResult.data);
       }
       if (countsResult?.success && countsResult.data) {
-        setTodayCounts(countsResult.data);
+        const nextCounts = countsResult.data;
+        setTodayCounts((prev) =>
+          areTodayGreetCountsEqual(prev, nextCounts) ? prev : nextCounts,
+        );
       }
       if (syncResult?.success && syncResult.data) {
         setLocalSyncMetaList(syncResult.data);
@@ -805,7 +837,10 @@ const WorkspacePage = ({
         usageResult.data &&
         typeof usageResult.data.today_cost_cny === "number"
       ) {
-        setLlmUsage(usageResult.data);
+        const nextUsage = usageResult.data;
+        setLlmUsage((prev) =>
+          areLlmUsageSummariesEqual(prev, nextUsage) ? prev : nextUsage,
+        );
       }
     } catch {
       // ignore
@@ -933,25 +968,61 @@ const WorkspacePage = ({
     if (usesExternalTasks && usesExternalSyncMeta) return;
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const clearTimer = () => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+    };
     if (usesExternalTasks) {
       const pollSync = async () => {
+        if (disposed || document.hidden) return;
         await refreshSyncStatus();
-        if (!disposed) timer = setTimeout(() => void pollSync(), 4000);
+        if (!disposed && !document.hidden) {
+          timer = setTimeout(() => void pollSync(), 4000);
+        }
       };
-      timer = setTimeout(() => void pollSync(), 4000);
+      const handleVisibility = () => {
+        if (document.hidden) {
+          clearTimer();
+        } else {
+          clearTimer();
+          void pollSync();
+        }
+      };
+      if (!document.hidden) {
+        timer = setTimeout(() => void pollSync(), 4000);
+      }
+      document.addEventListener("visibilitychange", handleVisibility);
       return () => {
         disposed = true;
-        if (timer) clearTimeout(timer);
+        clearTimer();
+        document.removeEventListener("visibilitychange", handleVisibility);
       };
     }
     const poll = async () => {
+      if (disposed || document.hidden) return;
       await refreshTaskStatus();
-      if (!disposed) timer = setTimeout(() => void poll(), 2000);
+      if (!disposed && !document.hidden) {
+        timer = setTimeout(() => void poll(), 2000);
+      }
     };
-    void poll();
+    const handleVisibility = () => {
+      if (document.hidden) {
+        clearTimer();
+      } else {
+        clearTimer();
+        void poll();
+      }
+    };
+    if (!document.hidden) {
+      void poll();
+    }
+    document.addEventListener("visibilitychange", handleVisibility);
     return () => {
       disposed = true;
-      if (timer) clearTimeout(timer);
+      clearTimer();
+      document.removeEventListener("visibilitychange", handleVisibility);
     };
   }, [refreshSyncStatus, refreshTaskStatus, usesExternalSyncMeta, usesExternalTasks]);
 
@@ -2532,6 +2603,7 @@ const WorkspacePage = ({
         size={740}
         open={paramsDrawerOpen}
         onClose={closeParamsDrawer}
+        destroyOnHidden
         zIndex={1100}
         extra={
           <Space>
@@ -2556,57 +2628,66 @@ const WorkspacePage = ({
           description="如需永久修改默认防封档位或每日上限，请前往「求职设置」。"
         />
         {paramsDrawerMounted && (
-          <Suspense fallback={null}>
-            <LazyPeriodicDeliverySection
-              variant="plain"
-              config={periodicDraft}
-              onChange={(next) => setPeriodicDraft((current) => ({ ...current, ...next }))}
-            />
-          </Suspense>
+          <ErrorBoundary variant="section" resetKey={paramsDrawerOpen ? "open" : "closed"}>
+            <Suspense fallback={null}>
+              <LazyPeriodicDeliverySection
+                variant="plain"
+                config={periodicDraft}
+                onChange={(next) => setPeriodicDraft((current) => ({ ...current, ...next }))}
+              />
+            </Suspense>
+          </ErrorBoundary>
         )}
       </Drawer>
 
       {!usesExternalReview && reviewDrawerOpen && (
-        <Suspense fallback={null}>
-          <LazyManualReviewDrawer
-            open={reviewDrawerOpen}
-            onClose={() => setReviewDrawerOpen(false)}
-            records={manualReview.records}
-            loading={manualReview.loading}
-            onResolve={(record) => void manualReview.resolve(record)}
-            onClear={() => void manualReview.clear()}
-            onRefresh={() => void manualReview.refresh()}
-            onOpenConversation={
-              onOpenConversation
-                ? (jobId) => {
-                    setReviewDrawerOpen(false);
-                    onOpenConversation(jobId);
-                  }
-                : undefined
-            }
-          />
-        </Suspense>
+        <ErrorBoundary variant="section" resetKey="review-drawer">
+          <Suspense fallback={null}>
+            <LazyManualReviewDrawer
+              open={reviewDrawerOpen}
+              onClose={() => setReviewDrawerOpen(false)}
+              records={manualReview.records}
+              loading={manualReview.loading}
+              onResolve={(record) => void manualReview.resolve(record)}
+              onClear={() => void manualReview.clear()}
+              onRefresh={() => void manualReview.refresh()}
+              onOpenConversation={
+                onOpenConversation
+                  ? (jobId) => {
+                      setReviewDrawerOpen(false);
+                      onOpenConversation(jobId);
+                    }
+                  : undefined
+              }
+            />
+          </Suspense>
+        </ErrorBoundary>
       )}
       {auditDrawerMounted && (
-        <Suspense fallback={null}>
-          <LazyDecisionAuditDrawer
-            open={auditDrawerOpen}
-            onClose={() => setAuditDrawerOpen(false)}
-            initialPlatform={auditInitialPlatform}
-            initialCategory={auditInitialCategory}
-            onBlacklistCompany={onBlacklistCompany}
-            onAddExcludeKeyword={onAddExcludeKeyword}
-            onAdjustRule={onOpenConfig ? handleAdjustAuditRule : undefined}
-          />
-        </Suspense>
+        <ErrorBoundary variant="section" resetKey={auditDrawerOpen ? "audit-open" : "audit-closed"}>
+          <Suspense fallback={null}>
+            <LazyDecisionAuditDrawer
+              open={auditDrawerOpen}
+              onClose={() => setAuditDrawerOpen(false)}
+              initialPlatform={auditInitialPlatform}
+              initialCategory={auditInitialCategory}
+              globalCompanyBlacklist={config.global_company_blacklist}
+              onBlacklistCompany={onBlacklistCompany}
+              onAddExcludeKeyword={onAddExcludeKeyword}
+              onAdjustRule={onOpenConfig ? handleAdjustAuditRule : undefined}
+            />
+          </Suspense>
+        </ErrorBoundary>
       )}
       {historyDrawerMounted && (
-        <Suspense fallback={null}>
-          <LazyTaskHistoryDrawer
-            open={historyDrawerOpen}
-            onClose={() => setHistoryDrawerOpen(false)}
-          />
-        </Suspense>
+        <ErrorBoundary variant="section" resetKey={historyDrawerOpen ? "history-open" : "history-closed"}>
+          <Suspense fallback={null}>
+            <LazyTaskHistoryDrawer
+              open={historyDrawerOpen}
+              onClose={() => setHistoryDrawerOpen(false)}
+            />
+          </Suspense>
+        </ErrorBoundary>
       )}
     </div>
   );

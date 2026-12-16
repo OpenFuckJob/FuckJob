@@ -622,4 +622,89 @@ describe("JobFilterConfigSection & Multi-Profile Filter Lifecycle", () => {
     fireEvent.change(job51ResumeInput, { target: { value: "Rust主简历" } });
     expect(onResumeChange).toHaveBeenCalledWith({ job51_resume_name: "Rust主简历" });
   });
+
+  it("locks targetProfileId on async keyword extraction so switching profiles mid-flight never writes to the wrong profile", async () => {
+    const backend = setupBackend();
+    const cfg = createDefaultAppConfig();
+    const p1 = cfg.job_profiles![0];
+    const p2: JobProfile = {
+      ...structuredClone(p1),
+      id: "profile-b",
+      name: "方案 B",
+    };
+    cfg.job_profiles = [p1, p2];
+
+    let resolveExtract!: (value: {
+      success: boolean;
+      data: unknown;
+      error: null;
+    }) => void;
+    backend.setCommandOverride("parse_job_keyword_filters", () => {
+      return new Promise((resolve) => {
+        resolveExtract = (value) => resolve(value);
+      });
+    });
+
+    const updateProfileById = vi.fn();
+    const updateJobFilter = vi.fn();
+    const commonProps = {
+      config: cfg,
+      llmActive: true,
+      llmConfigured: true,
+      onOpenLlmConfig: vi.fn(),
+      onGoRuntime: vi.fn(),
+      onNotify: vi.fn(),
+      updateProfileById,
+      updateJobFilter,
+      updateGlobalCompanyBlacklist: vi.fn(),
+      importRulePack: vi.fn(() => ({ ok: true, message: "" })),
+      updatePlatformFilter: vi.fn(),
+      updateRule: vi.fn(),
+      addRule: vi.fn(),
+      addRules: vi.fn(),
+      removeRule: vi.fn(),
+    };
+
+    const { rerender } = render(
+      <Form>
+        <JobFilterConfigSection {...commonProps} activeProfileId={p1.id} />
+      </Form>,
+    );
+
+    const promptInput = screen.getByPlaceholderText(
+      "例如：岗位要 Java、Golang、数据分析，公司排除外包和保险公司",
+    );
+    fireEvent.change(promptInput, { target: { value: "只要 Rust 后端，排除外包" } });
+    fireEvent.click(screen.getByRole("button", { name: /提\s*取/ }));
+
+    await waitFor(() =>
+      expect(backend.commandCalls("parse_job_keyword_filters")).toHaveLength(1),
+    );
+
+    // User switches activeProfileId to profile-b before LLM responds
+    rerender(
+      <Form>
+        <JobFilterConfigSection {...commonProps} activeProfileId="profile-b" />
+      </Form>,
+    );
+
+    resolveExtract({
+      success: true,
+      data: {
+        keywords: ["Rust"],
+        exclude_keywords: ["外包"],
+        company_keywords: [],
+        company_exclude_keywords: [],
+      },
+      error: null,
+    });
+
+    await waitFor(() => expect(updateProfileById).toHaveBeenCalledTimes(1));
+    // Must write to p1.id (the profile where extraction started), NOT "profile-b"
+    expect(updateProfileById.mock.calls[0]?.[0]).toBe(p1.id);
+    const mutatedProfile = updateProfileById.mock.calls[0]?.[1](p1) as JobProfile;
+    expect(mutatedProfile.job_filter_config.keywords).toContain("Rust");
+    expect(mutatedProfile.job_filter_config.exclude_keywords).toContain("外包");
+    expect(updateJobFilter).not.toHaveBeenCalled();
+  });
 });

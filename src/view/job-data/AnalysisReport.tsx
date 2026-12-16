@@ -37,6 +37,9 @@ import type { JobDetail } from "../../types/job-detail";
 import { AiFeatureGate } from "@/components/AiFeatureGate";
 import { copyTextToClipboard } from "@/lib/clipboard";
 import { exportTextFile } from "@/lib/export-file";
+import type { AnalysisReportTab } from "./job-helpers";
+
+export type { AnalysisReportTab };
 
 const scoreColor = (s: number): string => {
   if (s >= 80) return "#52c41a";
@@ -199,8 +202,6 @@ export function formatAnalysisMarkdown(
 
   return lines.join("\n").trim();
 }
-
-export type AnalysisReportTab = "overview" | "skills" | "questions" | "prep";
 
 interface AnalysisReportProps {
   job: JobDetail;
