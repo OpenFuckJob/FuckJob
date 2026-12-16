@@ -133,6 +133,9 @@ export interface FakeDataBundleSnapshot {
   chatsByJob: Record<string, ChatMessageRecord[]>;
   decisionAudits: DecisionAuditRecord[];
   llmUsage: LlmUsageSummary;
+  manualReviews?: ManualReviewRecord[];
+  processedJobIds?: string[];
+  taskHistory?: TaskRunRecord[];
   config?: AppRuntimeConfig;
 }
 
@@ -1825,7 +1828,7 @@ export class FakeTauriBackend {
         const includeConfig = Boolean(args.includeConfig);
         if (!filePath.trim()) return err("导出路径不能为空", "validation");
         const manifest: ExportManifest = {
-          version: "1",
+          version: "1.0",
           app_version: this.state.appVersion,
           exported_at: nowIsoLocal(),
           stats: {
@@ -1837,6 +1840,13 @@ export class FakeTauriBackend {
             interview_analyses_count: Object.keys(this.state.analyses).length,
             user_resumes_count: this.state.config.resume_config.resume_content ? 1 : 0,
             job_profile_snapshots_count: this.state.config.job_profiles?.length ?? 1,
+            manual_reviews_count: this.state.manualReviews.length,
+            auto_reply_logs_count: 0,
+            processed_job_ids_count: this.state.processedJobIds.length,
+            company_history_count: 0,
+            llm_usage_records_count: this.state.llmUsage.total_calls,
+            decision_audit_records_count: this.state.decisionAudits.length,
+            task_history_records_count: this.state.taskHistory.length,
           },
           includes_config: includeConfig,
         };
@@ -1847,6 +1857,9 @@ export class FakeTauriBackend {
           chatsByJob: clone(this.state.chatsByJob),
           decisionAudits: clone(this.state.decisionAudits),
           llmUsage: clone(this.state.llmUsage),
+          manualReviews: clone(this.state.manualReviews),
+          processedJobIds: clone(this.state.processedJobIds),
+          taskHistory: clone(this.state.taskHistory),
           config: includeConfig ? clone(this.state.config) : undefined,
         };
         this.state.writtenFiles[filePath] = JSON.stringify(manifest);
@@ -1876,6 +1889,11 @@ export class FakeTauriBackend {
         let chat_messages_added = 0;
         let interview_analyses_added = 0;
         let interview_analyses_updated = 0;
+        let manual_reviews_added = 0;
+        let manual_reviews_updated = 0;
+        let processed_job_ids_added = 0;
+        let decision_audit_records_added = 0;
+        let task_history_records_added = 0;
 
         if (strategy === "overwrite") {
           this.state.jobs = clone(bundle.jobs);
@@ -1883,6 +1901,27 @@ export class FakeTauriBackend {
           this.state.chatsByJob = clone(bundle.chatsByJob);
           this.state.decisionAudits = clone(bundle.decisionAudits);
           this.state.llmUsage = clone(bundle.llmUsage);
+          if (bundle.manualReviews) {
+            this.state.manualReviews = clone(bundle.manualReviews);
+            manual_reviews_added = bundle.manualReviews.length;
+          } else {
+            manual_reviews_added = bundle.manifest.stats.manual_reviews_count ?? 0;
+          }
+          if (bundle.processedJobIds) {
+            this.state.processedJobIds = clone(bundle.processedJobIds);
+            processed_job_ids_added = bundle.processedJobIds.length;
+          } else {
+            processed_job_ids_added = bundle.manifest.stats.processed_job_ids_count ?? 0;
+          }
+          if (bundle.taskHistory) {
+            this.state.taskHistory = clone(bundle.taskHistory);
+            task_history_records_added = bundle.taskHistory.length;
+          } else {
+            task_history_records_added = bundle.manifest.stats.task_history_records_count ?? 0;
+          }
+          decision_audit_records_added =
+            bundle.decisionAudits.length ||
+            (bundle.manifest.stats.decision_audit_records_count ?? 0);
           job_details_added = bundle.jobs.length;
           interview_analyses_added = Object.keys(bundle.analyses).length;
           chat_messages_added = Object.values(bundle.chatsByJob).reduce(
@@ -1916,6 +1955,57 @@ export class FakeTauriBackend {
             this.state.chatsByJob[jobId] = [...current, ...clone(added)];
             chat_messages_added += added.length;
           }
+          if (bundle.manualReviews) {
+            for (const incomingReview of bundle.manualReviews) {
+              const idx = this.state.manualReviews.findIndex((r) => r.id === incomingReview.id);
+              if (idx === -1) {
+                this.state.manualReviews.push(clone(incomingReview));
+                manual_reviews_added += 1;
+              } else {
+                this.state.manualReviews[idx] = clone(incomingReview);
+                manual_reviews_updated += 1;
+              }
+            }
+          } else {
+            manual_reviews_added = bundle.manifest.stats.manual_reviews_count ?? 0;
+          }
+          if (bundle.processedJobIds) {
+            const seenProcessed = new Set(this.state.processedJobIds);
+            for (const id of bundle.processedJobIds) {
+              if (!seenProcessed.has(id)) {
+                this.state.processedJobIds.push(id);
+                seenProcessed.add(id);
+                processed_job_ids_added += 1;
+              }
+            }
+          } else {
+            processed_job_ids_added = bundle.manifest.stats.processed_job_ids_count ?? 0;
+          }
+          if (bundle.decisionAudits.length > 0) {
+            const seenAudits = new Set(this.state.decisionAudits.map((a) => a.id));
+            for (const audit of bundle.decisionAudits) {
+              if (!seenAudits.has(audit.id)) {
+                this.state.decisionAudits.push(clone(audit));
+                seenAudits.add(audit.id);
+                decision_audit_records_added += 1;
+              }
+            }
+          } else {
+            decision_audit_records_added =
+              bundle.manifest.stats.decision_audit_records_count ?? 0;
+          }
+          if (bundle.taskHistory) {
+            const seenTasks = new Set(this.state.taskHistory.map((t) => t.id));
+            for (const item of bundle.taskHistory) {
+              if (!seenTasks.has(item.id)) {
+                this.state.taskHistory.push(clone(item));
+                seenTasks.add(item.id);
+                task_history_records_added += 1;
+              }
+            }
+          } else {
+            task_history_records_added = bundle.manifest.stats.task_history_records_count ?? 0;
+          }
         }
 
         const config_imported = Boolean(importConfig && bundle.config);
@@ -1934,6 +2024,16 @@ export class FakeTauriBackend {
           config_imported,
           job_profile_snapshots_added: bundle.manifest.stats.job_profile_snapshots_count ?? 0,
           job_profile_snapshots_updated: 0,
+          manual_reviews_added,
+          manual_reviews_updated,
+          auto_reply_logs_added: bundle.manifest.stats.auto_reply_logs_count ?? 0,
+          processed_job_ids_added,
+          company_history_added: bundle.manifest.stats.company_history_count ?? 0,
+          company_history_updated: 0,
+          llm_usage_records_added: bundle.manifest.stats.llm_usage_records_count ?? 0,
+          llm_usage_records_updated: 0,
+          decision_audit_records_added,
+          task_history_records_added,
         } satisfies ImportResultStats);
       }
 

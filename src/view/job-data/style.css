@@ -418,7 +418,17 @@
 }
 
 .job-card-open-btn:focus-visible {
-  outline: none;
+  outline: 2px solid var(--of-accent, #4f46e5);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+.job-quick-pill:focus-visible,
+.kanban-collapsed-btn:focus-visible,
+.job-card-stage-pill:focus-visible,
+.job-card-followup-btn:focus-visible {
+  outline: 2px solid var(--of-accent, #4f46e5);
+  outline-offset: 2px;
 }
 
 .job-card-stage-pill {
@@ -2471,4 +2481,23 @@
   gap: 6px;
   flex-wrap: wrap;
   padding-top: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .of-spin {
+    animation: none;
+  }
+
+  .job-card,
+  .job-card-actions,
+  .job-quick-pill,
+  .job-card-stage-pill,
+  .job-card-followup-btn,
+  .kanban-lane {
+    transition: none;
+  }
+
+  .job-card:hover {
+    transform: none;
+  }
 }

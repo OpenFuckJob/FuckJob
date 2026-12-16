@@ -2286,8 +2286,6 @@ const WorkspacePage = ({
                 return (
                   <div
                     key={task.task_id}
-                    role="button"
-                    tabIndex={0}
                     className={`ws-queue-item${selected ? " is-selected" : ""}${
                       isPausedAuth ? " is-paused-auth" : ""
                     }`}
@@ -2295,17 +2293,23 @@ const WorkspacePage = ({
                       setSelectedTaskId(task.task_id);
                       setLogCollapsed(false);
                     }}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter" || event.key === " ") {
-                        setSelectedTaskId(task.task_id);
-                        setLogCollapsed(false);
-                      }
-                    }}
                     style={{
                       borderColor: selected ? PLATFORM_META[task.platform].accent : undefined,
                     }}
                   >
-                    <div style={{ minWidth: 0 }}>
+                    <div
+                      role="button"
+                      tabIndex={0}
+                      aria-pressed={selected}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter" || event.key === " ") {
+                          event.preventDefault();
+                          setSelectedTaskId(task.task_id);
+                          setLogCollapsed(false);
+                        }
+                      }}
+                      style={{ minWidth: 0 }}
+                    >
                       <Space size={7}>
                         <PlatformBadgeIcon platform={task.platform} size={17} />
                         <Typography.Text strong>{getFlowModeLabel(task.mode)}</Typography.Text>

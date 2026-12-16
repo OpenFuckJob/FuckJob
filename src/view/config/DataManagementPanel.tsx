@@ -22,12 +22,83 @@ import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { commandErrorMessage, type CommandResult } from "@/types/command";
 import type {
+  BackupStats,
   ExportManifest,
   ImportResultStats,
   ImportStrategy,
 } from "@/types/data-management";
 
 const { Title, Text } = Typography;
+
+const EXTRA_BACKUP_STAT_ITEMS: ReadonlyArray<{
+  key: keyof BackupStats;
+  label: string;
+}> = [
+  { key: "manual_reviews_count", label: "待人工处理" },
+  { key: "auto_reply_logs_count", label: "自动回复记录" },
+  { key: "processed_job_ids_count", label: "已处理岗位" },
+  { key: "company_history_count", label: "公司冷却记录" },
+  { key: "llm_usage_records_count", label: "模型用量记录" },
+  { key: "decision_audit_records_count", label: "决策审计" },
+  { key: "task_history_records_count", label: "任务历史" },
+];
+
+function buildImportExtraSummary(stats: ImportResultStats): string[] {
+  const items: string[] = [];
+  const analysesTotal =
+    stats.interview_analyses_added + stats.interview_analyses_updated;
+  if (analysesTotal > 0) items.push(`岗位分析 ${analysesTotal} 条`);
+  if (stats.user_resumes_added > 0) {
+    items.push(`历史简历 ${stats.user_resumes_added} 个`);
+  }
+  const snapshotsTotal =
+    (stats.job_profile_snapshots_added ?? 0) +
+    (stats.job_profile_snapshots_updated ?? 0);
+  if (snapshotsTotal > 0) items.push(`求职方案快照 ${snapshotsTotal} 个`);
+  const manualReviewsTotal =
+    (stats.manual_reviews_added ?? 0) + (stats.manual_reviews_updated ?? 0);
+  if (manualReviewsTotal > 0) items.push(`待人工处理 ${manualReviewsTotal} 条`);
+  if ((stats.auto_reply_logs_added ?? 0) > 0) {
+    items.push(`自动回复记录 ${stats.auto_reply_logs_added} 条`);
+  }
+  if ((stats.processed_job_ids_added ?? 0) > 0) {
+    items.push(`已处理岗位 ${stats.processed_job_ids_added} 条`);
+  }
+  const companyHistoryTotal =
+    (stats.company_history_added ?? 0) + (stats.company_history_updated ?? 0);
+  if (companyHistoryTotal > 0) {
+    items.push(`公司冷却记录 ${companyHistoryTotal} 条`);
+  }
+  const llmUsageTotal =
+    (stats.llm_usage_records_added ?? 0) +
+    (stats.llm_usage_records_updated ?? 0);
+  if (llmUsageTotal > 0) items.push(`模型用量记录 ${llmUsageTotal} 条`);
+  if ((stats.decision_audit_records_added ?? 0) > 0) {
+    items.push(`决策审计 ${stats.decision_audit_records_added} 条`);
+  }
+  if ((stats.task_history_records_added ?? 0) > 0) {
+    items.push(`任务历史 ${stats.task_history_records_added} 条`);
+  }
+  return items;
+}
+
+function formatImportResultSummary(
+  stats: ImportResultStats,
+  strategy: ImportStrategy,
+): string {
+  const baseItems =
+    strategy === "merge"
+      ? [
+          `新增岗位 ${stats.job_details_added} 条`,
+          `更新岗位 ${stats.job_details_updated} 条`,
+          `新增聊天记录 ${stats.chat_messages_added} 条`,
+        ]
+      : [
+          `已恢复岗位 ${stats.job_details_added} 条`,
+          `聊天记录 ${stats.chat_messages_added} 条`,
+        ];
+  return [...baseItems, ...buildImportExtraSummary(stats)].join(" · ");
+}
 
 export function DataManagementPanel({
   onConfigImported,
@@ -47,6 +118,9 @@ export function DataManagementPanel({
   const [importStrategy, setImportStrategy] = useState<ImportStrategy>("merge");
   const [importConfig, setImportConfig] = useState(false);
   const [modalVisible, setModalVisible] = useState(false);
+  const [lastImportSummary, setLastImportSummary] = useState<string | null>(
+    null
+  );
   const [messageApi, messageContextHolder] = antdMessage.useMessage();
 
   const handleExport = async () => {
@@ -157,12 +231,9 @@ export function DataManagementPanel({
       if (stats.config_imported) {
         await onConfigImported?.();
       }
-      const detailMsg =
-        importStrategy === "merge"
-          ? `新增岗位 ${stats.job_details_added} 条，更新岗位 ${stats.job_details_updated} 条，新增聊天记录 ${stats.chat_messages_added} 条。`
-          : `已恢复岗位 ${stats.job_details_added} 条，聊天记录 ${stats.chat_messages_added} 条。`;
-
-      messageApi.success(`数据导入恢复成功！${detailMsg}`);
+      const summaryText = formatImportResultSummary(stats, importStrategy);
+      setLastImportSummary(summaryText);
+      messageApi.success(`数据导入恢复成功 · ${summaryText}`);
       setModalVisible(false);
       setPreviewManifest(null);
     } catch (err: unknown) {
@@ -218,6 +289,15 @@ export function DataManagementPanel({
             >
               选择备份文件
             </Button>
+            {lastImportSummary && (
+              <Alert
+                style={{ marginTop: 12 }}
+                type="success"
+                showIcon
+                title="最近导入结果"
+                description={lastImportSummary}
+              />
+            )}
           </div>
         </Space>
       </Card>
@@ -264,6 +344,15 @@ export function DataManagementPanel({
               <Descriptions.Item label="求职方案快照">
                 {previewManifest.stats.job_profile_snapshots_count ?? 0} 个
               </Descriptions.Item>
+              {EXTRA_BACKUP_STAT_ITEMS.map(({ key, label }) => {
+                const count = previewManifest.stats[key] ?? 0;
+                if (count <= 0) return null;
+                return (
+                  <Descriptions.Item key={key} label={label}>
+                    {count} 条
+                  </Descriptions.Item>
+                );
+              })}
             </Descriptions>
 
             <Divider style={{ margin: "12px 0" }} />
