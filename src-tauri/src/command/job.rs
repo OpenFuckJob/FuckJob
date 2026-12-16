@@ -2848,6 +2848,131 @@ mod communication_status_tests {
         assert!(analyses_store.get_by_id("j-timeout").unwrap().is_none());
     }
 
+    #[tokio::test]
+    async fn batch_analysis_runs_with_bounded_concurrency_dedups_in_flight_emits_progress_and_stops_on_budget() {
+        use crate::dao::model::InterviewJobAnalysis;
+        use crate::dao::store::JsonStore;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Mutex,
+        };
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let jobs_store = JsonStore::<JobDetail>::new(dir.path(), "job_details.json").unwrap();
+        let analyses_store =
+            JsonStore::<InterviewJobAnalysis>::new(dir.path(), "interview_analyses.json").unwrap();
+
+        let ids: Vec<String> = (1..=6).map(|i| format!("batch-conc-{i}")).collect();
+        for id in &ids {
+            jobs_store.insert(job(id)).unwrap();
+        }
+
+        // 1. 受控低并发（上限 3）+ 在途去重 + 实时进度回调
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let progress_events = Mutex::new(Vec::new());
+        let held_guard = crate::auto_analysis::try_acquire_in_flight("batch-conc-2")
+            .expect("提前占用 batch-conc-2 模拟后台 auto_analysis 在途");
+
+        let res = super::run_batch_analysis_with_progress(
+            ids.clone(),
+            true,
+            3,
+            |id| jobs_store.get_by_id(id),
+            |id| analyses_store.get_by_id(id),
+            |candidate| {
+                let active = &active;
+                let peak = &peak;
+                async move {
+                    let now_active = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now_active, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(45)).await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    Ok(InterviewJobAnalysis {
+                        job_id: candidate.id,
+                        analyzed_at: "2026-12-03 10:00:00".into(),
+                        fit_summary: "匹配".into(),
+                        match_score: 85,
+                        strengths: vec![],
+                        risks: vec![],
+                        skill_matrix: vec![],
+                        likely_questions: vec![],
+                        questions_to_ask_interviewer: vec![],
+                        search_summary: String::new(),
+                        search_sources: vec![],
+                        chat_context: String::new(),
+                        raw_response: "{}".into(),
+                        parse_error: None,
+                        prep_pack: None,
+                    })
+                }
+            },
+            |progress| {
+                progress_events.lock().unwrap().push(progress);
+            },
+        )
+        .await;
+        drop(held_guard);
+
+        assert_eq!(res.analyzed, 5);
+        assert_eq!(res.skipped, 1, "在途岗位 batch-conc-2 必须被跳过");
+        assert_eq!(res.failed, 0);
+        assert!(
+            peak.load(Ordering::SeqCst) >= 2 && peak.load(Ordering::SeqCst) <= 3,
+            "并发度应被限制在 [2, 3]，实际峰值：{}",
+            peak.load(Ordering::SeqCst)
+        );
+        let events = progress_events.into_inner().unwrap();
+        assert_eq!(events.len(), 6);
+        assert_eq!(events.last().unwrap().completed, 6);
+        assert_eq!(events.last().unwrap().total, 6);
+        assert!(!events.last().unwrap().budget_exceeded);
+
+        // 2. 遇每日预算超限错误时立即熔断剩余队列，不再调用后续岗位
+        let invoked = AtomicUsize::new(0);
+        let budget_events = Mutex::new(Vec::new());
+        let budget_ids: Vec<String> = (1..=5).map(|i| format!("batch-budget-{i}")).collect();
+        for id in &budget_ids {
+            jobs_store.insert(job(id)).unwrap();
+        }
+        let budget_res = super::run_batch_analysis_with_progress(
+            budget_ids,
+            true,
+            1,
+            |id| jobs_store.get_by_id(id),
+            |id| analyses_store.get_by_id(id),
+            |_candidate| {
+                let invoked = &invoked;
+                async move {
+                    invoked.fetch_add(1, Ordering::SeqCst);
+                    anyhow::bail!(
+                        "生成分析失败: 今日 AI 费用（¥5.10）已达每日预算上限（¥5.00），已暂停调用大模型"
+                    )
+                }
+            },
+            |progress| {
+                budget_events.lock().unwrap().push(progress);
+            },
+        )
+        .await;
+
+        assert_eq!(
+            invoked.load(Ordering::SeqCst),
+            1,
+            "命中每日预算上限后必须立即熔断剩余队列"
+        );
+        assert_eq!(budget_res.failed, 1);
+        assert_eq!(budget_res.skipped, 4);
+        assert_eq!(budget_res.analyzed, 0);
+        assert!(budget_events
+            .into_inner()
+            .unwrap()
+            .last()
+            .unwrap()
+            .budget_exceeded);
+    }
+
     #[test]
     fn resolve_target_round_and_feedback_handle_jd_only_passed_round_and_missing_job() {
         // T2-CF15-03: JD-only job (0 rounds) -> "一面" & empty prior feedback
@@ -3974,6 +4099,9 @@ pub async fn job_analyze(
     }
 }
 
+const BATCH_ANALYSIS_CONCURRENCY: usize = 3;
+pub const BATCH_ANALYSIS_PROGRESS_EVENT: &str = "job-analyze-batch-progress";
+
 #[derive(Debug, Default, Serialize)]
 pub struct BatchAnalysisResult {
     pub analyzed: usize,
@@ -3983,77 +4111,243 @@ pub struct BatchAnalysisResult {
     pub failures: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct BatchAnalysisProgress {
+    pub completed: usize,
+    pub total: usize,
+    pub analyzed: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub current_job_id: String,
+    pub current_job_title: String,
+    pub budget_exceeded: bool,
+}
+
+fn is_budget_exceeded_error_message(message: &str) -> bool {
+    message.contains("每日预算上限") || message.contains("预算上限")
+}
+
+#[cfg(test)]
 async fn run_batch_analysis_with<L, A, F, Fut>(
     job_ids: Vec<String>,
     skip_analyzed: bool,
-    mut load_job: L,
-    mut load_analysis: A,
-    mut run_analyze: F,
+    load_job: L,
+    load_analysis: A,
+    run_analyze: F,
 ) -> BatchAnalysisResult
 where
-    L: FnMut(&str) -> anyhow::Result<Option<JobDetail>>,
-    A: FnMut(&str) -> anyhow::Result<Option<InterviewJobAnalysis>>,
-    F: FnMut(JobDetail) -> Fut,
+    L: Fn(&str) -> anyhow::Result<Option<JobDetail>>,
+    A: Fn(&str) -> anyhow::Result<Option<InterviewJobAnalysis>>,
+    F: Fn(JobDetail) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<InterviewJobAnalysis>>,
 {
-    let mut result = BatchAnalysisResult::default();
-    for job_id in job_ids {
-        let job = match load_job(&job_id) {
-            Ok(Some(job)) => job,
-            Ok(None) => {
-                result.failed += 1;
-                result.failures.push(format!("{job_id}：岗位不存在"));
-                continue;
+    run_batch_analysis_with_progress(
+        job_ids,
+        skip_analyzed,
+        BATCH_ANALYSIS_CONCURRENCY,
+        load_job,
+        load_analysis,
+        run_analyze,
+        |_| {},
+    )
+    .await
+}
+
+async fn run_batch_analysis_with_progress<L, A, F, Fut, P>(
+    job_ids: Vec<String>,
+    skip_analyzed: bool,
+    concurrency: usize,
+    load_job: L,
+    load_analysis: A,
+    run_analyze: F,
+    on_progress: P,
+) -> BatchAnalysisResult
+where
+    L: Fn(&str) -> anyhow::Result<Option<JobDetail>>,
+    A: Fn(&str) -> anyhow::Result<Option<InterviewJobAnalysis>>,
+    F: Fn(JobDetail) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<InterviewJobAnalysis>>,
+    P: Fn(BatchAnalysisProgress),
+{
+    use futures::stream::{self, StreamExt};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    enum BatchItemOutcome {
+        Analyzed {
+            job_id: String,
+            job_title: String,
+        },
+        Skipped {
+            job_id: String,
+            job_title: String,
+        },
+        Failed {
+            index: usize,
+            job_id: String,
+            job_title: String,
+            reason: String,
+            budget_exceeded: bool,
+        },
+    }
+
+    let total = job_ids.len();
+    if total == 0 {
+        return BatchAnalysisResult::default();
+    }
+
+    let effective_concurrency = concurrency.max(1);
+    let budget_tripped = AtomicBool::new(false);
+    let load_job = &load_job;
+    let load_analysis = &load_analysis;
+    let run_analyze = &run_analyze;
+    let budget_tripped_ref = &budget_tripped;
+
+    let mut stream = stream::iter(job_ids.into_iter().enumerate())
+        .map(|(index, job_id)| async move {
+            if budget_tripped_ref.load(Ordering::SeqCst) {
+                return BatchItemOutcome::Skipped {
+                    job_id,
+                    job_title: String::new(),
+                };
             }
-            Err(error) => {
+            let job = match load_job(&job_id) {
+                Ok(Some(job)) => job,
+                Ok(None) => {
+                    return BatchItemOutcome::Failed {
+                        index,
+                        job_title: String::new(),
+                        reason: format!("{job_id}：岗位不存在"),
+                        job_id,
+                        budget_exceeded: false,
+                    };
+                }
+                Err(error) => {
+                    return BatchItemOutcome::Failed {
+                        index,
+                        job_title: String::new(),
+                        reason: format!("{job_id}：{error}"),
+                        job_id,
+                        budget_exceeded: false,
+                    };
+                }
+            };
+            let job_title = job.title.clone();
+            if skip_analyzed
+                && matches!(
+                    load_analysis(&job_id),
+                    Ok(Some(existing))
+                        if existing.parse_error.is_none()
+                            && !existing.fit_summary.trim().is_empty()
+                )
+            {
+                return BatchItemOutcome::Skipped { job_id, job_title };
+            }
+            // 与后台 auto_analysis 共用进程内在途去重守卫，避免同一岗位并发撞单
+            let Some(_in_flight_guard) = crate::auto_analysis::try_acquire_in_flight(&job.id)
+            else {
+                return BatchItemOutcome::Skipped { job_id, job_title };
+            };
+            if budget_tripped_ref.load(Ordering::SeqCst) {
+                return BatchItemOutcome::Skipped { job_id, job_title };
+            }
+            match run_analyze(job).await {
+                Ok(analysis) if analysis.parse_error.is_none() => {
+                    let _ = crate::logger::info(format!(
+                        "已分析岗位「{}」，匹配度 {} 分",
+                        job_title, analysis.match_score
+                    ));
+                    BatchItemOutcome::Analyzed { job_id, job_title }
+                }
+                Ok(_) => BatchItemOutcome::Failed {
+                    index,
+                    job_id,
+                    reason: format!("{job_title}：模型输出解析不完整"),
+                    job_title,
+                    budget_exceeded: false,
+                },
+                Err(error) => {
+                    let err_text = error.to_string();
+                    let hit_budget = is_budget_exceeded_error_message(&err_text);
+                    if hit_budget {
+                        budget_tripped_ref.store(true, Ordering::SeqCst);
+                    }
+                    BatchItemOutcome::Failed {
+                        index,
+                        job_id,
+                        reason: format!("{job_title}：{err_text}"),
+                        job_title,
+                        budget_exceeded: hit_budget,
+                    }
+                }
+            }
+        })
+        .buffer_unordered(effective_concurrency);
+
+    let mut result = BatchAnalysisResult::default();
+    let mut indexed_failures: Vec<(usize, String)> = Vec::new();
+    let mut completed = 0usize;
+    let mut any_budget_exceeded = false;
+
+    while let Some(outcome) = stream.next().await {
+        completed += 1;
+        let (current_job_id, current_job_title) = match outcome {
+            BatchItemOutcome::Analyzed { job_id, job_title } => {
+                result.analyzed += 1;
+                (job_id, job_title)
+            }
+            BatchItemOutcome::Skipped { job_id, job_title } => {
+                result.skipped += 1;
+                (job_id, job_title)
+            }
+            BatchItemOutcome::Failed {
+                index,
+                job_id,
+                job_title,
+                reason,
+                budget_exceeded,
+            } => {
                 result.failed += 1;
-                result.failures.push(format!("{job_id}：{error}"));
-                continue;
+                indexed_failures.push((index, reason));
+                if budget_exceeded {
+                    any_budget_exceeded = true;
+                }
+                (job_id, job_title)
             }
         };
-        if skip_analyzed
-            && matches!(
-                load_analysis(&job_id),
-                Ok(Some(existing)) if existing.parse_error.is_none() && !existing.fit_summary.trim().is_empty()
-            )
-        {
-            result.skipped += 1;
-            continue;
-        }
-        let job_title = job.title.clone();
-        match run_analyze(job).await {
-            Ok(analysis) if analysis.parse_error.is_none() => {
-                result.analyzed += 1;
-                let _ = crate::logger::info(format!(
-                    "已分析岗位「{}」，匹配度 {} 分",
-                    job_title, analysis.match_score
-                ));
-            }
-            Ok(_) => {
-                result.failed += 1;
-                result
-                    .failures
-                    .push(format!("{job_title}：模型输出解析不完整"));
-            }
-            Err(error) => {
-                result.failed += 1;
-                result.failures.push(format!("{job_title}：{error}"));
-            }
-        }
+
+        on_progress(BatchAnalysisProgress {
+            completed,
+            total,
+            analyzed: result.analyzed,
+            skipped: result.skipped,
+            failed: result.failed,
+            current_job_id,
+            current_job_title,
+            budget_exceeded: any_budget_exceeded || budget_tripped.load(Ordering::SeqCst),
+        });
     }
+
+    indexed_failures.sort_by_key(|(index, _)| *index);
+    result.failures = indexed_failures
+        .into_iter()
+        .map(|(_, reason)| reason)
+        .collect();
     result
 }
 
 /// 批量分析选中的岗位。
 ///
-/// 串行执行：分析是重调用，并发跑既容易触发服务端限流，也会和求职任务抢配额。
+/// 采用受控低并发（上限 3），并与后台自动分析共用进程内在途去重；
+/// 命中每日预算上限时立即熔断剩余队列，并通过 `job-analyze-batch-progress` 实时上报进度。
 #[tauri::command]
 pub async fn job_analyze_batch(
     app_handle: tauri::AppHandle,
     job_ids: Vec<String>,
     skip_analyzed: Option<bool>,
 ) -> CommandResult<BatchAnalysisResult> {
-    let app_config = match config::load_app_config_inner(app_handle) {
+    use tauri::Emitter;
+
+    let app_config = match config::load_app_config_inner(app_handle.clone()) {
         Ok(c) => c,
         Err(e) => return CommandResult::err(format!("加载配置失败: {}", e)),
     };
@@ -4065,14 +4359,19 @@ pub async fn job_analyze_batch(
         });
     }
     let skip_analyzed = skip_analyzed.unwrap_or(true);
-    let result = run_batch_analysis_with(
+    let emitter = app_handle.clone();
+    let result = run_batch_analysis_with_progress(
         job_ids,
         skip_analyzed,
+        BATCH_ANALYSIS_CONCURRENCY,
         |job_id| job_detail_dao::get_by_id(job_id),
         |job_id| analysis_dao::get_by_job_id(job_id),
         |job| {
             let cfg = &app_config;
             async move { analyze_job(&job, cfg).await }
+        },
+        move |progress| {
+            let _ = emitter.emit(BATCH_ANALYSIS_PROGRESS_EVENT, progress);
         },
     )
     .await;

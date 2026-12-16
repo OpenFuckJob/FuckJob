@@ -208,9 +208,15 @@ impl AgentTask for ReplyDecisionTask<'_> {
     }
 
     fn parse(&self, raw: &str) -> Result<Self::Output, String> {
-        let json = output::extract_json(raw).ok_or("输出里没有找到 JSON 对象")?;
-        serde_json::from_str::<ReplyDecision>(json)
-            .map_err(|error| format!("JSON 结构不符合要求：{error}"))
+        output::extract_and_parse_json::<ReplyDecision>(raw)
+    }
+
+    fn temperature(&self) -> Option<f64> {
+        Some(0.4)
+    }
+
+    fn max_tokens(&self) -> Option<u64> {
+        Some(1024)
     }
 
     fn validate(&self, decision: &Self::Output) -> Result<(), String> {
@@ -347,9 +353,15 @@ impl AgentTask for GreetTask<'_> {
     }
 
     fn parse(&self, raw: &str) -> Result<Self::Output, String> {
-        let json = output::extract_json(raw).ok_or("输出里没有找到 JSON 对象")?;
-        serde_json::from_str::<GreetDecision>(json)
-            .map_err(|error| format!("JSON 结构不符合要求：{error}"))
+        output::extract_and_parse_json::<GreetDecision>(raw)
+    }
+
+    fn temperature(&self) -> Option<f64> {
+        Some(0.5)
+    }
+
+    fn max_tokens(&self) -> Option<u64> {
+        Some(768)
     }
 
     fn validate(&self, decision: &Self::Output) -> Result<(), String> {
@@ -472,9 +484,7 @@ impl AgentTask for JobMatchTask<'_> {
     }
 
     fn parse(&self, raw: &str) -> Result<Self::Output, String> {
-        let json = output::extract_json(raw).ok_or("输出里没有找到 JSON 对象")?;
-        let mut result: JobSemanticMatch =
-            serde_json::from_str(json).map_err(|error| format!("JSON 结构不符合要求：{error}"))?;
+        let mut result: JobSemanticMatch = output::extract_and_parse_json(raw)?;
 
         let threshold = self.threshold();
         // 阈值在本地兜底判定，不信任模型自己声明的 matched：
@@ -484,6 +494,14 @@ impl AgentTask for JobMatchTask<'_> {
             result.reason = "AI 未提供判断理由".to_string();
         }
         Ok(result)
+    }
+
+    fn temperature(&self) -> Option<f64> {
+        Some(0.1)
+    }
+
+    fn max_tokens(&self) -> Option<u64> {
+        Some(512)
     }
 }
 
@@ -593,11 +611,16 @@ impl AgentTask for JobAnalysisTask<'_> {
 
     fn parse(&self, raw: &str) -> Result<Self::Output, String> {
         let sanitized = output::sanitize(raw);
-        let json = output::extract_json(&sanitized)
-            .or_else(|| output::extract_json(raw))
-            .ok_or_else(|| "输出里没有找到 JSON 对象".to_string())?;
-        serde_json::from_str::<JobAnalysisOutput>(json)
-            .map_err(|error| format!("JSON 结构不符合要求：{error}"))
+        output::extract_and_parse_json::<JobAnalysisOutput>(&sanitized)
+            .or_else(|_| output::extract_and_parse_json::<JobAnalysisOutput>(raw))
+    }
+
+    fn temperature(&self) -> Option<f64> {
+        Some(0.3)
+    }
+
+    fn max_tokens(&self) -> Option<u64> {
+        Some(4096)
     }
 
     fn validate(&self, output: &Self::Output) -> Result<(), String> {
@@ -717,11 +740,16 @@ impl AgentTask for InterviewPrepTask<'_> {
 
     fn parse(&self, raw: &str) -> Result<Self::Output, String> {
         let sanitized = output::sanitize(raw);
-        let json = output::extract_json(&sanitized)
-            .or_else(|| output::extract_json(raw))
-            .ok_or_else(|| "输出里没有找到 JSON 对象".to_string())?;
-        serde_json::from_str::<InterviewPrepOutput>(json)
-            .map_err(|error| format!("JSON 结构不符合要求：{error}"))
+        output::extract_and_parse_json::<InterviewPrepOutput>(&sanitized)
+            .or_else(|_| output::extract_and_parse_json::<InterviewPrepOutput>(raw))
+    }
+
+    fn temperature(&self) -> Option<f64> {
+        Some(0.4)
+    }
+
+    fn max_tokens(&self) -> Option<u64> {
+        Some(4096)
     }
 
     fn validate(&self, output: &Self::Output) -> Result<(), String> {
@@ -834,6 +862,14 @@ impl AgentTask for FollowupDraftTask<'_> {
             return Err("输出里残留了占位符，请用自然稳妥的表述替换".to_string());
         }
         Ok(())
+    }
+
+    fn temperature(&self) -> Option<f64> {
+        Some(0.5)
+    }
+
+    fn max_tokens(&self) -> Option<u64> {
+        Some(512)
     }
 }
 
@@ -1021,9 +1057,7 @@ impl AgentTask for JobKeywordFilterTask<'_> {
     }
 
     fn parse(&self, raw: &str) -> Result<Self::Output, String> {
-        let json = output::extract_json(raw).ok_or("输出里没有找到 JSON 对象")?;
-        let parsed: ParsedKeywordFilters =
-            serde_json::from_str(json).map_err(|error| format!("JSON 结构不符合要求：{error}"))?;
+        let parsed: ParsedKeywordFilters = output::extract_and_parse_json(raw)?;
 
         Ok(ParsedKeywordFilters {
             keywords: normalize_keywords(parsed.keywords),
@@ -1031,6 +1065,14 @@ impl AgentTask for JobKeywordFilterTask<'_> {
             company_keywords: normalize_keywords(parsed.company_keywords),
             company_exclude_keywords: normalize_keywords(parsed.company_exclude_keywords),
         })
+    }
+
+    fn temperature(&self) -> Option<f64> {
+        Some(0.2)
+    }
+
+    fn max_tokens(&self) -> Option<u64> {
+        Some(512)
     }
 
     fn validate(&self, filters: &Self::Output) -> Result<(), String> {
@@ -1077,8 +1119,15 @@ impl AgentTask for JobFilterRulesTask<'_> {
     }
 
     fn parse(&self, raw: &str) -> Result<Self::Output, String> {
-        let json = output::extract_json_array(raw).ok_or("输出里没有找到 JSON 数组")?;
-        serde_json::from_str(json).map_err(|error| format!("JSON 结构不符合要求：{error}"))
+        output::extract_and_parse_json_array(raw)
+    }
+
+    fn temperature(&self) -> Option<f64> {
+        Some(0.2)
+    }
+
+    fn max_tokens(&self) -> Option<u64> {
+        Some(1024)
     }
 
     fn validate(&self, rules: &Self::Output) -> Result<(), String> {
@@ -1220,11 +1269,9 @@ impl AgentTask for ResumeBootstrapTask<'_> {
 
     fn parse(&self, raw: &str) -> Result<Self::Output, String> {
         let sanitized = output::sanitize(raw);
-        let json = output::extract_json(&sanitized)
-            .or_else(|| output::extract_json(raw))
-            .ok_or_else(|| "输出里没有找到 JSON 对象".to_string())?;
         let parsed: ResumeBootstrapSuggestion =
-            serde_json::from_str(json).map_err(|error| format!("JSON 结构不符合要求：{error}"))?;
+            output::extract_and_parse_json(&sanitized)
+                .or_else(|_| output::extract_and_parse_json(raw))?;
 
         Ok(ResumeBootstrapSuggestion {
             suggested_profile_name: parsed.suggested_profile_name.trim().to_string(),
@@ -1248,6 +1295,14 @@ impl AgentTask for ResumeBootstrapTask<'_> {
             greeting_template: parsed.greeting_template.trim().to_string(),
             summary: parsed.summary.trim().to_string(),
         })
+    }
+
+    fn temperature(&self) -> Option<f64> {
+        Some(0.3)
+    }
+
+    fn max_tokens(&self) -> Option<u64> {
+        Some(2048)
     }
 
     fn validate(&self, suggestion: &Self::Output) -> Result<(), String> {
@@ -1390,11 +1445,8 @@ impl AgentTask for OfferAdvisorTask<'_> {
 
     fn parse(&self, raw: &str) -> Result<Self::Output, String> {
         let sanitized = output::sanitize(raw);
-        let json = output::extract_json(&sanitized)
-            .or_else(|| output::extract_json(raw))
-            .ok_or_else(|| "输出里没有找到 JSON 对象".to_string())?;
-        let parsed: OfferAdvisorReport =
-            serde_json::from_str(json).map_err(|error| format!("JSON 结构不符合要求：{error}"))?;
+        let parsed: OfferAdvisorReport = output::extract_and_parse_json(&sanitized)
+            .or_else(|_| output::extract_and_parse_json(raw))?;
 
         let dimensions = parsed
             .dimensions
@@ -1472,6 +1524,14 @@ impl AgentTask for OfferAdvisorTask<'_> {
             );
         }
         Ok(())
+    }
+
+    fn temperature(&self) -> Option<f64> {
+        Some(0.3)
+    }
+
+    fn max_tokens(&self) -> Option<u64> {
+        Some(4096)
     }
 }
 
@@ -2273,5 +2333,49 @@ mod tests {
             90,
         );
         assert!(task.validate(&leak).unwrap_err().contains("隐私"));
+    }
+
+    #[test]
+    fn tasks_survive_preamble_citation_and_schema_brace_noise_and_expose_token_caps() {
+        let config = config_with_reply_prompt();
+        let ctx = context(ResumeState::Sendable);
+        let reply_task = ReplyDecisionTask::new(&config, &ctx);
+        assert_eq!(reply_task.max_tokens(), Some(1024));
+        assert!(reply_task.temperature().is_some());
+
+        // 前言带 {action, reply} 示例说明时无需返工即可解析出真实 JSON
+        let reply = reply_task
+            .parse(
+                r#"按 {action, reply} 格式返回：{"action":"reply","reply":"您好，可以详聊","reason":"常规回复","confidence":88}"#,
+            )
+            .expect("应跳过前言 {action, reply} 噪声");
+        assert_eq!(reply.action, ReplyAction::Reply);
+        assert_eq!(reply.reply, "您好，可以详聊");
+
+        // 前言带 [1] 编号引用时无需返工即可解析出筛选规则数组
+        let rules_task = JobFilterRulesTask::new("排除外包");
+        assert_eq!(rules_task.max_tokens(), Some(1024));
+        let rules = rules_task
+            .parse(r#"参考条件 [1]，输出规则：[{"name":"排除外包","pattern":"外包","target":"All","mode":"REJECT"}]"#)
+            .expect("应跳过前言 [1] 噪声");
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].name, "排除外包");
+
+        // 分类/筛选类任务控制在 512–1024，深度分析类任务控制在 4096
+        let job = RpaJob {
+            platform: PlatformKind::Boss,
+            platform_job_id: "cap-1".to_string(),
+            title: "Rust".to_string(),
+            company_name: "Co".to_string(),
+            detail: "JD".to_string(),
+            salary: "30K".to_string(),
+            location: None,
+            recruiter_active_time: None,
+            detail_url: String::new(),
+        };
+        assert_eq!(JobMatchTask::new(&config, &job).max_tokens(), Some(512));
+        assert_eq!(GreetTask::new(&config, &job).max_tokens(), Some(768));
+        assert_eq!(JobKeywordFilterTask::new("Rust").max_tokens(), Some(512));
+        assert_eq!(OfferAdvisorTask::new("o", "c", "r").max_tokens(), Some(4096));
     }
 }

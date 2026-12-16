@@ -15,7 +15,7 @@ use crate::agent::output;
 use crate::agent::trace::{self, AgentTrace, RoundTrace, RoundVerdict};
 use crate::config::AppRuntimeConfig;
 use crate::error::AppError;
-use crate::llm::service::LlmChainService;
+use crate::llm::service::{LlmChainService, LlmRequestOptions};
 use crate::llm::template;
 use crate::logger;
 
@@ -113,6 +113,16 @@ pub trait AgentTask {
     /// 两轮还不合格通常是提示词或模型能力问题，再试只是浪费额度。
     fn max_rounds(&self) -> u32 {
         2
+    }
+
+    /// 可选采样温度。默认 `None`（交由服务端采用默认值，且在 `llm::service` 侧自动对推理模型豁免）。
+    fn temperature(&self) -> Option<f64> {
+        None
+    }
+
+    /// 可选单次最大输出 Token 数。默认 `None`；各任务按预期输出篇幅设合理上限以控延迟与费用。
+    fn max_tokens(&self) -> Option<u64> {
+        None
     }
 }
 
@@ -233,6 +243,10 @@ impl<'a> AgentRunner<'a> {
         };
 
         let system_prompt = task.system_prompt();
+        let request_options = LlmRequestOptions {
+            temperature: task.temperature(),
+            max_tokens: task.max_tokens(),
+        };
         let streaming = on_delta.is_some();
         let max_rounds = if streaming {
             1
@@ -290,12 +304,21 @@ impl<'a> AgentRunner<'a> {
                 match on_delta.as_mut() {
                     Some(callback) => {
                         service
-                            .stream_with_system(system_prompt.as_deref(), prompt.clone(), callback)
+                            .stream_with_options(
+                                system_prompt.as_deref(),
+                                prompt.clone(),
+                                request_options,
+                                callback,
+                            )
                             .await
                     }
                     None => {
                         service
-                            .stream_collect_with_system(system_prompt.as_deref(), prompt.clone())
+                            .stream_collect_with_options(
+                                system_prompt.as_deref(),
+                                prompt.clone(),
+                                request_options,
+                            )
                             .await
                     }
                 }
@@ -610,6 +633,8 @@ mod tests {
             params: json!({}),
         };
         assert_eq!(task.system_prompt(), None);
+        assert_eq!(task.temperature(), None);
+        assert_eq!(task.max_tokens(), None);
     }
 
     #[test]

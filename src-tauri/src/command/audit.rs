@@ -149,19 +149,28 @@ pub fn clear_llm_usage_ledger() -> CommandResult<()> {
     }
 }
 
+const DEFAULT_AGENT_TRACES_LIMIT: usize = 50;
+const MAX_AGENT_TRACES_LIMIT: usize = crate::agent::trace::TRACE_CAPACITY;
+
+fn effective_agent_traces_limit(limit: Option<usize>) -> usize {
+    limit
+        .unwrap_or(DEFAULT_AGENT_TRACES_LIMIT)
+        .min(MAX_AGENT_TRACES_LIMIT)
+}
+
+#[cfg(test)]
 fn list_agent_traces_from(
     mut traces: Vec<AgentTrace>,
     limit: Option<usize>,
 ) -> CommandResult<Vec<AgentTrace>> {
-    if let Some(limit) = limit {
-        traces.truncate(limit);
-    }
+    traces.truncate(effective_agent_traces_limit(limit));
     CommandResult::ok(traces)
 }
 
 #[tauri::command]
 pub fn list_agent_traces(limit: Option<usize>) -> CommandResult<Vec<AgentTrace>> {
-    list_agent_traces_from(crate::agent::trace::recent(&[]), limit)
+    let effective_limit = effective_agent_traces_limit(limit);
+    CommandResult::ok(crate::agent::trace::recent_limited(&[], effective_limit))
 }
 
 #[tauri::command]
@@ -942,6 +951,36 @@ mod tests {
         let zero = list_agent_traces(Some(0));
         assert!(zero.success);
         assert!(zero.data.unwrap().is_empty());
+
+        // Default limit is 50 when None, and single request is capped at 200
+        assert_eq!(effective_agent_traces_limit(None), 50);
+        assert_eq!(effective_agent_traces_limit(Some(0)), 0);
+        assert_eq!(effective_agent_traces_limit(Some(120)), 120);
+        assert_eq!(effective_agent_traces_limit(Some(999)), 200);
+
+        let many_traces: Vec<AgentTrace> = (1..=250)
+            .rev()
+            .map(|idx| AgentTrace {
+                id: format!("bulk-trace-{idx}"),
+                task_name: "岗位面试分析".to_string(),
+                started_at: "2026-12-03T10:00:00+08:00".to_string(),
+                duration_ms: 20,
+                rounds: Vec::new(),
+                stop: Some("first_try".to_string()),
+                error: None,
+            })
+            .collect();
+        let default_capped = list_agent_traces_from(many_traces.clone(), None)
+            .data
+            .unwrap();
+        assert_eq!(default_capped.len(), 50);
+        assert_eq!(default_capped[0].id, "bulk-trace-250");
+
+        let max_capped = list_agent_traces_from(many_traces, Some(500))
+            .data
+            .unwrap();
+        assert_eq!(max_capped.len(), 200);
+        assert_eq!(max_capped[0].id, "bulk-trace-250");
     }
 
     fn sample_job_detail(id: &str, platform: &str, profile_id: Option<&str>) -> JobDetail {

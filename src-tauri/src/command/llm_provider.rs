@@ -3,8 +3,8 @@ use crate::config::{LlmChainLink, LlmProviderPreset, PRIMARY_LLM_ENTRY_ID};
 use crate::credential::{self, CredentialStatus, EffectiveCredentialSource, ResolvedCredential};
 use crate::error::AppError;
 use crate::llm::service::{
-    http_client_for, normalize_provider_base_url, provider_requires_key, rig_http_client_for,
-    LlmService,
+    http_client_for, invalidate_credential_cache, normalize_provider_base_url,
+    provider_requires_key, reset_circuit_breaker, rig_http_client_for, LlmService,
 };
 use crate::llm::types::ConnectionReport;
 use rig::client::ModelListingClient;
@@ -53,14 +53,71 @@ pub fn clear_llm_api_key() -> CommandResult<CredentialStatus> {
 // 按服务标识操作降级链
 // ================================
 
+fn invalidate_entry_runtime_state(entry_id: &str) {
+    invalidate_credential_cache(Some(entry_id));
+    reset_circuit_breaker(Some(entry_id));
+}
+
+fn set_entry_api_key_with<S, T>(
+    entry_id: &str,
+    api_key: &str,
+    set_secret: S,
+    status_of: T,
+) -> Result<CredentialStatus, AppError>
+where
+    S: FnOnce(&str, &str) -> Result<(), AppError>,
+    T: FnOnce(&str) -> Result<CredentialStatus, AppError>,
+{
+    set_secret(entry_id, api_key)?;
+    invalidate_entry_runtime_state(entry_id);
+    status_of(entry_id)
+}
+
+fn clear_entry_api_key_with<D, T>(
+    entry_id: &str,
+    delete_secret: D,
+    status_of: T,
+) -> Result<CredentialStatus, AppError>
+where
+    D: FnOnce(&str) -> Result<(), AppError>,
+    T: FnOnce(&str) -> Result<CredentialStatus, AppError>,
+{
+    delete_secret(entry_id)?;
+    invalidate_entry_runtime_state(entry_id);
+    status_of(entry_id)
+}
+
+fn swap_entry_api_keys_with<W, T>(
+    entry_a: &str,
+    entry_b: &str,
+    swap_secrets: W,
+    status_of: T,
+) -> Result<Vec<LlmEntryCredentialStatus>, AppError>
+where
+    W: FnOnce(&str, &str) -> Result<(), AppError>,
+    T: FnMut(&str) -> Result<CredentialStatus, AppError>,
+{
+    swap_secrets(entry_a, entry_b)?;
+    invalidate_entry_runtime_state(entry_a);
+    invalidate_entry_runtime_state(entry_b);
+    collect_entry_credential_status(&[entry_a.to_string(), entry_b.to_string()], status_of)
+}
+
 fn set_entry_api_key(entry_id: &str, api_key: &str) -> Result<CredentialStatus, AppError> {
-    credential::set_for_entry(entry_id, api_key)?;
-    credential::status_for_entry(entry_id)
+    set_entry_api_key_with(
+        entry_id,
+        api_key,
+        credential::set_for_entry,
+        credential::status_for_entry,
+    )
 }
 
 fn clear_entry_api_key(entry_id: &str) -> Result<CredentialStatus, AppError> {
-    credential::delete_for_entry(entry_id)?;
-    credential::status_for_entry(entry_id)
+    clear_entry_api_key_with(
+        entry_id,
+        credential::delete_for_entry,
+        credential::status_for_entry,
+    )
 }
 
 /// 查询单个服务的密钥状态
@@ -90,12 +147,12 @@ pub fn swap_llm_credentials(
     entry_a: String,
     entry_b: String,
 ) -> CommandResult<Vec<LlmEntryCredentialStatus>> {
-    let result = credential::swap_entries(&entry_a, &entry_b).and_then(|()| {
-        collect_entry_credential_status(
-            &[entry_a.clone(), entry_b.clone()],
-            credential::status_for_entry,
-        )
-    });
+    let result = swap_entry_api_keys_with(
+        &entry_a,
+        &entry_b,
+        credential::swap_entries,
+        credential::status_for_entry,
+    );
     to_command_result(result)
 }
 
@@ -842,5 +899,83 @@ mod tests {
                 "error detail leaked secret: {detail}"
             );
         }
+    }
+
+    #[test]
+    fn credential_mutations_invalidate_cached_secrets_immediately() {
+        let configured_status = |_: &str| {
+            Ok(CredentialStatus {
+                configured: true,
+                source: EffectiveCredentialSource::Keychain,
+            })
+        };
+        let empty_status = |_: &str| {
+            Ok(CredentialStatus {
+                configured: false,
+                source: EffectiveCredentialSource::None,
+            })
+        };
+
+        // Populate cache via llm::service helper for isolated test entry IDs
+        let entry_a = "test-invalidate-entry-a";
+        let entry_b = "test-invalidate-entry-b";
+        invalidate_credential_cache(Some(entry_a));
+        invalidate_credential_cache(Some(entry_b));
+
+        // set_entry_api_key_with invalidates entry_a on success (and leaves entry_b untouched)
+        crate::llm::service::seed_credential_cache_for_test(entry_a, "sk-old-a");
+        crate::llm::service::seed_credential_cache_for_test(entry_b, "sk-old-b");
+        assert!(crate::llm::service::is_credential_cached_for_test(entry_a));
+        let status = set_entry_api_key_with(
+            entry_a,
+            "sk-new-a",
+            |_id, _key| Ok(()),
+            configured_status,
+        )
+        .unwrap();
+        assert!(status.configured);
+        assert!(
+            !crate::llm::service::is_credential_cached_for_test(entry_a),
+            "更新 API Key 后应立即清除目标条目凭证缓存"
+        );
+        assert!(crate::llm::service::is_credential_cached_for_test(entry_b));
+
+        // clear_entry_api_key_with invalidates entry_a on success
+        crate::llm::service::seed_credential_cache_for_test(entry_a, "sk-new-a");
+        let cleared = clear_entry_api_key_with(entry_a, |_id| Ok(()), empty_status).unwrap();
+        assert!(!cleared.configured);
+        assert!(
+            !crate::llm::service::is_credential_cached_for_test(entry_a),
+            "清除 API Key 后应立即清除目标条目凭证缓存"
+        );
+
+        // swap_entry_api_keys_with invalidates both entry_a and entry_b on success
+        crate::llm::service::seed_credential_cache_for_test(entry_a, "sk-a");
+        crate::llm::service::seed_credential_cache_for_test(entry_b, "sk-b");
+        let swapped = swap_entry_api_keys_with(
+            entry_a,
+            entry_b,
+            |_a, _b| Ok(()),
+            configured_status,
+        )
+        .unwrap();
+        assert_eq!(swapped.len(), 2);
+        assert_eq!(swapped[0].entry_id, entry_a);
+        assert_eq!(swapped[1].entry_id, entry_b);
+        assert!(!crate::llm::service::is_credential_cached_for_test(entry_a));
+        assert!(!crate::llm::service::is_credential_cached_for_test(entry_b));
+
+        // Failed mutation propagates error and does not spuriously evict cache
+        crate::llm::service::seed_credential_cache_for_test(entry_a, "sk-keep");
+        let err = set_entry_api_key_with(
+            entry_a,
+            "bad",
+            |_id, _key| Err(AppError::credential("写入失败")),
+            configured_status,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, AppErrorCode::Credential);
+        assert!(crate::llm::service::is_credential_cached_for_test(entry_a));
+        invalidate_credential_cache(Some(entry_a));
     }
 }
