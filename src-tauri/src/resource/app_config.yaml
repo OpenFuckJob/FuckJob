@@ -40,7 +40,7 @@ greet_config: &default_greet
     === 当前岗位信息 ===
     {{job_content}}
 
-    请直接输出最终可发送的打招呼文本，不要附加任何解释或引号。
+    请按系统规定的输出格式生成打招呼决策与开场白正文，正文本身不要附加解释或引号。
   default_template:
     - resource_type: LLM
       content: ""
@@ -68,7 +68,7 @@ replay_config: &default_replay
     * 如果 HR 提问，直接回答问题，不要答非所问；
     * 如果信息不足，可以礼貌追问；
     * 避免模板化、机械化表达，绝不编造简历中没有的事实；
-    * 输出仅包含最终回复内容，不要添加解释。
+    * 回复正文只保留可直接发送的话术本身，不要添加解释或引号。
 
     输入格式：
     【岗位信息】
@@ -83,7 +83,7 @@ replay_config: &default_replay
     【历史聊天】
     {{chat_history}}
 
-    请生成一条适合发送给 HR 的简短回复。
+    请结合以上上下文，按系统规定的输出格式给出本轮回复决策与简短回复正文。
   background_context: ""
 analysis_config: &default_analysis
   # 必须带引号：YAML 会把裸 off 当成布尔 false

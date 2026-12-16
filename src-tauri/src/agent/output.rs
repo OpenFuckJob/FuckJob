@@ -162,6 +162,34 @@ static PLACEHOLDER_ENGLISH: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid regex")
 });
 
+/// 个人敏感隐私外泄检测：手机号（中国大陆 11 位，允许常见空格/连字符分隔）。
+static PII_CN_MOBILE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^|[^0-9])1[3-9]\d(?:[\s\-]?\d{4}){2}(?:[^0-9]|$)").expect("valid regex")
+});
+
+/// 个人敏感隐私外泄检测：电子邮箱地址。
+static PII_EMAIL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|[^A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}(?:[^A-Za-z0-9\-]|$)")
+        .expect("valid regex")
+});
+
+/// 个人敏感隐私外泄检测：18 位中国居民身份证号。
+static PII_CN_ID_CARD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:^|[^0-9A-Za-z])[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[0-9Xx](?:[^0-9A-Za-z]|$)",
+    )
+    .expect("valid regex")
+});
+
+/// 个人敏感隐私外泄检测：显式微信号/wxid 引导外泄。
+/// 刻意要求显式标签或 `wxid_` 前缀，避免误伤「微信小程序」「微信支付」等正常技术词汇。
+static PII_WECHAT_ID: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\bwxid_[a-z0-9_\-]{4,}\b|(?:微信号|vx号|wx号|wechat(?:\s*id)?|v信)\s*(?:是|为|[:：])?\s*[a-zA-Z][a-zA-Z0-9_\-]{4,19}\b|(?:(?:加我?微信|我?的?微信|微信|vx|wx)\s*(?:是|为|[:：])\s*|加我?(?:微信|vx|wx)\s+)[a-zA-Z0-9_\-]{5,20}\b",
+    )
+    .expect("valid regex")
+});
+
 /// 拒答话术的检测窗口。「我无法」出现在第三段是正常语义（比如谈入职时间），
 /// 出现在开头才是模型在推诿，所以只看开头这么多个字符。
 const REFUSAL_HEAD_CHARS: usize = 60;
@@ -364,6 +392,29 @@ pub fn has_placeholder(text: &str) -> bool {
         || PLACEHOLDER_BRACKET.is_match(text)
         || PLACEHOLDER_TEMPLATE.is_match(text)
         || PLACEHOLDER_ENGLISH.is_match(text)
+}
+
+/// 文本是否包含不应自动外发的个人敏感隐私信息（手机号、邮箱、身份证号、微信号等）。
+/// 返回命中的敏感信息类别名称，供校验返工和发送前拦截使用。
+pub fn detect_pii_leak(text: &str) -> Option<&'static str> {
+    if PII_CN_ID_CARD.is_match(text) {
+        return Some("身份证号");
+    }
+    if PII_CN_MOBILE.is_match(text) {
+        return Some("手机号");
+    }
+    if PII_EMAIL.is_match(text) {
+        return Some("电子邮箱");
+    }
+    if PII_WECHAT_ID.is_match(text) {
+        return Some("微信号");
+    }
+    None
+}
+
+/// 文本是否触发出站个人隐私外泄守卫。
+pub fn has_pii_leak(text: &str) -> bool {
+    detect_pii_leak(text).is_some()
 }
 
 /// 断句点太靠前时宁可硬截也不采用的比例下限。
@@ -792,6 +843,52 @@ mod tests {
             let truncated = truncate_at_sentence(text, limit);
             assert!(truncated.chars().count() <= limit);
             assert!(text.starts_with(truncated.trim_end()));
+        }
+    }
+
+    #[test]
+    fn detects_outbound_pii_leaks_for_phone_email_id_card_and_wechat() {
+        assert_eq!(
+            super::detect_pii_leak("您好，我的手机号是 13812345678，方便联系。"),
+            Some("手机号")
+        );
+        assert_eq!(
+            super::detect_pii_leak("电话 139-8765-4321 随时可接听"),
+            Some("手机号")
+        );
+        assert_eq!(
+            super::detect_pii_leak("简历可以发到我邮箱 zhangsan.dev@example.com"),
+            Some("电子邮箱")
+        );
+        assert_eq!(
+            super::detect_pii_leak("身份证号 11010119900101123X"),
+            Some("身份证号")
+        );
+        assert_eq!(
+            super::detect_pii_leak("加我微信：alice_dev99 详聊"),
+            Some("微信号")
+        );
+        assert_eq!(
+            super::detect_pii_leak("微信号 zhangsan_2026"),
+            Some("微信号")
+        );
+        assert_eq!(
+            super::detect_pii_leak("可以联系 wxid_abc12345"),
+            Some("微信号")
+        );
+        assert!(super::has_pii_leak("vx: tom_9527"));
+    }
+
+    #[test]
+    fn normal_technical_and_job_messages_do_not_trigger_pii_guard() {
+        for safe in [
+            "您好，5年 Rust 后端经验，主导过微信小程序与微信支付高并发重构，方便发一份简历吗？",
+            "目前期望薪资 35-40K，最快两周到岗，随时可以安排一面。",
+            "熟悉 Spring @Autowired、Docker、K8s 与高可用架构设计。",
+            "我的项目在 2025-12-01 上线，支撑 QPS 12000+，延迟降低 40%。",
+            "微信生态开发经验丰富，欢迎进一步沟通岗位细节。",
+        ] {
+            assert_eq!(super::detect_pii_leak(safe), None, "误判：{safe}");
         }
     }
 }

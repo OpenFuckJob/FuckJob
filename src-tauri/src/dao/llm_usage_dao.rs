@@ -3,9 +3,9 @@
 //! 仅记录按 `(date, task_kind, provider, model)` 原地聚合后的调用次数与 Token 统计，
 //! 不落盘任何提示词、简历、岗位原文或密钥，文件体积长期保持在数十行以内。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::Result;
 use chrono::{Duration, Local, NaiveDate};
@@ -92,12 +92,111 @@ pub struct LlmUsageSummary {
 }
 
 static STORE: OnceLock<JsonStore<LlmUsageRecord>> = OnceLock::new();
+static TODAY_CACHE: OnceLock<Mutex<TodayUsageCache>> = OnceLock::new();
+
+/// 进程内当日 Token 聚合缓存：按 `(provider, model)` 记录当日累计 `(prompt_tokens, completion_tokens)`，
+/// 跨日自动清空重载，避免每次预算校验都全表读取 `llm_usage_ledger.json`，
+/// 且实时响应用户对 `custom_pricing` 的修改。
+#[derive(Debug, Default)]
+struct TodayUsageCache {
+    date: Option<String>,
+    buckets: HashMap<(String, String), (u64, u64)>,
+}
+
+impl TodayUsageCache {
+    fn reset_for_date(&mut self, date: &str) {
+        self.date = Some(date.to_string());
+        self.buckets.clear();
+    }
+
+    fn hydrate_from_records(&mut self, today: &str, records: &[LlmUsageRecord]) {
+        self.reset_for_date(today);
+        for record in records {
+            if record.date == today {
+                self.add_tokens(
+                    today,
+                    &record.provider,
+                    &record.model,
+                    record.prompt_tokens,
+                    record.completion_tokens,
+                );
+            }
+        }
+    }
+
+    fn add_tokens(
+        &mut self,
+        today: &str,
+        provider: &str,
+        model: &str,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+    ) {
+        if self.date.as_deref() != Some(today) {
+            self.reset_for_date(today);
+        }
+        let key = (normalize_provider(provider).to_string(), normalize_model(model).to_string());
+        let entry = self.buckets.entry(key).or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(prompt_tokens);
+        entry.1 = entry.1.saturating_add(completion_tokens);
+    }
+
+    fn invalidate(&mut self) {
+        self.date = None;
+        self.buckets.clear();
+    }
+
+    fn cost_cny(&self, custom_pricing: &[ModelPricingRule]) -> f64 {
+        self.buckets
+            .iter()
+            .map(|((provider, model), (prompt_tokens, completion_tokens))| {
+                estimate_cost_cny(
+                    provider,
+                    model,
+                    *prompt_tokens,
+                    *completion_tokens,
+                    custom_pricing,
+                )
+            })
+            .sum()
+    }
+}
+
+fn today_cache() -> &'static Mutex<TodayUsageCache> {
+    TODAY_CACHE.get_or_init(|| Mutex::new(TodayUsageCache::default()))
+}
+
+fn invalidate_today_cache() {
+    let mut cache = today_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.invalidate();
+}
+
+fn normalize_provider(provider: &str) -> &str {
+    let trimmed = provider.trim();
+    if trimmed.is_empty() {
+        "unknown"
+    } else {
+        trimmed
+    }
+}
+
+fn normalize_model(model: &str) -> &str {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        "unknown"
+    } else {
+        trimmed
+    }
+}
 
 pub fn init(data_dir: &Path) -> Result<()> {
     let store = JsonStore::<LlmUsageRecord>::new(data_dir, LEDGER_FILE_NAME)?;
     STORE
         .set(store)
         .map_err(|_| anyhow::anyhow!("LlmUsageDao 已经初始化"))?;
+    invalidate_today_cache();
     Ok(())
 }
 
@@ -141,9 +240,14 @@ fn is_cjk_char(ch: char) -> bool {
     )
 }
 
-/// 解析指定模型的参考人民币单价（单位：元 / 100 万 tokens，`(input, output)`）。
-/// 优先命中用户自定义 `custom_pricing`，再按内置表大小写不敏感子串匹配（具体型号优先于通配系列）。
-pub fn resolve_model_pricing(model: &str, custom_pricing: &[ModelPricingRule]) -> (f64, f64) {
+/// 解析指定服务商与模型的参考人民币单价（单位：元 / 100 万 tokens，`(input, output)`）。
+/// 优先命中用户自定义 `custom_pricing`；本地 `ollama` 服务未命中自定义单价时按免费 `(0.0, 0.0)` 计费；
+/// 其余按内置表大小写不敏感子串匹配（具体型号优先于通配系列）。
+pub fn resolve_model_pricing_for_provider(
+    provider: &str,
+    model: &str,
+    custom_pricing: &[ModelPricingRule],
+) -> (f64, f64) {
     let lower = model.trim().to_ascii_lowercase();
 
     for rule in custom_pricing {
@@ -159,6 +263,10 @@ pub fn resolve_model_pricing(model: &str, custom_pricing: &[ModelPricingRule]) -
         {
             return (rule.input_per_million_cny, rule.output_per_million_cny);
         }
+    }
+
+    if provider.trim().eq_ignore_ascii_case("ollama") {
+        return (0.0, 0.0);
     }
 
     if lower.contains("deepseek-reasoner") || lower.contains("deepseek-r1") {
@@ -215,13 +323,19 @@ pub fn resolve_model_pricing(model: &str, custom_pricing: &[ModelPricingRule]) -
     (2.0, 6.0)
 }
 
+/// 解析指定模型的参考人民币单价（不区分服务商的兼容入口）。
+pub fn resolve_model_pricing(model: &str, custom_pricing: &[ModelPricingRule]) -> (f64, f64) {
+    resolve_model_pricing_for_provider("", model, custom_pricing)
+}
+
 pub fn estimate_cost_cny(
+    provider: &str,
     model: &str,
     prompt_tokens: u64,
     completion_tokens: u64,
     custom_pricing: &[ModelPricingRule],
 ) -> f64 {
-    let (in_rate, out_rate) = resolve_model_pricing(model, custom_pricing);
+    let (in_rate, out_rate) = resolve_model_pricing_for_provider(provider, model, custom_pricing);
     (prompt_tokens as f64 / 1_000_000.0) * in_rate
         + (completion_tokens as f64 / 1_000_000.0) * out_rate
 }
@@ -319,7 +433,44 @@ pub fn record_usage(
         estimated,
     ) {
         let _ = crate::logger::warning(format!("记录大模型用量账本失败：{error}"));
+    } else {
+        let mut cache = today_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cache.date.as_deref() == Some(today.as_str()) {
+            cache.add_tokens(&today, provider, model, prompt_tokens, completion_tokens);
+        } else {
+            // 跨日或尚未初始化缓存时标记失效，下次预算查询一次性从账本水合，避免丢漏当日早先记录。
+            cache.invalidate();
+        }
     }
+}
+
+/// 读取进程内当日累计估算花费（元 CNY）。仅在首次或跨日时从账本水合一次，后续全程走内存缓存。
+pub fn today_cost_cny(custom_pricing: &[ModelPricingRule]) -> f64 {
+    let Some(store) = STORE.get() else {
+        return 0.0;
+    };
+    let today = Local::now().format("%Y-%m-%d").to_string();
+    let mut cache = today_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cache.date.as_deref() != Some(today.as_str()) {
+        let records = store.load_all().unwrap_or_default();
+        cache.hydrate_from_records(&today, &records);
+    }
+    cache.cost_cny(custom_pricing)
+}
+
+/// 基于进程内当日缓存判断今日费用是否已达预算上限；`None` 或 `<= 0.0` 恒返回 `false`。
+pub fn is_daily_budget_exceeded(
+    daily_budget_cny: Option<f64>,
+    custom_pricing: &[ModelPricingRule],
+) -> bool {
+    let Some(limit) = daily_budget_cny.filter(|limit| limit.is_finite() && *limit > 0.0) else {
+        return false;
+    };
+    today_cost_cny(custom_pricing) >= limit
 }
 
 pub(crate) fn summarize_records(
@@ -349,6 +500,7 @@ pub(crate) fn summarize_records(
 
     for record in records {
         let cost = estimate_cost_cny(
+            &record.provider,
             &record.model,
             record.prompt_tokens,
             record.completion_tokens,
@@ -515,7 +667,9 @@ pub fn replace_all(items: Vec<LlmUsageRecord>) -> Result<()> {
     let Some(store) = STORE.get() else {
         return Ok(());
     };
-    replace_all_in(store, items)
+    let result = replace_all_in(store, items);
+    invalidate_today_cache();
+    result
 }
 
 pub(crate) fn merge_in(
@@ -544,7 +698,9 @@ pub fn batch_upsert_records(incoming: Vec<LlmUsageRecord>) -> Result<BatchResult
     let Some(store) = STORE.get() else {
         return Ok(BatchResult::default());
     };
-    merge_in(store, incoming)
+    let result = merge_in(store, incoming);
+    invalidate_today_cache();
+    result
 }
 
 pub(crate) fn clear_in(store: &JsonStore<LlmUsageRecord>) -> Result<()> {
@@ -555,7 +711,9 @@ pub fn clear() -> Result<()> {
     let Some(store) = STORE.get() else {
         return Ok(());
     };
-    clear_in(store)
+    let result = clear_in(store);
+    invalidate_today_cache();
+    result
 }
 
 #[cfg(test)]
@@ -836,5 +994,99 @@ mod tests {
         assert_eq!(stale.added, 0);
         assert_eq!(stale.updated, 0);
         assert_eq!(list_in(&store).unwrap()[0].calls, 5);
+    }
+
+    #[test]
+    fn ollama_provider_is_free_by_default_and_honors_custom_pricing_override() {
+        assert!(approx_eq(
+            estimate_cost_cny("ollama", "llama3.2", 1_000_000, 1_000_000, &[]),
+            0.0
+        ));
+        assert!(approx_eq(
+            estimate_cost_cny("OLLAMA", "qwen2.5:14b", 2_000_000, 1_000_000, &[]),
+            0.0
+        ));
+
+        let custom = vec![ModelPricingRule {
+            model_pattern: "qwen2.5".to_string(),
+            input_per_million_cny: 1.5,
+            output_per_million_cny: 3.0,
+        }];
+        assert!(approx_eq(
+            estimate_cost_cny("ollama", "qwen2.5:14b", 1_000_000, 500_000, &custom),
+            3.0
+        ));
+
+        // 汇总中 ollama 本地模型不触发预算超限
+        let today = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+        let records = vec![LlmUsageRecord {
+            id: LlmUsageRecord::build_id("2026-12-16", "job_match", "ollama", "qwen2.5:14b"),
+            date: "2026-12-16".into(),
+            task_kind: "job_match".into(),
+            provider: "ollama".into(),
+            model: "qwen2.5:14b".into(),
+            calls: 100,
+            prompt_tokens: 5_000_000,
+            completion_tokens: 2_000_000,
+            estimated_calls: 0,
+        }];
+        let summary = summarize_records(&records, today, 1, Some(0.01), &[]);
+        assert!(approx_eq(summary.today_cost_cny, 0.0));
+        assert!(!summary.budget_exceeded);
+    }
+
+    #[test]
+    fn today_usage_cache_hydrates_increments_and_resets_across_dates() {
+        let mut cache = TodayUsageCache::default();
+        let records = vec![
+            LlmUsageRecord {
+                id: LlmUsageRecord::build_id("2026-12-15", "greet", "deepseek", "deepseek-chat"),
+                date: "2026-12-15".into(),
+                task_kind: "greet".into(),
+                provider: "deepseek".into(),
+                model: "deepseek-chat".into(),
+                calls: 1,
+                prompt_tokens: 1_000_000,
+                completion_tokens: 0,
+                estimated_calls: 0,
+            },
+            LlmUsageRecord {
+                id: LlmUsageRecord::build_id("2026-12-16", "greet", "deepseek", "deepseek-chat"),
+                date: "2026-12-16".into(),
+                task_kind: "greet".into(),
+                provider: "deepseek".into(),
+                model: "deepseek-chat".into(),
+                calls: 1,
+                prompt_tokens: 500_000,
+                completion_tokens: 0,
+                estimated_calls: 0,
+            },
+        ];
+
+        // 仅水合当日 2026-12-16：500K * 2.0/1M = 1.0 CNY
+        cache.hydrate_from_records("2026-12-16", &records);
+        assert!(approx_eq(cache.cost_cny(&[]), 1.0));
+
+        // 增量追加同日调用 + 免费 ollama 调用
+        cache.add_tokens("2026-12-16", "deepseek", "deepseek-chat", 500_000, 250_000);
+        cache.add_tokens("2026-12-16", "ollama", "llama3.2", 2_000_000, 1_000_000);
+        // deepseek-chat: 1M * 2.0 + 250K * 8.0 = 4.0 CNY; ollama: 0.0 CNY
+        assert!(approx_eq(cache.cost_cny(&[]), 4.0));
+
+        // 自定义定价立即生效，无需重建缓存
+        let custom = vec![ModelPricingRule {
+            model_pattern: "deepseek-chat".to_string(),
+            input_per_million_cny: 1.0,
+            output_per_million_cny: 4.0,
+        }];
+        assert!(approx_eq(cache.cost_cny(&custom), 2.0));
+
+        // 跨日自动清零旧日累计
+        cache.add_tokens("2026-12-17", "deepseek", "deepseek-chat", 500_000, 0);
+        assert!(approx_eq(cache.cost_cny(&[]), 1.0));
+
+        cache.invalidate();
+        assert!(approx_eq(cache.cost_cny(&[]), 0.0));
+        assert_eq!(cache.date, None);
     }
 }
