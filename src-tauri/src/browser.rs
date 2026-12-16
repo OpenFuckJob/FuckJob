@@ -1,5 +1,7 @@
 #[cfg(test)]
 use std::net::TcpListener;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::{
     fs,
     future::Future,
@@ -7,7 +9,7 @@ use std::{
     net::{SocketAddr, TcpStream},
     path::PathBuf,
     pin::Pin,
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicUsize, Ordering},
         Mutex, RwLock,
@@ -200,6 +202,13 @@ const CDP_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 /// 探测响应的读取上限。非 CDP 服务（如管理后台）可能返回很大的 HTML 页面，
 /// 判定所需的信息只在头部，读满即可停止。
 const CDP_PROBE_MAX_BYTES: usize = 16 * 1024;
+const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// CDP `Browser.close` 后轮询端口与进程退出的最大次数（10 * 50ms = 500ms）。
+const GRACEFUL_SHUTDOWN_MAX_POLLS: usize = 10;
+/// 强杀托管进程后等待操作系统回收退出的最大轮询次数（10 * 50ms = 500ms）。
+const FORCE_SHUTDOWN_MAX_POLLS: usize = 10;
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// 调试端口的占用情况。仅凭 TCP 握手无法区分后两者，而它们需要完全不同的处理。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -379,13 +388,7 @@ pub fn init_browser_session(config: &BrowserConfig) -> Result<()> {
         },
     );
     let previous_session = match previous_session {
-        BrowserSession::Ready(mut browser) => {
-            if !is_browser_session_usable(&browser) {
-                browser.close_browser();
-                std::thread::sleep(std::time::Duration::from_millis(300));
-            }
-            BrowserSession::Empty
-        }
+        BrowserSession::Ready(_) => BrowserSession::Empty,
         previous => previous,
     };
 
@@ -645,6 +648,7 @@ fn is_process_alive(pid: u32) -> bool {
     {
         Command::new("tasklist")
             .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
@@ -677,6 +681,7 @@ fn terminate_process(pid: u32) {
     {
         let _ = Command::new("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -819,6 +824,16 @@ fn managed_browser_args(config: &BrowserConfig, port: u16) -> Vec<String> {
     ]
 }
 
+/// 在后台轻线程回收已拉起 Chrome 的退出状态，避免 Unix 下 `Child` 被丢弃产生 `<defunct>` 僵尸进程。
+fn reap_child_in_background(mut child: Child) {
+    let pid = child.id();
+    let _ = std::thread::Builder::new()
+        .name(format!("browser-reaper-{pid}"))
+        .spawn(move || {
+            let _ = child.wait();
+        });
+}
+
 fn launch_managed_browser(config: &BrowserConfig, port: u16) -> Result<ChromiumPage> {
     fs::create_dir_all(&config.user_data_dir)?;
     let executable = browser_executable(config)?;
@@ -829,24 +844,34 @@ fn launch_managed_browser(config: &BrowserConfig, port: u16) -> Result<ChromiumP
         .stderr(Stdio::null())
         .spawn()?;
 
+    let mut child_exited = false;
     for _ in 0..BROWSER_START_ATTEMPTS * 20 {
         if is_cdp_port_active(port) {
             if let Ok(browser) = connect_to_browser(port) {
-                save_managed_browser_record(&ManagedBrowserRecord {
+                if let Err(err) = save_managed_browser_record(&ManagedBrowserRecord {
                     pid: child.id(),
                     port,
                     user_data_dir: config.user_data_dir.clone(),
-                })?;
+                }) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(err);
+                }
+                reap_child_in_background(child);
                 return Ok(browser);
             }
         }
         if child.try_wait()?.is_some() {
+            child_exited = true;
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
 
-    let _ = child.kill();
+    if !child_exited {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
     Err(anyhow!("Chrome 启动后未能建立 CDP 连接"))
 }
 
@@ -1115,7 +1140,147 @@ fn take_browser_session() -> Result<ChromiumPage> {
     }
 }
 
-fn restore_browser_session(mut browser: ChromiumPage, error: Option<&anyhow::Error>) -> Result<()> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BrowserShutdownOutcome {
+    /// 调试端口与受管进程均已确认退出（或原本未运行），可安全清理元数据。
+    Stopped,
+    /// 尝试优雅关闭与强杀后端口或进程仍存活，必须保留元数据以防同 `user_data_dir` 重复拉起。
+    StillRunning {
+        port_active: bool,
+        process_alive: bool,
+    },
+}
+
+fn shutdown_managed_browser_with<FClose, FPort, FAlive, FKill, FSleep>(
+    active_port: Option<u16>,
+    managed_record: Option<&ManagedBrowserRecord>,
+    mut send_browser_close: FClose,
+    mut is_port_active: FPort,
+    mut is_pid_alive: FAlive,
+    mut kill_pid: FKill,
+    mut sleep: FSleep,
+) -> BrowserShutdownOutcome
+where
+    FClose: FnMut(u16) -> Result<()>,
+    FPort: FnMut(u16) -> bool,
+    FAlive: FnMut(u32) -> bool,
+    FKill: FnMut(u32),
+    FSleep: FnMut(Duration),
+{
+    let managed_pid = managed_record.map(|record| record.pid).filter(|&pid| pid > 0);
+    let mut process_alive = managed_pid.is_some_and(&mut is_pid_alive);
+    let target_port = active_port.filter(|&port| port > 0).or_else(|| {
+        managed_record
+            .filter(|record| record.port > 0 && record.pid > 0 && process_alive)
+            .map(|record| record.port)
+    });
+
+    if let Some(port) = target_port {
+        let _ = send_browser_close(port);
+    }
+
+    let mut port_active = target_port.is_some_and(&mut is_port_active);
+    if process_alive {
+        process_alive = managed_pid.is_some_and(&mut is_pid_alive);
+    }
+
+    for _ in 0..GRACEFUL_SHUTDOWN_MAX_POLLS {
+        if !port_active && !process_alive {
+            return BrowserShutdownOutcome::Stopped;
+        }
+        sleep(SHUTDOWN_POLL_INTERVAL);
+        if port_active {
+            port_active = target_port.is_some_and(&mut is_port_active);
+        }
+        if process_alive {
+            process_alive = managed_pid.is_some_and(&mut is_pid_alive);
+        }
+    }
+
+    if process_alive {
+        if let Some(pid) = managed_pid {
+            kill_pid(pid);
+            for _ in 0..FORCE_SHUTDOWN_MAX_POLLS {
+                sleep(SHUTDOWN_POLL_INTERVAL);
+                process_alive = is_pid_alive(pid);
+                if port_active {
+                    port_active = target_port.is_some_and(&mut is_port_active);
+                }
+                if !process_alive && !port_active {
+                    return BrowserShutdownOutcome::Stopped;
+                }
+            }
+        }
+    }
+
+    if !port_active && !process_alive {
+        BrowserShutdownOutcome::Stopped
+    } else {
+        BrowserShutdownOutcome::StillRunning {
+            port_active,
+            process_alive,
+        }
+    }
+}
+
+/// 统一的受管浏览器关闭流程：
+/// 1. 通过 CDP `Browser.close` 请求优雅退出（`ChromiumPage::connect` 模式下 `ChromiumPage::close_browser` 实为空操作）；
+/// 2. 轮询等待端口关闭与托管进程退出，最多 500ms；
+/// 3. 若托管进程（`pid > 0`）仍存活，则调用 `terminate_process` 强杀并再次确认退出。
+fn shutdown_managed_browser(
+    active_port: Option<u16>,
+    managed_record: Option<&ManagedBrowserRecord>,
+) -> BrowserShutdownOutcome {
+    shutdown_managed_browser_with(
+        active_port,
+        managed_record,
+        |port| {
+            let client = connect_browser_cdp(port)?;
+            let _ = client.send("Browser.close", None);
+            Ok(())
+        },
+        is_cdp_port_active,
+        is_process_alive,
+        terminate_process,
+        std::thread::sleep,
+    )
+}
+
+fn finalize_managed_browser_shutdown(
+    active_port: Option<u16>,
+    managed_record: Option<&ManagedBrowserRecord>,
+    context: &str,
+) -> BrowserShutdownOutcome {
+    let outcome = shutdown_managed_browser(active_port, managed_record);
+    match outcome {
+        BrowserShutdownOutcome::Stopped => {
+            if let Ok(mut guard) = ACTIVE_DEBUG_PORT.write() {
+                *guard = None;
+            }
+            remove_managed_browser_record();
+        }
+        BrowserShutdownOutcome::StillRunning {
+            port_active,
+            process_alive,
+        } => {
+            let port_label = active_port
+                .or_else(|| managed_record.map(|record| record.port))
+                .map(|port| port.to_string())
+                .unwrap_or_else(|| "未知".to_string());
+            let pid_label = managed_record
+                .map(|record| record.pid)
+                .filter(|&pid| pid > 0)
+                .map(|pid| pid.to_string())
+                .unwrap_or_else(|| "未知".to_string());
+            let _ = crate::logger::warning(format!(
+                "{context}：受管浏览器未能确认退出（端口 {port_label} 存活={port_active}，PID {pid_label} 存活={process_alive}），已保留元数据以防重复拉起同一用户数据目录"
+            ));
+        }
+    }
+    outcome
+}
+
+fn restore_browser_session(browser: ChromiumPage, error: Option<&anyhow::Error>) -> Result<()> {
     let mut session = BROWSER_SESSION
         .write()
         .map_err(|e| anyhow!("获取浏览器会话写锁失败: {}", e))?;
@@ -1127,10 +1292,10 @@ fn restore_browser_session(mut browser: ChromiumPage, error: Option<&anyhow::Err
         }
     );
     let task_leases_active = ACTIVE_TASK_BROWSER_LEASES.load(Ordering::Acquire) > 0;
-    let mut closed_now = false;
+    let mut should_shutdown_now = false;
     *session = if !task_leases_active && close_requested {
-        browser.close_browser();
-        closed_now = true;
+        drop(browser);
+        should_shutdown_now = true;
         BrowserSession::Empty
     } else if error.is_some_and(|err| !reuse_browser_session_after_error(err)) {
         // Discard the broken CDP connection, but do not terminate the managed
@@ -1140,11 +1305,26 @@ fn restore_browser_session(mut browser: ChromiumPage, error: Option<&anyhow::Err
     } else {
         BrowserSession::Ready(browser)
     };
-    if closed_now {
-        if let Ok(mut guard) = ACTIVE_DEBUG_PORT.write() {
-            *guard = None;
+    drop(session);
+
+    if should_shutdown_now {
+        let _lifecycle_guard = MANAGED_BROWSER_START_LOCK
+            .lock()
+            .map_err(|e| anyhow!("获取浏览器生命周期锁失败: {}", e))?;
+        let still_idle = ACTIVE_TASK_BROWSER_LEASES.load(Ordering::Acquire) == 0
+            && BROWSER_SESSION
+                .read()
+                .map(|guard| matches!(&*guard, BrowserSession::Empty))
+                .unwrap_or(false);
+        if still_idle {
+            let active_port = ACTIVE_DEBUG_PORT.read().ok().and_then(|guard| *guard);
+            let managed_record = load_managed_browser_record();
+            let _ = finalize_managed_browser_shutdown(
+                active_port,
+                managed_record.as_ref(),
+                "回收浏览器会话",
+            );
         }
-        remove_managed_browser_record();
     }
 
     Ok(())
@@ -1165,11 +1345,11 @@ pub fn close_browser_session() -> Result<()> {
         .write()
         .map_err(|e| anyhow!("获取浏览器会话写锁失败: {}", e))?;
 
-    let mut closed_now = false;
+    let mut should_shutdown_now = false;
     match std::mem::replace(&mut *session, BrowserSession::Empty) {
-        BrowserSession::Ready(mut browser) => {
-            browser.close_browser();
-            closed_now = true;
+        BrowserSession::Ready(browser) => {
+            drop(browser);
+            should_shutdown_now = true;
         }
         BrowserSession::InUse { .. } => {
             *session = BrowserSession::InUse {
@@ -1177,31 +1357,43 @@ pub fn close_browser_session() -> Result<()> {
             };
         }
         BrowserSession::Empty => {
-            closed_now = true;
+            // 即使锚点会话已因断连或重启清空，只要仍有活跃端口或托管记录也要实际关闭 Chrome。
+            should_shutdown_now = true;
         }
     }
     drop(session);
-    if closed_now {
-        if let Ok(mut guard) = ACTIVE_DEBUG_PORT.write() {
-            *guard = None;
+
+    if should_shutdown_now {
+        let active_port = ACTIVE_DEBUG_PORT.read().ok().and_then(|guard| *guard);
+        let managed_record = load_managed_browser_record();
+        if let BrowserShutdownOutcome::StillRunning {
+            port_active,
+            process_alive,
+        } = finalize_managed_browser_shutdown(
+            active_port,
+            managed_record.as_ref(),
+            "关闭浏览器",
+        ) {
+            return Err(anyhow!(
+                "托管浏览器未能确认退出（端口存活={port_active}，进程存活={process_alive}），已保留元数据，请稍后重试或手动关闭"
+            ));
         }
-        remove_managed_browser_record();
     }
 
     Ok(())
 }
 
 /// 应用退出时的强制浏览器清理：
-/// 1. 关闭当前锚点连接，并通过 CDP `Browser.close` 优雅关闭受管 Chrome；
-/// 2. 若由本应用拉起的受管 Chrome（`pid > 0`）仍存活，再发送终止信号，避免退出后遗留孤儿进程。
+/// 1. 释放当前锚点连接，并通过统一的 `shutdown_managed_browser` 优雅关闭或强杀受管 Chrome；
+/// 2. 仅在确认端口与进程退出后清理端口状态与 `rpa-browser.json`，避免遗留孤儿进程或破坏备用端口元数据。
 pub fn force_close_browser_session() -> Result<()> {
     let active_port = ACTIVE_DEBUG_PORT.read().ok().and_then(|guard| *guard);
     let managed_record = load_managed_browser_record();
 
     if let Ok(mut session) = BROWSER_SESSION.try_write() {
         match std::mem::replace(&mut *session, BrowserSession::Empty) {
-            BrowserSession::Ready(mut browser) => {
-                browser.close_browser();
+            BrowserSession::Ready(browser) => {
+                drop(browser);
             }
             BrowserSession::InUse { .. } => {
                 *session = BrowserSession::InUse {
@@ -1212,32 +1404,11 @@ pub fn force_close_browser_session() -> Result<()> {
         }
     }
 
-    let target_port = active_port.or_else(|| {
-        managed_record
-            .as_ref()
-            .filter(|record| record.pid > 0 && is_process_alive(record.pid))
-            .map(|record| record.port)
-    });
-    if let Some(port) = target_port {
-        if let Ok(client) = connect_browser_cdp(port) {
-            let _ = client.send("Browser.close", None);
-        }
-    }
-
-    if let Some(record) = managed_record.filter(|record| record.pid > 0) {
-        let deadline = Instant::now() + Duration::from_millis(500);
-        while is_process_alive(record.pid) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        if is_process_alive(record.pid) {
-            terminate_process(record.pid);
-        }
-    }
-
-    if let Ok(mut guard) = ACTIVE_DEBUG_PORT.write() {
-        *guard = None;
-    }
-    remove_managed_browser_record();
+    let _ = finalize_managed_browser_shutdown(
+        active_port,
+        managed_record.as_ref(),
+        "强制关闭浏览器",
+    );
 
     Ok(())
 }
@@ -1967,5 +2138,149 @@ mod tests {
             "INFO: No tasks are running which match the specified criteria.",
             4321
         ));
+    }
+
+    #[test]
+    fn shutdown_managed_browser_exits_gracefully_without_force_kill() {
+        let record = ManagedBrowserRecord {
+            pid: 4321,
+            port: DEFAULT_RPA_DEBUG_PORT + 1,
+            user_data_dir: "/tmp/profile".to_string(),
+        };
+        let mut closed_ports = Vec::new();
+        let mut killed_pids = Vec::new();
+        let mut port_checks = 0usize;
+        let mut pid_checks = 0usize;
+        let mut sleeps = 0usize;
+
+        let outcome = shutdown_managed_browser_with(
+            Some(record.port),
+            Some(&record),
+            |port| {
+                closed_ports.push(port);
+                Ok(())
+            },
+            |_| {
+                port_checks += 1;
+                port_checks < 2
+            },
+            |_| {
+                pid_checks += 1;
+                // 1st check before Browser.close, 2nd right after, 3rd after 1 sleep -> exits
+                pid_checks < 3
+            },
+            |pid| killed_pids.push(pid),
+            |_| sleeps += 1,
+        );
+
+        assert_eq!(outcome, BrowserShutdownOutcome::Stopped);
+        assert_eq!(closed_ports, vec![DEFAULT_RPA_DEBUG_PORT + 1]);
+        assert!(killed_pids.is_empty());
+        assert_eq!(sleeps, 1);
+    }
+
+    #[test]
+    fn shutdown_managed_browser_falls_back_to_terminate_after_500ms_and_recovers_from_empty_session() {
+        let record = ManagedBrowserRecord {
+            pid: 9876,
+            port: DEFAULT_RPA_DEBUG_PORT + 2,
+            user_data_dir: "/tmp/profile".to_string(),
+        };
+        let mut closed_ports = Vec::new();
+        let mut killed_pids = Vec::new();
+        let killed = std::cell::Cell::new(false);
+        let mut sleeps = 0usize;
+
+        // active_port = None simulates BrowserSession::Empty (e.g. after disconnect or restart)
+        // on a fallback port: shutdown must still resolve record.port and stop the process.
+        let outcome = shutdown_managed_browser_with(
+            None,
+            Some(&record),
+            |port| {
+                closed_ports.push(port);
+                Ok(())
+            },
+            |_| !killed.get(),
+            |_| !killed.get(),
+            |pid| {
+                killed_pids.push(pid);
+                killed.set(true);
+            },
+            |_| sleeps += 1,
+        );
+
+        assert_eq!(outcome, BrowserShutdownOutcome::Stopped);
+        assert_eq!(closed_ports, vec![DEFAULT_RPA_DEBUG_PORT + 2]);
+        assert_eq!(killed_pids, vec![9876]);
+        assert_eq!(sleeps, GRACEFUL_SHUTDOWN_MAX_POLLS + 1);
+    }
+
+    #[test]
+    fn shutdown_managed_browser_reports_still_running_when_terminate_fails() {
+        let record = ManagedBrowserRecord {
+            pid: 5555,
+            port: DEFAULT_RPA_DEBUG_PORT + 1,
+            user_data_dir: "/tmp/profile".to_string(),
+        };
+        let mut killed_pids = Vec::new();
+
+        let outcome = shutdown_managed_browser_with(
+            Some(record.port),
+            Some(&record),
+            |_| Ok(()),
+            |_| true,
+            |_| true,
+            |pid| killed_pids.push(pid),
+            |_| {},
+        );
+
+        assert_eq!(
+            outcome,
+            BrowserShutdownOutcome::StillRunning {
+                port_active: true,
+                process_alive: true,
+            }
+        );
+        assert_eq!(killed_pids, vec![5555]);
+    }
+
+    #[test]
+    fn shutdown_managed_browser_does_not_touch_untracked_pid_zero_without_active_port() {
+        let record = ManagedBrowserRecord {
+            pid: 0,
+            port: DEFAULT_RPA_DEBUG_PORT,
+            user_data_dir: "/tmp/profile".to_string(),
+        };
+        let mut closed_ports = Vec::new();
+        let mut killed_pids = Vec::new();
+
+        let outcome = shutdown_managed_browser_with(
+            None,
+            Some(&record),
+            |port| {
+                closed_ports.push(port);
+                Ok(())
+            },
+            |_| panic!("should not probe port when active_port is None and pid == 0"),
+            |_| panic!("should not check pid when pid == 0"),
+            |pid| killed_pids.push(pid),
+            |_| panic!("should not sleep when nothing is targeted"),
+        );
+
+        assert_eq!(outcome, BrowserShutdownOutcome::Stopped);
+        assert!(closed_ports.is_empty());
+        assert!(killed_pids.is_empty());
+    }
+
+    #[test]
+    fn browser_close_paths_never_rely_on_noop_close_browser_and_reap_children() {
+        let source = include_str!("browser.rs");
+        let prod_code = source.split("mod tests {").next().unwrap_or(source);
+        assert!(
+            !prod_code.contains(".close_browser()"),
+            "production code must use shutdown_managed_browser instead of noop browser.close_browser()"
+        );
+        assert!(prod_code.contains("reap_child_in_background(child)"));
+        assert!(prod_code.contains("creation_flags(CREATE_NO_WINDOW)"));
     }
 }
