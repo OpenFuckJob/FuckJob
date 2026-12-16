@@ -71,9 +71,24 @@ describe("DataManagementPanel (.fjbackup export & import lifecycle)", () => {
     expect(
       await screen.findByText("数据打包导出成功！包含 2 条岗位数据。"),
     ).toBeInTheDocument();
+    expect(backend.state.bundles["/tmp/export-no-cfg.fjbackup"].manifest.version).toBe("1.0");
     expect(backend.state.bundles["/tmp/export-no-cfg.fjbackup"].manifest.includes_config).toBe(
       false,
     );
+    expect(backend.state.bundles["/tmp/export-no-cfg.fjbackup"].manifest.stats).toEqual({
+      job_details_count: 2,
+      chat_messages_count: 0,
+      interview_analyses_count: 0,
+      user_resumes_count: 1,
+      job_profile_snapshots_count: 1,
+      manual_reviews_count: 0,
+      auto_reply_logs_count: 0,
+      processed_job_ids_count: 0,
+      company_history_count: 0,
+      llm_usage_records_count: 0,
+      decision_audit_records_count: 0,
+      task_history_records_count: 0,
+    });
 
     // Toggle "包含应用配置" and export with config
     fireEvent.click(screen.getByRole("checkbox", { name: /包含应用配置/ }));
@@ -105,7 +120,7 @@ describe("DataManagementPanel (.fjbackup export & import lifecycle)", () => {
       bundles: {
         "/tmp/b.fjbackup": {
           manifest: {
-            version: "1",
+            version: "1.0",
             app_version: "0.2.1",
             exported_at: "2026-12-02 10:00:00",
             stats: {
@@ -114,6 +129,13 @@ describe("DataManagementPanel (.fjbackup export & import lifecycle)", () => {
               interview_analyses_count: 1,
               user_resumes_count: 1,
               job_profile_snapshots_count: 2,
+              manual_reviews_count: 4,
+              auto_reply_logs_count: 5,
+              processed_job_ids_count: 6,
+              company_history_count: 7,
+              llm_usage_records_count: 8,
+              decision_audit_records_count: 9,
+              task_history_records_count: 10,
             },
             includes_config: true,
           },
@@ -187,6 +209,20 @@ describe("DataManagementPanel (.fjbackup export & import lifecycle)", () => {
     expect(within(dialog).getByText("2 条")).toBeInTheDocument();
     expect(within(dialog).getByText("3 条")).toBeInTheDocument();
     expect(within(dialog).getByText("1 条")).toBeInTheDocument();
+    expect(within(dialog).getByText("待人工处理")).toBeInTheDocument();
+    expect(within(dialog).getByText("4 条")).toBeInTheDocument();
+    expect(within(dialog).getByText("自动回复记录")).toBeInTheDocument();
+    expect(within(dialog).getByText("5 条")).toBeInTheDocument();
+    expect(within(dialog).getByText("已处理岗位")).toBeInTheDocument();
+    expect(within(dialog).getByText("6 条")).toBeInTheDocument();
+    expect(within(dialog).getByText("公司冷却记录")).toBeInTheDocument();
+    expect(within(dialog).getByText("7 条")).toBeInTheDocument();
+    expect(within(dialog).getByText("模型用量记录")).toBeInTheDocument();
+    expect(within(dialog).getByText("8 条")).toBeInTheDocument();
+    expect(within(dialog).getByText("决策审计")).toBeInTheDocument();
+    expect(within(dialog).getByText("9 条")).toBeInTheDocument();
+    expect(within(dialog).getByText("任务历史")).toBeInTheDocument();
+    expect(within(dialog).getByText("10 条")).toBeInTheDocument();
 
     // Config checkbox defaults to checked when includes_config === true
     const restoreCfgCheckbox = within(dialog).getByRole("checkbox", {
@@ -207,9 +243,13 @@ describe("DataManagementPanel (.fjbackup export & import lifecycle)", () => {
       importConfig: true,
     });
     expect(onConfigImported).toHaveBeenCalledTimes(1);
+    const expectedSummary =
+      "已恢复岗位 2 条 · 聊天记录 3 条 · 历史简历 1 个 · 求职方案快照 2 个 · 待人工处理 4 条 · 自动回复记录 5 条 · 已处理岗位 6 条 · 公司冷却记录 7 条 · 模型用量记录 8 条 · 决策审计 9 条 · 任务历史 10 条";
     expect(
-      await screen.findByText("数据导入恢复成功！已恢复岗位 2 条，聊天记录 3 条。"),
+      await screen.findByText(`数据导入恢复成功 · ${expectedSummary}`),
     ).toBeInTheDocument();
+    expect(screen.getByText("最近导入结果")).toBeInTheDocument();
+    expect(screen.getByText(expectedSummary)).toBeInTheDocument();
     expect(backend.state.jobs.map((j) => j.id)).toEqual(["boss:10", "boss:11"]);
     expect(backend.state.config.job_filter_config.query).toBe("迁移后岗位");
   });
@@ -301,15 +341,16 @@ describe("DataManagementPanel (.fjbackup export & import lifecycle)", () => {
     expect(screen.getByRole("dialog", { name: /导入备份确认/ })).toBeInTheDocument();
     expect(backend.state.jobs.find((j) => j.id === "boss:1")?.title).toBe("旧标题");
 
-    // 5. Retry Merge import -> succeeds with added=1, updated=1, chat_messages_added=1, config_imported=false
+    // 5. Retry Merge import -> succeeds with added=1, updated=1, chat_messages_added=1, decision_audit_records_added=1, config_imported=false
     fireEvent.click(within(dialog).getByRole("button", { name: /确认导入/ }));
+    const expectedMergeSummary =
+      "新增岗位 1 条 · 更新岗位 1 条 · 新增聊天记录 1 条 · 历史简历 1 个 · 求职方案快照 1 个 · 决策审计 1 条";
     await waitFor(() =>
       expect(
-        screen.getByText(
-          "数据导入恢复成功！新增岗位 1 条，更新岗位 1 条，新增聊天记录 1 条。",
-        ),
+        screen.getByText(`数据导入恢复成功 · ${expectedMergeSummary}`),
       ).toBeInTheDocument(),
     );
+    expect(screen.getByText(expectedMergeSummary)).toBeInTheDocument();
     expect(backend.commandCalls("import_data_bundle")[1].args).toEqual({
       path: "/tmp/migration.fjbackup",
       strategy: "merge",
@@ -325,7 +366,7 @@ describe("DataManagementPanel (.fjbackup export & import lifecycle)", () => {
       bundles: {
         "/tmp/data-only.fjbackup": {
           manifest: {
-            version: "1",
+            version: "1.0",
             app_version: "0.2.1",
             exported_at: "2026-12-02 11:00:00",
             stats: {

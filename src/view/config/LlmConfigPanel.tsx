@@ -686,7 +686,7 @@ export function LlmConfigPanel({
         配置已保留，启用大模型后展开编辑。
       </Typography.Text>
     ) : (
-      <Form layout="vertical">
+      <Form component="div" layout="vertical">
         {!config ? (
           <section className="rounded-lg border border-[var(--of-border)] bg-[var(--of-surface)] p-4">
             <Typography.Title level={5} className="!mb-4">基础配置</Typography.Title>

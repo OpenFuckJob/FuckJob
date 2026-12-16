@@ -83,7 +83,6 @@ pub fn run() {
             command::job::job_search_overview,
             command::job::job_today_greet_counts,
             command::job::clear_platform_guard_state,
-            command::job::job_update,
             command::job::job_update_crm,
             command::job::job_delete,
             command::job::job_batch_delete,

@@ -4,6 +4,13 @@ export interface BackupStats {
   interview_analyses_count: number;
   user_resumes_count: number;
   job_profile_snapshots_count?: number;
+  manual_reviews_count?: number;
+  auto_reply_logs_count?: number;
+  processed_job_ids_count?: number;
+  company_history_count?: number;
+  llm_usage_records_count?: number;
+  decision_audit_records_count?: number;
+  task_history_records_count?: number;
 }
 
 export interface ExportManifest {
@@ -24,6 +31,16 @@ export interface ImportResultStats {
   config_imported: boolean;
   job_profile_snapshots_added?: number;
   job_profile_snapshots_updated?: number;
+  manual_reviews_added?: number;
+  manual_reviews_updated?: number;
+  auto_reply_logs_added?: number;
+  processed_job_ids_added?: number;
+  company_history_added?: number;
+  company_history_updated?: number;
+  llm_usage_records_added?: number;
+  llm_usage_records_updated?: number;
+  decision_audit_records_added?: number;
+  task_history_records_added?: number;
 }
 
 export type ImportStrategy = "merge" | "overwrite";

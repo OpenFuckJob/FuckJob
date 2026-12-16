@@ -130,6 +130,7 @@ export interface PlatformSyncMeta {
   last_error?: string | null;
   daily_cap_hit_date?: string | null;
   cooldown_until_ms?: number | null;
+  backfill_completed?: boolean;
 }
 
 export interface SyncStatusSummary {
@@ -177,6 +178,8 @@ export interface ParsedJobDescription {
 export interface ChatMessageRecord {
   id: string;
   job_id: string;
+  platform?: string;
+  conversation_id?: string;
   mid: number;
   received: boolean;
   text: string;
