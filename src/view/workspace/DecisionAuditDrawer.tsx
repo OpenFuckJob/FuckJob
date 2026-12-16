@@ -56,6 +56,7 @@ export interface DecisionAuditDrawerProps {
     keyword: string,
   ) => void | boolean | { ok: boolean; warning?: string };
   onAdjustRule?: (category: string) => void;
+  globalCompanyBlacklist?: string[];
 }
 
 const DRAWER_TAB_OPTIONS: Array<{ value: AuditDrawerTab; label: string }> = [
@@ -160,6 +161,7 @@ export default function DecisionAuditDrawer({
   onBlacklistCompany,
   onAddExcludeKeyword,
   onAdjustRule,
+  globalCompanyBlacklist,
 }: DecisionAuditDrawerProps) {
   const [activeTab, setActiveTab] = useState<AuditDrawerTab>(initialTab);
   const [platformFilter, setPlatformFilter] =
@@ -179,6 +181,12 @@ export default function DecisionAuditDrawer({
   const [editingExcludeId, setEditingExcludeId] = useState<string | null>(null);
   const [excludeDraft, setExcludeDraft] = useState("");
   const [blacklistedCompanies, setBlacklistedCompanies] = useState<Record<string, boolean>>({});
+  const configuredBlacklistSet = useMemo(() => {
+    if (!globalCompanyBlacklist) return null;
+    return new Set(
+      globalCompanyBlacklist.map((name) => name.trim().toLowerCase()).filter(Boolean),
+    );
+  }, [globalCompanyBlacklist]);
   const [messageApi, contextHolder] = message.useMessage();
   const requestSeqRef = useRef(0);
   const traceSeqRef = useRef(0);
@@ -374,7 +382,7 @@ export default function DecisionAuditDrawer({
       messageApi,
       `已屏蔽「${trimmed}」`,
     );
-    if (ok) {
+    if (ok && configuredBlacklistSet === null) {
       setBlacklistedCompanies((prev) => ({ ...prev, [trimmed]: true }));
     }
   };
@@ -516,7 +524,12 @@ export default function DecisionAuditDrawer({
                   const isSkipped = record.outcome === "skipped";
                   const isEditingExclude = editingExcludeId === record.id;
                   const companyKey = record.company_name.trim();
-                  const isBlacklisted = Boolean(companyKey && blacklistedCompanies[companyKey]);
+                  const isBlacklisted = Boolean(
+                    companyKey &&
+                      (configuredBlacklistSet !== null
+                        ? configuredBlacklistSet.has(companyKey.toLowerCase())
+                        : blacklistedCompanies[companyKey]),
+                  );
                   const tsMs = normalizeEpochMs(record.created_at);
 
                   return (

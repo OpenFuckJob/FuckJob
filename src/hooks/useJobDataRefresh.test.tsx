@@ -89,3 +89,37 @@ it("coalesces overlapping focus/visibility triggers into bounded serial executio
     Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
   }
 });
+
+it("pauses interval polling while document is hidden and resumes when visible again", async () => {
+  let hidden = false;
+  Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
+  const refresh = vi.fn().mockResolvedValue(undefined);
+  renderHook(() => useJobDataRefresh(refresh, 3000));
+
+  try {
+    await act(async () => {
+      vi.advanceTimersByTime(3000);
+    });
+    expect(refresh).toHaveBeenCalledTimes(1);
+
+    hidden = true;
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+      vi.advanceTimersByTime(12000);
+    });
+    expect(refresh).toHaveBeenCalledTimes(1);
+
+    hidden = false;
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(refresh).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      vi.advanceTimersByTime(3000);
+    });
+    expect(refresh).toHaveBeenCalledTimes(3);
+  } finally {
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
+  }
+});

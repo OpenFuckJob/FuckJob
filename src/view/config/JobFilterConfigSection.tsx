@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   Alert,
   Button,
@@ -35,6 +35,7 @@ import {
   getEffectiveCities,
   type AppRuntimeConfig,
   type JobFilterConfig,
+  type JobProfile,
   type MatchTarget,
   type PlatformFilterConfig,
   type RegexRule,
@@ -203,6 +204,7 @@ export type JobFilterTab = "basic" | "guard" | "platform";
 
 export interface JobFilterConfigSectionProps {
   config: AppRuntimeConfig;
+  activeProfileId?: string;
   initialTab?: JobFilterTab;
   navigationSeq?: number;
   llmActive: boolean;
@@ -214,6 +216,10 @@ export interface JobFilterConfigSectionProps {
     title: string,
     content: string,
     width?: number,
+  ) => void;
+  updateProfileById?: (
+    profileId: string,
+    mutate: (profile: JobProfile) => JobProfile,
   ) => void;
   updateJobFilter: (next: Partial<JobFilterConfig>) => void;
   updateGlobalCompanyBlacklist: (companies: string[]) => void;
@@ -227,6 +233,7 @@ export interface JobFilterConfigSectionProps {
 
 export function JobFilterConfigSection({
   config,
+  activeProfileId,
   initialTab,
   navigationSeq,
   llmActive,
@@ -234,6 +241,7 @@ export function JobFilterConfigSection({
   onOpenLlmConfig,
   onGoRuntime,
   onNotify,
+  updateProfileById,
   updateJobFilter,
   updateGlobalCompanyBlacklist,
   importRulePack,
@@ -246,6 +254,12 @@ export function JobFilterConfigSection({
   const [jobFilterTab, setJobFilterTab] = useState<JobFilterTab>(
     initialTab ?? "basic",
   );
+  const latestConfigRef = useRef(config);
+  const activeProfileIdRef = useRef(activeProfileId);
+  useLayoutEffect(() => {
+    latestConfigRef.current = config;
+    activeProfileIdRef.current = activeProfileId;
+  });
 
   useEffect(() => {
     if (initialTab) {
@@ -272,6 +286,7 @@ export function JobFilterConfigSection({
       return;
     }
 
+    const targetProfileId = activeProfileIdRef.current;
     setGeneratingRules(true);
     try {
       const result = await invoke<CommandResult<RegexRule[]>>(
@@ -281,12 +296,25 @@ export function JobFilterConfigSection({
       if (!result.success || !result.data) {
         throw new Error(commandErrorMessage(result.error, "生成高级规则失败"));
       }
-      addRules(result.data);
+      const generated = result.data;
+      if (targetProfileId && updateProfileById) {
+        updateProfileById(targetProfileId, (profile) => ({
+          ...profile,
+          job_filter_config: {
+            ...profile.job_filter_config,
+            regex_rules: [...profile.job_filter_config.regex_rules, ...generated],
+          },
+        }));
+      } else if (!targetProfileId || targetProfileId === activeProfileIdRef.current) {
+        addRules(generated);
+      } else {
+        return;
+      }
       setRuleRequirement("");
       onNotify(
         "success",
         "规则已生成",
-        `已生成 ${result.data.length} 条规则，请检查后保存。`,
+        `已生成 ${generated.length} 条规则，请检查后保存。`,
       );
     } catch (error) {
       onNotify(
@@ -310,6 +338,7 @@ export function JobFilterConfigSection({
       return;
     }
 
+    const targetProfileId = activeProfileIdRef.current;
     setParsingKeywords(true);
     try {
       const result = await invoke<CommandResult<ParsedKeywordFilters>>(
@@ -319,22 +348,50 @@ export function JobFilterConfigSection({
       if (!result.success || !result.data) {
         throw new Error(commandErrorMessage(result.error, "提取筛选关键词失败"));
       }
-      const current = config.job_filter_config;
-      updateJobFilter({
-        keywords: mergeUniqueKeywords(current.keywords, result.data.keywords),
-        exclude_keywords: mergeUniqueKeywords(
-          current.exclude_keywords,
-          result.data.exclude_keywords,
-        ),
-        company_keywords: mergeUniqueKeywords(
-          current.company_keywords,
-          result.data.company_keywords,
-        ),
-        company_exclude_keywords: mergeUniqueKeywords(
-          current.company_exclude_keywords,
-          result.data.company_exclude_keywords,
-        ),
-      });
+      const parsed = result.data;
+      if (targetProfileId && updateProfileById) {
+        updateProfileById(targetProfileId, (profile) => ({
+          ...profile,
+          job_filter_config: {
+            ...profile.job_filter_config,
+            keywords: mergeUniqueKeywords(
+              profile.job_filter_config.keywords,
+              parsed.keywords,
+            ),
+            exclude_keywords: mergeUniqueKeywords(
+              profile.job_filter_config.exclude_keywords,
+              parsed.exclude_keywords,
+            ),
+            company_keywords: mergeUniqueKeywords(
+              profile.job_filter_config.company_keywords,
+              parsed.company_keywords,
+            ),
+            company_exclude_keywords: mergeUniqueKeywords(
+              profile.job_filter_config.company_exclude_keywords,
+              parsed.company_exclude_keywords,
+            ),
+          },
+        }));
+      } else if (!targetProfileId || targetProfileId === activeProfileIdRef.current) {
+        const current = latestConfigRef.current.job_filter_config;
+        updateJobFilter({
+          keywords: mergeUniqueKeywords(current.keywords, parsed.keywords),
+          exclude_keywords: mergeUniqueKeywords(
+            current.exclude_keywords,
+            parsed.exclude_keywords,
+          ),
+          company_keywords: mergeUniqueKeywords(
+            current.company_keywords,
+            parsed.company_keywords,
+          ),
+          company_exclude_keywords: mergeUniqueKeywords(
+            current.company_exclude_keywords,
+            parsed.company_exclude_keywords,
+          ),
+        });
+      } else {
+        return;
+      }
       setKeywordRequirement("");
       onNotify(
         "success",

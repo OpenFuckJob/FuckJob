@@ -1103,4 +1103,77 @@ describe("JobBrief", () => {
     expect(written).toContain("星辰科技 · Rust 架构师 面试速查表");
     expect(written).toContain("准备高并发调度案例");
   });
+
+  it("serializes overlapping CRM writes per job and prevents stale external pipeline_stage from clobbering dirty edits", async () => {
+    const job1: JobListItem = {
+      ...baseJob,
+      id: "boss:serial-crm",
+      notes: "旧笔记",
+      pipeline_stage: "replied",
+      effective_stage: "replied",
+      communication_status: "replied",
+    };
+    setupBackend({ jobs: [job1] });
+
+    const resolvers: Array<(value: unknown) => void> = [];
+    const patches: Array<Record<string, unknown>> = [];
+    const baseImpl = vi.mocked(invoke).getMockImplementation()!;
+    vi.mocked(invoke).mockImplementation((cmd, args) => {
+      if (cmd === "job_update_crm") {
+        patches.push((args as { patch: Record<string, unknown> }).patch);
+        return new Promise((resolve) => {
+          resolvers.push(resolve);
+        });
+      }
+      return baseImpl(cmd, args);
+    });
+
+    const onJobUpdated = vi.fn();
+    const { rerender } = render(<JobBrief job={job1} onJobUpdated={onJobUpdated} />);
+
+    // First write: edit notes and click 保存进度 -> dispatches first job_update_crm immediately
+    const textarea = screen.getByPlaceholderText(
+      "记录一面/二面复盘、面试官关注点、薪资期望或薪资包对比...",
+    ) as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "第一版复盘" } });
+    fireEvent.click(screen.getByRole("button", { name: /保存进度/ }));
+    await waitFor(() => expect(patches).toHaveLength(1));
+
+    // While first write is still in flight, edit interview_at and click 保存进度 -> must queue until first resolves
+    const interviewInput = screen.getByPlaceholderText("例如：本周四 14:30 一面 · 腾讯会议");
+    fireEvent.change(interviewInput, { target: { value: "周五 15:00 一面" } });
+    fireEvent.click(screen.getByRole("button", { name: /保存进度/ }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(patches).toHaveLength(1);
+
+    // Edit notes again locally (dirty) and simulate a stale external prop update -> must NOT overwrite local draft
+    fireEvent.change(textarea, { target: { value: "本地未保存的新复盘" } });
+    rerender(
+      <JobBrief
+        job={{ ...job1, notes: "来自旧轮询的笔记" }}
+        onJobUpdated={onJobUpdated}
+      />,
+    );
+    expect(textarea.value).toBe("本地未保存的新复盘");
+
+    // Resolve first write -> second write immediately dispatches in serial order
+    resolvers[0]({
+      success: true,
+      data: { ...job1, notes: "第一版复盘" },
+      error: null,
+    });
+    await waitFor(() => expect(patches).toHaveLength(2));
+    // Stale first response must NOT notify parent while newer write is queued
+    expect(onJobUpdated).not.toHaveBeenCalled();
+
+    resolvers[1]({
+      success: true,
+      data: { ...job1, notes: "第一版复盘", interview_at: "周五 15:00 一面" },
+      error: null,
+    });
+    await waitFor(() => expect(onJobUpdated).toHaveBeenCalledTimes(1));
+    expect(onJobUpdated).toHaveBeenCalledWith(
+      expect.objectContaining({ interview_at: "周五 15:00 一面" }),
+    );
+  });
 });

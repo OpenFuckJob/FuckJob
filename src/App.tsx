@@ -1,8 +1,10 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Alert, App as AntdApp, Badge, Button, ConfigProvider, Spin, Tooltip, Typography, theme as antdTheme } from "antd";
+import zhCN from "antd/locale/zh_CN";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import "./App.css";
+import { ErrorBoundary } from "@/components/ErrorBoundary";
 import {
   IconBellAlert,
   IconKanbanFlow,
@@ -13,14 +15,19 @@ import {
   IconSystemTheme,
   OfferFlowLogo,
 } from "@/components/icons";
-import { useAppConfig } from "@/hooks/useAppConfig";
+import { useAppConfig, type AppConfigSaveInput } from "@/hooks/useAppConfig";
 import { useJobDataRefresh } from "@/hooks/useJobDataRefresh";
 import { mergeUniqueKeywords } from "@/lib/blacklist-presets";
 import { mergeRulePackIntoConfig, parseSanitizedRulePack } from "@/lib/rule-pack";
 import { THEME_MODE_LABELS, useThemeMode, type ThemeMode } from "@/lib/theme";
 import { commandErrorMessage, type CommandResult } from "@/types/command";
 import type {
+  CompanyReplyStats,
+  CrossPlatformSibling,
+  ExtractedInterviewHint,
+  InterviewRound,
   JobListItem,
+  OfferPackage,
   OverviewRecommendation,
   PlatformSyncMeta,
   SyncStatusSummary,
@@ -75,7 +82,7 @@ import {
 } from "@/types/app-config";
 import type { ConfigViewMode, JobFilterTab } from "@/view/config";
 import type { QuickFilter } from "@/view/job-data";
-import { DesktopRuntimePrefsContext } from "@/view/config/NotificationSection";
+import { DesktopRuntimePrefsContext } from "@/context/desktopRuntimePrefs";
 import WorkspacePage, { resolveSkipChipTarget } from "@/view/workspace";
 import { useManualReview } from "@/hooks/useManualReview";
 import { AutoUpdaterModal, UpdaterProvider } from "@/lib/updater";
@@ -128,56 +135,189 @@ function isSameJsonPayload<T>(prev: T, next: T): boolean {
   return JSON.stringify(prev) === JSON.stringify(next);
 }
 
-function areJobListsEqual(prev: JobListItem[], next: JobListItem[]): boolean {
-  if (prev === next) return true;
-  if (prev.length !== next.length) return false;
-  for (let i = 0; i < prev.length; i += 1) {
-    const a = prev[i];
-    const b = next[i];
-    if (a === b) continue;
+function areStringArraysEqual(a?: string[] | null, b?: string[] | null): boolean {
+  if (a === b) return true;
+  const lenA = a?.length ?? 0;
+  const lenB = b?.length ?? 0;
+  if (lenA !== lenB) return false;
+  if (lenA === 0) return true;
+  for (let i = 0; i < lenA; i += 1) {
+    if (a![i] !== b![i]) return false;
+  }
+  return true;
+}
+
+function areInterviewRoundsEqual(
+  a?: InterviewRound[] | null,
+  b?: InterviewRound[] | null,
+): boolean {
+  if (a === b) return true;
+  const lenA = a?.length ?? 0;
+  const lenB = b?.length ?? 0;
+  if (lenA !== lenB) return false;
+  if (lenA === 0) return true;
+  for (let i = 0; i < lenA; i += 1) {
+    const x = a![i];
+    const y = b![i];
+    if (x === y) continue;
     if (
-      a.id !== b.id ||
-      a.updated_at !== b.updated_at ||
-      a.created_at !== b.created_at ||
-      a.communication_status !== b.communication_status ||
-      a.effective_stage !== b.effective_stage ||
-      a.pipeline_stage !== b.pipeline_stage ||
-      a.unread_count !== b.unread_count ||
-      a.is_reply !== b.is_reply ||
-      a.is_send_resume !== b.is_send_resume ||
-      a.resume_delivery_pending !== b.resume_delivery_pending ||
-      a.latest_message !== b.latest_message ||
-      a.latest_message_at !== b.latest_message_at ||
-      a.latest_message_received !== b.latest_message_received ||
-      a.platform_status_tag !== b.platform_status_tag ||
-      a.interview_at !== b.interview_at ||
-      a.notes !== b.notes ||
-      a.title !== b.title ||
-      a.company_name !== b.company_name ||
-      a.salary !== b.salary ||
-      a.location !== b.location ||
-      a.recruiter_active_time !== b.recruiter_active_time ||
-      a.pre_match_score !== b.pre_match_score ||
-      a.pre_match_reason !== b.pre_match_reason ||
-      a.search_query !== b.search_query ||
-      a.greet_mode !== b.greet_mode ||
-      a.greet_variant !== b.greet_variant ||
-      a.detail !== b.detail ||
-      a.source_url !== b.source_url ||
-      JSON.stringify(a.interview_rounds ?? null) !== JSON.stringify(b.interview_rounds ?? null) ||
-      JSON.stringify(a.offer_package ?? null) !== JSON.stringify(b.offer_package ?? null) ||
-      JSON.stringify(a.tags ?? null) !== JSON.stringify(b.tags ?? null) ||
-      JSON.stringify(a.extracted_interview_hint ?? null) !==
-        JSON.stringify(b.extracted_interview_hint ?? null) ||
-      JSON.stringify(a.cross_platform_siblings ?? null) !==
-        JSON.stringify(b.cross_platform_siblings ?? null) ||
-      JSON.stringify(a.company_reply_stats ?? null) !==
-        JSON.stringify(b.company_reply_stats ?? null)
+      x.id !== y.id ||
+      x.round_name !== y.round_name ||
+      (x.scheduled_at ?? null) !== (y.scheduled_at ?? null) ||
+      (x.interviewer ?? null) !== (y.interviewer ?? null) ||
+      (x.meeting_link ?? null) !== (y.meeting_link ?? null) ||
+      (x.outcome ?? null) !== (y.outcome ?? null) ||
+      (x.notes ?? null) !== (y.notes ?? null)
     ) {
       return false;
     }
   }
   return true;
+}
+
+function areOfferPackagesEqual(
+  a?: OfferPackage | null,
+  b?: OfferPackage | null,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    (a.base_monthly_k ?? null) === (b.base_monthly_k ?? null) &&
+    (a.months ?? null) === (b.months ?? null) &&
+    (a.bonus_note ?? null) === (b.bonus_note ?? null) &&
+    (a.equity_note ?? null) === (b.equity_note ?? null) &&
+    (a.sign_on_note ?? null) === (b.sign_on_note ?? null) &&
+    (a.commute_note ?? null) === (b.commute_note ?? null) &&
+    (a.deadline ?? null) === (b.deadline ?? null)
+  );
+}
+
+function areInterviewHintsEqual(
+  a?: ExtractedInterviewHint | null,
+  b?: ExtractedInterviewHint | null,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.suggested_time === b.suggested_time &&
+    (a.meeting_link ?? null) === (b.meeting_link ?? null) &&
+    a.source_excerpt === b.source_excerpt
+  );
+}
+
+function areSiblingsEqual(
+  a?: CrossPlatformSibling[] | null,
+  b?: CrossPlatformSibling[] | null,
+): boolean {
+  if (a === b) return true;
+  const lenA = a?.length ?? 0;
+  const lenB = b?.length ?? 0;
+  if (lenA !== lenB) return false;
+  if (lenA === 0) return true;
+  for (let i = 0; i < lenA; i += 1) {
+    const x = a![i];
+    const y = b![i];
+    if (x === y) continue;
+    if (
+      x.id !== y.id ||
+      x.platform !== y.platform ||
+      x.title !== y.title ||
+      (x.stage ?? null) !== (y.stage ?? null) ||
+      x.is_rejected !== y.is_rejected ||
+      x.created_at !== y.created_at
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function areCompanyReplyStatsEqual(
+  a?: CompanyReplyStats | null,
+  b?: CompanyReplyStats | null,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.total_jobs === b.total_jobs &&
+    a.replied_jobs === b.replied_jobs &&
+    a.rejected_jobs === b.rejected_jobs &&
+    a.reply_rate === b.reply_rate
+  );
+}
+
+function isJobListItemEqual(a: JobListItem, b: JobListItem): boolean {
+  if (a === b) return true;
+  return (
+    a.id === b.id &&
+    a.updated_at === b.updated_at &&
+    a.created_at === b.created_at &&
+    a.communication_status === b.communication_status &&
+    a.effective_stage === b.effective_stage &&
+    a.pipeline_stage === b.pipeline_stage &&
+    a.unread_count === b.unread_count &&
+    a.is_reply === b.is_reply &&
+    a.is_send_resume === b.is_send_resume &&
+    a.resume_delivery_pending === b.resume_delivery_pending &&
+    a.latest_message === b.latest_message &&
+    a.latest_message_at === b.latest_message_at &&
+    a.latest_message_received === b.latest_message_received &&
+    a.hr_read === b.hr_read &&
+    a.platform_status_tag === b.platform_status_tag &&
+    a.interview_at === b.interview_at &&
+    a.notes === b.notes &&
+    a.title === b.title &&
+    a.company_name === b.company_name &&
+    a.salary === b.salary &&
+    a.location === b.location &&
+    a.recruiter_active_time === b.recruiter_active_time &&
+    a.pre_match_score === b.pre_match_score &&
+    a.pre_match_reason === b.pre_match_reason &&
+    a.search_query === b.search_query &&
+    a.source_kind === b.source_kind &&
+    a.greet_mode === b.greet_mode &&
+    a.greet_variant === b.greet_variant &&
+    a.detail === b.detail &&
+    a.source_url === b.source_url &&
+    areStringArraysEqual(a.tags, b.tags) &&
+    areInterviewRoundsEqual(a.interview_rounds, b.interview_rounds) &&
+    areOfferPackagesEqual(a.offer_package, b.offer_package) &&
+    areInterviewHintsEqual(a.extracted_interview_hint, b.extracted_interview_hint) &&
+    areSiblingsEqual(a.cross_platform_siblings, b.cross_platform_siblings) &&
+    areCompanyReplyStatsEqual(a.company_reply_stats, b.company_reply_stats)
+  );
+}
+
+/**
+ * 按 id 做结构共享合并：未变更的岗位严格复用原对象引用，避免单条变动时
+ * 全量 JobKanbanCard 的 React.memo 失效；全列表未变时直接返回旧数组引用。
+ */
+export function reconcileJobLists(
+  prev: JobListItem[],
+  next: JobListItem[],
+): JobListItem[] {
+  if (prev === next) return prev;
+  if (prev.length === 0) return next;
+  const prevById = new Map<string, JobListItem>();
+  for (const item of prev) {
+    prevById.set(item.id, item);
+  }
+  let allSame = prev.length === next.length;
+  const merged = new Array<JobListItem>(next.length);
+  for (let i = 0; i < next.length; i += 1) {
+    const candidate = next[i];
+    const existing = prevById.get(candidate.id);
+    if (existing && isJobListItemEqual(existing, candidate)) {
+      merged[i] = existing;
+      if (allSame && prev[i] !== existing) {
+        allSame = false;
+      }
+    } else {
+      merged[i] = candidate;
+      allSame = false;
+    }
+  }
+  return allSame ? prev : merged;
 }
 
 function MainShell({
@@ -195,7 +335,7 @@ function MainShell({
 }: {
   config: AppRuntimeConfig;
   update: (fn: (c: AppRuntimeConfig) => AppRuntimeConfig) => void;
-  save: (next?: AppRuntimeConfig) => Promise<boolean>;
+  save: (next?: AppConfigSaveInput) => Promise<boolean>;
   status: "idle" | "loading" | "saved" | "error";
   message: string;
   dirty: boolean;
@@ -338,7 +478,7 @@ function MainShell({
             const sorted = [...jobsRes.data].sort((a, b) =>
               b.created_at.localeCompare(a.created_at),
             );
-            setCachedJobs((prev) => (areJobListsEqual(prev, sorted) ? prev : sorted));
+            setCachedJobs((prev) => reconcileJobLists(prev, sorted));
             setJobsLoaded(true);
           }
           if (syncRes?.success && syncRes.data) {
@@ -406,23 +546,44 @@ function MainShell({
     return request;
   }, []);
 
-  // 全局唯一任务状态轮询源：工作台与顶栏共享同一份任务列表，避免重复 IPC 轮询
+  // 全局唯一任务状态轮询源：工作台与顶栏共享同一份任务列表，避免重复 IPC 轮询；窗口隐藏入托盘时暂停
   useEffect(() => {
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const clearTimer = () => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+    };
     const poll = async () => {
+      if (disposed || document.hidden) return;
       await refreshTasks();
       const nextDelay = hasRunningTaskRef.current
         ? 2000
         : activeTabRef.current === "workspace"
           ? 4000
           : 10000;
-      if (!disposed) timer = setTimeout(() => void poll(), nextDelay);
+      if (!disposed && !document.hidden) {
+        timer = setTimeout(() => void poll(), nextDelay);
+      }
     };
-    void poll();
+    const handleVisibility = () => {
+      if (document.hidden) {
+        clearTimer();
+      } else {
+        clearTimer();
+        void poll();
+      }
+    };
+    if (!document.hidden) {
+      void poll();
+    }
+    document.addEventListener("visibilitychange", handleVisibility);
     return () => {
       disposed = true;
-      if (timer) clearTimeout(timer);
+      clearTimer();
+      document.removeEventListener("visibilitychange", handleVisibility);
     };
   }, [refreshTasks]);
 
@@ -689,6 +850,23 @@ function MainShell({
   );
   const merge = <K extends keyof AppRuntimeConfig>(key: K, next: Partial<AppRuntimeConfig[K]>) =>
     update((c) => ({ ...c, [key]: { ...(c[key] as object), ...next } }));
+  const updateProfileById = useCallback(
+    (profileId: string, mutate: (profile: JobProfile) => JobProfile) =>
+      update((c) => {
+        const currentProfiles = getJobProfiles(c);
+        const exists = currentProfiles.some((profile) => profile.id === profileId);
+        if (!exists) return c;
+        const nextProfiles = currentProfiles.map((profile) =>
+          profile.id === profileId ? mutate(profile) : profile,
+        );
+        return {
+          ...c,
+          job_profiles: nextProfiles,
+          default_job_profile_id: c.default_job_profile_id || profileId,
+        };
+      }),
+    [update],
+  );
   const updateActiveProfile = useCallback(
     (mutate: (profile: JobProfile) => JobProfile) =>
       update((c) => {
@@ -841,29 +1019,35 @@ function MainShell({
       const currentActiveProfile =
         currentProfiles.find((profile) => profile.id === activeProfileIdRef.current) ??
         getDefaultJobProfile(currentConfig);
-      const defaultProfileId =
-        currentConfig.default_job_profile_id || currentActiveProfile.id;
       const payload = rec.action_payload?.trim() ?? "";
 
       const persistProfileMutations = async (
-        nextProfiles: JobProfile[],
+        mutateProfiles: (latestProfiles: JobProfile[]) => JobProfile[],
         successMessage: string,
       ): Promise<boolean> => {
-        const nextDefault =
-          nextProfiles.find((profile) => profile.id === defaultProfileId) ??
-          nextProfiles[0];
-        const nextConfig: AppRuntimeConfig = {
-          ...currentConfig,
-          job_profiles: nextProfiles,
-          default_job_profile_id: defaultProfileId,
-          ...(nextDefault
-            ? {
-                job_filter_config: nextDefault.job_filter_config,
-                greet_config: nextDefault.greet_config,
-              }
-            : {}),
-        };
-        const persisted = await saveRef.current(nextConfig);
+        const persisted = await saveRef.current((latestConfig) => {
+          const latestProfiles = getJobProfiles(latestConfig);
+          const nextProfiles = mutateProfiles(latestProfiles);
+          const latestActive =
+            nextProfiles.find((profile) => profile.id === activeProfileIdRef.current) ??
+            getDefaultJobProfile(latestConfig);
+          const defaultProfileId =
+            latestConfig.default_job_profile_id || latestActive.id;
+          const nextDefault =
+            nextProfiles.find((profile) => profile.id === defaultProfileId) ??
+            nextProfiles[0];
+          return {
+            ...latestConfig,
+            job_profiles: nextProfiles,
+            default_job_profile_id: defaultProfileId,
+            ...(nextDefault
+              ? {
+                  job_filter_config: nextDefault.job_filter_config,
+                  greet_config: nextDefault.greet_config,
+                }
+              : {}),
+          };
+        });
         if (!persisted) {
           messageApi.warning("配置保存受阻，请前往「求职设置」检查后重试");
           return false;
@@ -885,26 +1069,30 @@ function MainShell({
             const firstMatched = findVariant(matchedProfiles[0])!;
             const matchedLabel = firstMatched.name.trim() || firstMatched.id;
             const matchedIdSet = new Set(matchedProfiles.map((profile) => profile.id));
-            const nextProfiles = currentProfiles.map((profile) => {
-              if (!matchedIdSet.has(profile.id)) return profile;
-              const variants = profile.greet_config.variants ?? [];
-              const matched = findVariant(profile)!;
-              return {
-                ...profile,
-                greet_config: {
-                  ...profile.greet_config,
-                  variants: variants.map((v) => ({
-                    ...v,
-                    enabled: v.id === matched.id,
-                  })),
-                },
-              };
-            });
             const successMsg =
               matchedProfiles.length > 1
                 ? `已仅启用开场白变体「${matchedLabel}」 · ${matchedProfiles.length} 个方案`
                 : `已仅启用开场白变体「${matchedLabel}」`;
-            return persistProfileMutations(nextProfiles, successMsg);
+            return persistProfileMutations(
+              (latestProfiles) =>
+                latestProfiles.map((profile) => {
+                  if (!matchedIdSet.has(profile.id)) return profile;
+                  const variants = profile.greet_config.variants ?? [];
+                  const matched = findVariant(profile);
+                  if (!matched) return profile;
+                  return {
+                    ...profile,
+                    greet_config: {
+                      ...profile.greet_config,
+                      variants: variants.map((v) => ({
+                        ...v,
+                        enabled: v.id === matched.id,
+                      })),
+                    },
+                  };
+                }),
+              successMsg,
+            );
           }
         }
         handleOpenConfig("greet", "advanced");
@@ -919,28 +1107,33 @@ function MainShell({
               .map((q) => q.trim())
               .filter(Boolean);
           const normalizedTarget = payload.toLowerCase();
-          let updatedCount = 0;
-          const nextProfiles = currentProfiles.map((profile) => {
+          const updatedCount = currentProfiles.filter((profile) => {
             const currentQueries = splitQueries(profile.job_filter_config.query);
-            const remaining = currentQueries.filter(
-              (q) => q.toLowerCase() !== normalizedTarget,
-            );
-            if (remaining.length === currentQueries.length) return profile;
-            updatedCount += 1;
-            return {
-              ...profile,
-              job_filter_config: {
-                ...profile.job_filter_config,
-                query: remaining.join("、") || null,
-              },
-            };
-          });
+            return currentQueries.some((q) => q.toLowerCase() === normalizedTarget);
+          }).length;
           if (updatedCount > 0) {
             const successMsg =
               updatedCount > 1
                 ? `已移出搜索词「${payload}」 · ${updatedCount} 个方案`
                 : `已移出搜索词「${payload}」`;
-            return persistProfileMutations(nextProfiles, successMsg);
+            return persistProfileMutations(
+              (latestProfiles) =>
+                latestProfiles.map((profile) => {
+                  const currentQueries = splitQueries(profile.job_filter_config.query);
+                  const remaining = currentQueries.filter(
+                    (q) => q.toLowerCase() !== normalizedTarget,
+                  );
+                  if (remaining.length === currentQueries.length) return profile;
+                  return {
+                    ...profile,
+                    job_filter_config: {
+                      ...profile.job_filter_config,
+                      query: remaining.join("、") || null,
+                    },
+                  };
+                }),
+              successMsg,
+            );
           }
         }
         handleOpenConfig("job", "advanced");
@@ -948,6 +1141,7 @@ function MainShell({
       }
 
       if (rec.kind === "lower_threshold" || rec.kind === "raise_threshold") {
+        const targetProfileId = currentActiveProfile.id;
         const current =
           currentActiveProfile.job_filter_config.semantic_match_threshold ??
           DEFAULT_SEMANTIC_MATCH_THRESHOLD;
@@ -964,26 +1158,29 @@ function MainShell({
           MAX_SEMANTIC_MATCH_THRESHOLD,
           Math.max(MIN_SEMANTIC_MATCH_THRESHOLD, rawNext),
         );
-        const nextProfiles = currentProfiles.map((profile) =>
-          profile.id === currentActiveProfile.id
-            ? {
-                ...profile,
-                job_filter_config: {
-                  ...profile.job_filter_config,
-                  semantic_match_threshold: next,
-                  ...(rec.kind === "raise_threshold"
-                    ? { enable_semantic_filter: true }
-                    : {}),
-                },
-              }
-            : profile,
-        );
         const successMsg =
           rec.kind === "raise_threshold" &&
           !currentActiveProfile.job_filter_config.enable_semantic_filter
             ? `已开启 AI 初筛并将阈值调整为 ${next} 分`
             : `AI 初筛阈值已调整为 ${next} 分`;
-        return persistProfileMutations(nextProfiles, successMsg);
+        return persistProfileMutations(
+          (latestProfiles) =>
+            latestProfiles.map((profile) =>
+              profile.id === targetProfileId
+                ? {
+                    ...profile,
+                    job_filter_config: {
+                      ...profile.job_filter_config,
+                      semantic_match_threshold: next,
+                      ...(rec.kind === "raise_threshold"
+                        ? { enable_semantic_filter: true }
+                        : {}),
+                    },
+                  }
+                : profile,
+            ),
+          successMsg,
+        );
       }
 
       handleOpenConfig("job", "advanced");
@@ -1044,8 +1241,9 @@ function MainShell({
       }}
       onOpenLlmConfig={openLlm}
       onOpenAgentTraces={openAgentTraces}
+      updateProfileById={updateProfileById}
       updateLlm={(llm_config) => update((c) => ({ ...c, llm_config }))}
-      persistLlm={async (llm_config) => save({ ...config, llm_config })}
+      persistLlm={async (llm_config) => save((current) => ({ ...current, llm_config }))}
       updateLlmEnabled={(llm_enabled) => update((c) => ({ ...c, llm_enabled }))}
       updateLlmFallbacks={(llm_fallbacks) => update((c) => ({ ...c, llm_fallbacks }))}
       updateLlmRetryConfig={(llm_retry_config) => update((c) => ({ ...c, llm_retry_config }))}
@@ -1387,60 +1585,69 @@ function MainShell({
         </div>
       </header>
       <section className={`app-content${activeTab === "config" ? " is-frameless" : ""}`}>
-        {content}
+        <ErrorBoundary variant="section" resetKey={activeTab}>
+          {content}
+        </ErrorBoundary>
       </section>
       {commandPaletteOpen && (
-        <Suspense fallback={null}>
-          <CommandPalette
-            open={commandPaletteOpen}
-            onClose={closeCommandPalette}
-            profiles={profiles}
-            activeProfileId={activeProfile.id}
-            jobs={cachedJobs}
-            onSyncPlatform={handleSyncPlatformFromPalette}
-            onOpenInsights={openInsights}
-            onOpenManualReview={openReviewDrawer}
-            onOpenQuickFilter={openQuickFilter}
-            onOpenInterviewAgenda={openInterviewAgenda}
-            onOpenOfferComparison={openOfferComparison}
-            onOpenDecisionAudit={openDecisionAudit}
-            onSendDailyDigest={handleSendDailyDigestFromPalette}
-            onStopAllTasks={handleStopAllTasksFromPalette}
-            onCycleTheme={handleCycleTheme}
-            onNavigateTab={navigate}
-            onSelectProfile={handleSelectProfileFromPalette}
-            onInspectJob={inspectJob}
-          />
-        </Suspense>
+        <ErrorBoundary variant="section" resetKey="command-palette" onReset={closeCommandPalette}>
+          <Suspense fallback={null}>
+            <CommandPalette
+              open={commandPaletteOpen}
+              onClose={closeCommandPalette}
+              profiles={profiles}
+              activeProfileId={activeProfile.id}
+              jobs={cachedJobs}
+              onSyncPlatform={handleSyncPlatformFromPalette}
+              onOpenInsights={openInsights}
+              onOpenManualReview={openReviewDrawer}
+              onOpenQuickFilter={openQuickFilter}
+              onOpenInterviewAgenda={openInterviewAgenda}
+              onOpenOfferComparison={openOfferComparison}
+              onOpenDecisionAudit={openDecisionAudit}
+              onSendDailyDigest={handleSendDailyDigestFromPalette}
+              onStopAllTasks={handleStopAllTasksFromPalette}
+              onCycleTheme={handleCycleTheme}
+              onNavigateTab={navigate}
+              onSelectProfile={handleSelectProfileFromPalette}
+              onInspectJob={inspectJob}
+            />
+          </Suspense>
+        </ErrorBoundary>
       )}
       {reviewDrawerMounted && (
-        <Suspense fallback={null}>
-          <ManualReviewDrawer
-            open={reviewDrawerOpen}
-            onClose={closeReviewDrawer}
-            records={manualReview.records}
-            loading={manualReview.loading}
-            onResolve={(record) => void manualReview.resolve(record)}
-            onClear={() => void manualReview.clear()}
-            onRefresh={() => void manualReview.refresh()}
-            onOpenConversation={(jobId) => {
-              setReviewDrawerOpen(false);
-              openConversation(jobId);
-            }}
-          />
-        </Suspense>
+        <ErrorBoundary variant="section" resetKey={reviewDrawerOpen ? "review-open" : "review-closed"} onReset={closeReviewDrawer}>
+          <Suspense fallback={null}>
+            <ManualReviewDrawer
+              open={reviewDrawerOpen}
+              onClose={closeReviewDrawer}
+              records={manualReview.records}
+              loading={manualReview.loading}
+              onResolve={(record) => void manualReview.resolve(record)}
+              onClear={() => void manualReview.clear()}
+              onRefresh={() => void manualReview.refresh()}
+              onOpenConversation={(jobId) => {
+                setReviewDrawerOpen(false);
+                openConversation(jobId);
+              }}
+            />
+          </Suspense>
+        </ErrorBoundary>
       )}
       {auditDrawerMounted && (
-        <Suspense fallback={null}>
-          <DecisionAuditDrawer
-            open={auditDrawerOpen}
-            onClose={closeAuditDrawer}
-            initialTab={decisionAuditTab}
-            onBlacklistCompany={blacklistCompany}
-            onAddExcludeKeyword={addExcludeKeyword}
-            onAdjustRule={handleAdjustAuditRule}
-          />
-        </Suspense>
+        <ErrorBoundary variant="section" resetKey={auditDrawerOpen ? "audit-open" : "audit-closed"} onReset={closeAuditDrawer}>
+          <Suspense fallback={null}>
+            <DecisionAuditDrawer
+              open={auditDrawerOpen}
+              onClose={closeAuditDrawer}
+              initialTab={decisionAuditTab}
+              globalCompanyBlacklist={config.global_company_blacklist}
+              onBlacklistCompany={blacklistCompany}
+              onAddExcludeKeyword={addExcludeKeyword}
+              onAdjustRule={handleAdjustAuditRule}
+            />
+          </Suspense>
+        </ErrorBoundary>
       )}
     </main>
   );
@@ -1519,36 +1726,38 @@ export default function App() {
   }
 
   return (
-    <ConfigProvider theme={antdConfigTheme}>
+    <ConfigProvider theme={antdConfigTheme} locale={zhCN}>
       <AntdApp>
-        <UpdaterProvider>
-          <AutoUpdaterModal />
-          {!app.config.onboarding_completed ? (
-            <Suspense
-              fallback={
-                <main className="app-loading">
-                  <Spin size="large" />
-                </main>
-              }
-            >
-              <Onboarding config={app.config} onFinish={app.save} />
-            </Suspense>
-          ) : (
-            <MainShell
-              config={app.config}
-              update={app.updateConfig}
-              save={app.save}
-              status={app.status}
-              message={app.message}
-              dirty={app.dirty}
-              importConfig={app.importConfig}
-              exportConfig={app.exportConfig}
-              onConfigImported={app.load}
-              themeMode={themeMode}
-              onCycleTheme={cycleMode}
-            />
-          )}
-        </UpdaterProvider>
+        <ErrorBoundary variant="app">
+          <UpdaterProvider>
+            <AutoUpdaterModal />
+            {!app.config.onboarding_completed ? (
+              <Suspense
+                fallback={
+                  <main className="app-loading">
+                    <Spin size="large" />
+                  </main>
+                }
+              >
+                <Onboarding config={app.config} onFinish={app.save} />
+              </Suspense>
+            ) : (
+              <MainShell
+                config={app.config}
+                update={app.updateConfig}
+                save={app.save}
+                status={app.status}
+                message={app.message}
+                dirty={app.dirty}
+                importConfig={app.importConfig}
+                exportConfig={app.exportConfig}
+                onConfigImported={app.load}
+                themeMode={themeMode}
+                onCycleTheme={cycleMode}
+              />
+            )}
+          </UpdaterProvider>
+        </ErrorBoundary>
       </AntdApp>
     </ConfigProvider>
   );

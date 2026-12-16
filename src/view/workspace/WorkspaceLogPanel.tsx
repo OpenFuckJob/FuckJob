@@ -103,14 +103,35 @@ export const WorkspaceLogPanel = memo(function WorkspaceLogPanel({
     if (collapsed) return;
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const pollLog = async () => {
-      await refreshLog();
-      if (!disposed) timer = setTimeout(() => void pollLog(), 2000);
+    const clearTimer = () => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
     };
-    void pollLog();
+    const pollLog = async () => {
+      if (disposed || document.hidden) return;
+      await refreshLog();
+      if (!disposed && !document.hidden) {
+        timer = setTimeout(() => void pollLog(), 2000);
+      }
+    };
+    const handleVisibility = () => {
+      if (document.hidden) {
+        clearTimer();
+      } else {
+        clearTimer();
+        void pollLog();
+      }
+    };
+    if (!document.hidden) {
+      void pollLog();
+    }
+    document.addEventListener("visibilitychange", handleVisibility);
     return () => {
       disposed = true;
-      if (timer) clearTimeout(timer);
+      clearTimer();
+      document.removeEventListener("visibilitychange", handleVisibility);
     };
   }, [collapsed, refreshLog]);
 
@@ -125,6 +146,10 @@ export const WorkspaceLogPanel = memo(function WorkspaceLogPanel({
   const filteredLogLines = useMemo(
     () => filterLogLines(visibleLogContent, selectedTaskId, logLevelFilter, logSearch),
     [logLevelFilter, logSearch, selectedTaskId, visibleLogContent],
+  );
+  const renderedLogEntries = useMemo(
+    () => filteredLogLines.map((line) => ({ line, level: parseLogLineLevel(line) })),
+    [filteredLogLines],
   );
 
   const handleLogScroll = useCallback(() => {
@@ -285,9 +310,9 @@ export const WorkspaceLogPanel = memo(function WorkspaceLogPanel({
               {hasVisibleContent ? "// 当前过滤条件下无匹配日志" : "// 暂无运行日志..."}
             </span>
           ) : (
-            filteredLogLines.map((line, index) => (
-              <span key={index} className={`ws-log-line is-${parseLogLineLevel(line)}`}>
-                {line}
+            renderedLogEntries.map((entry, index) => (
+              <span key={index} className={`ws-log-line is-${entry.level}`}>
+                {entry.line}
                 {"\n"}
               </span>
             ))

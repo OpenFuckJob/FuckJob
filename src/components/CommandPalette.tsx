@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useCallback, useDeferredValue, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { App as AntdApp } from "antd";
 import { invoke } from "@tauri-apps/api/core";
 import {
@@ -107,11 +107,8 @@ function scoreToken(token: string, text: string): number {
   return Math.max(1, score - Math.min(cursor - token.length, 30));
 }
 
-export function fuzzyScore(query: string, candidate: string): number {
-  const normalizedQuery = query.trim().toLowerCase();
-  if (!normalizedQuery) return 1;
-  const normalizedCandidate = candidate.toLowerCase();
-  const tokens = normalizedQuery.split(/\s+/).filter(Boolean);
+function scoreNormalizedTokens(tokens: string[], normalizedCandidate: string): number {
+  if (tokens.length === 0) return 1;
   let total = 0;
   for (const token of tokens) {
     const tokenScore = scoreToken(token, normalizedCandidate);
@@ -119,6 +116,14 @@ export function fuzzyScore(query: string, candidate: string): number {
     total += tokenScore;
   }
   return total;
+}
+
+export function fuzzyScore(query: string, candidate: string): number {
+  const normalizedQuery = query.trim().toLowerCase();
+  if (!normalizedQuery) return 1;
+  const normalizedCandidate = candidate.toLowerCase();
+  const tokens = normalizedQuery.split(/\s+/).filter(Boolean);
+  return scoreNormalizedTokens(tokens, normalizedCandidate);
 }
 
 function resolvePlatformKind(platform?: string, id = ""): PlatformKind {
@@ -168,6 +173,7 @@ export default function CommandPalette({
   onInspectJob,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState("");
+  const deferredQuery = useDeferredValue(query);
   const [activeIndex, setActiveIndex] = useState(0);
   const [remoteHitsState, setRemoteHitsState] = useState<{
     query: string;
@@ -279,7 +285,39 @@ export default function CommandPalette({
     };
   }, [open]);
 
+  const { indexedJobs, jobsById } = useMemo(() => {
+    const byId = new Map<string, JobListItem>();
+    const indexed = jobs.map((job) => {
+      byId.set(job.id, job);
+      const notesText = job.notes?.trim() ?? "";
+      const latestMsgText = job.latest_message?.trim() ?? "";
+      const tagsText = (job.tags ?? []).join(" ").trim();
+      return {
+        job,
+        titleLower: job.title.toLowerCase(),
+        companyLower: job.company_name.toLowerCase(),
+        combinedLower: `${job.company_name} ${job.title}`.toLowerCase(),
+        notesText,
+        notesLower: notesText.toLowerCase(),
+        latestMsgText,
+        latestMsgLower: latestMsgText.toLowerCase(),
+        tagsText,
+        tagsLower: tagsText.toLowerCase(),
+        platform: resolvePlatformKind(job.platform, job.id),
+        salary: job.salary?.trim() || undefined,
+        unreadCount: job.unread_count ?? 0,
+        updatedAt: job.updated_at || job.created_at,
+      };
+    });
+    return { indexedJobs: indexed, jobsById: byId };
+  }, [jobs]);
+
   const sections = useMemo(() => {
+    const trimmedQuery = deferredQuery.trim();
+    const normalizedQuery = trimmedQuery.toLowerCase();
+    const queryTokens = normalizedQuery ? normalizedQuery.split(/\s+/).filter(Boolean) : [];
+    const hasQuery = queryTokens.length > 0;
+
     const quickActions: PaletteItem[] = [
       {
         id: "action:sync-boss",
@@ -449,10 +487,12 @@ export default function CommandPalette({
     const matchedActions = quickActions
       .map((item) => ({
         item,
-        score: Math.max(
-          fuzzyScore(query, item.title),
-          fuzzyScore(query, item.keywords),
-        ),
+        score: hasQuery
+          ? Math.max(
+              scoreNormalizedTokens(queryTokens, item.title.toLowerCase()),
+              scoreNormalizedTokens(queryTokens, item.keywords.toLowerCase()),
+            )
+          : 1,
       }))
       .filter((entry) => entry.score > 0)
       .sort((a, b) => b.score - a.score)
@@ -462,10 +502,15 @@ export default function CommandPalette({
     const matchedProfiles: PaletteItem[] = activeProfiles
       .map((profile) => {
         const title = `切换方案 · ${profile.name}`;
-        const score = Math.max(
-          fuzzyScore(query, title),
-          fuzzyScore(query, `${profile.name} 方案 profile ${profile.job_filter_config.query ?? ""}`),
-        );
+        const score = hasQuery
+          ? Math.max(
+              scoreNormalizedTokens(queryTokens, title.toLowerCase()),
+              scoreNormalizedTokens(
+                queryTokens,
+                `${profile.name} 方案 profile ${profile.job_filter_config.query ?? ""}`.toLowerCase(),
+              ),
+            )
+          : 1;
         return { profile, title, score };
       })
       .filter((entry) => entry.score > 0)
@@ -480,13 +525,10 @@ export default function CommandPalette({
         onSelect: () => onSelectProfile(profile.id),
       }));
 
-    const trimmedQuery = query.trim();
-    const hasQuery = trimmedQuery.length > 0;
     const activeRemoteHits =
       trimmedQuery.length >= 2 && remoteHitsState.query === trimmedQuery
         ? remoteHitsState.hits
         : [];
-    const jobsById = new Map<string, JobListItem>(jobs.map((job) => [job.id, job]));
 
     interface MergedJobCandidate {
       jobId: string;
@@ -503,24 +545,30 @@ export default function CommandPalette({
 
     const mergedJobs = new Map<string, MergedJobCandidate>();
 
-    for (const job of jobs) {
-      const titleScore = hasQuery ? fuzzyScore(query, job.title) : 1;
-      const companyScore = hasQuery ? fuzzyScore(query, job.company_name) : 1;
-      const combinedScore = hasQuery ? fuzzyScore(query, `${job.company_name} ${job.title}`) : 1;
-      const primaryScore = hasQuery ? Math.max(titleScore, companyScore, combinedScore) : 1;
-
-      const notesText = job.notes?.trim() ?? "";
-      const latestMsgText = job.latest_message?.trim() ?? "";
-      const tagsText = (job.tags ?? []).join(" ").trim();
-      const notesScore = hasQuery && notesText ? fuzzyScore(query, notesText) : 0;
-      const latestMsgScore = hasQuery && latestMsgText ? fuzzyScore(query, latestMsgText) : 0;
-      const tagsScore = hasQuery && tagsText ? fuzzyScore(query, tagsText) : 0;
+    for (const entry of indexedJobs) {
+      const { job } = entry;
+      const primaryScore = hasQuery
+        ? Math.max(
+            scoreNormalizedTokens(queryTokens, entry.titleLower),
+            scoreNormalizedTokens(queryTokens, entry.companyLower),
+            scoreNormalizedTokens(queryTokens, entry.combinedLower),
+          )
+        : 1;
 
       let score = primaryScore;
       let matchFieldLabel: string | undefined;
       let snippet: string | undefined;
 
       if (hasQuery && primaryScore <= 0) {
+        const tagsScore = entry.tagsLower
+          ? scoreNormalizedTokens(queryTokens, entry.tagsLower)
+          : 0;
+        const notesScore = entry.notesLower
+          ? scoreNormalizedTokens(queryTokens, entry.notesLower)
+          : 0;
+        const latestMsgScore = entry.latestMsgLower
+          ? scoreNormalizedTokens(queryTokens, entry.latestMsgLower)
+          : 0;
         if (tagsScore >= notesScore && tagsScore >= latestMsgScore && tagsScore > 0) {
           score = Math.max(1, Math.round(tagsScore * 0.9));
           matchFieldLabel = formatWorkspaceSearchField("tags");
@@ -528,11 +576,11 @@ export default function CommandPalette({
         } else if (notesScore >= latestMsgScore && notesScore > 0) {
           score = Math.max(1, Math.round(notesScore * 0.85));
           matchFieldLabel = formatWorkspaceSearchField("notes");
-          snippet = extractLocalSnippet(notesText, query);
+          snippet = extractLocalSnippet(entry.notesText, deferredQuery);
         } else if (latestMsgScore > 0) {
           score = Math.max(1, Math.round(latestMsgScore * 0.8));
           matchFieldLabel = formatWorkspaceSearchField("chat");
-          snippet = extractLocalSnippet(latestMsgText, query);
+          snippet = extractLocalSnippet(entry.latestMsgText, deferredQuery);
         }
       }
 
@@ -541,10 +589,10 @@ export default function CommandPalette({
         jobId: job.id,
         title: job.title,
         companyName: job.company_name,
-        platform: resolvePlatformKind(job.platform, job.id),
-        salary: job.salary?.trim() || undefined,
-        unreadCount: job.unread_count ?? 0,
-        updatedAt: job.updated_at || job.created_at,
+        platform: entry.platform,
+        salary: entry.salary,
+        unreadCount: entry.unreadCount,
+        updatedAt: entry.updatedAt,
         score,
         matchFieldLabel,
         snippet,
@@ -625,8 +673,10 @@ export default function CommandPalette({
     }));
   }, [
     activeProfileId,
+    deferredQuery,
     handleExportWeeklyReview,
-    jobs,
+    indexedJobs,
+    jobsById,
     onCycleTheme,
     onInspectJob,
     onNavigateTab,
@@ -641,7 +691,6 @@ export default function CommandPalette({
     onStopAllTasks,
     onSyncPlatform,
     profiles,
-    query,
     remoteHitsState,
   ]);
 

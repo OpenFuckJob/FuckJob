@@ -518,4 +518,36 @@ describe("DecisionAuditDrawer", () => {
     rerender(<DecisionAuditDrawer open initialTab="decisions" onClose={vi.fn()} />);
     expect(await screen.findByText("已跳过测试岗位")).toBeInTheDocument();
   });
+
+  it("derives blacklisted button state reactively from globalCompanyBlacklist prop", async () => {
+    setupBackend({
+      decisionAudits: [makeRecord({ company_name: "某外包公司" })],
+    });
+    const onBlacklist = vi.fn();
+
+    const { rerender } = render(
+      <DecisionAuditDrawer
+        open
+        onClose={vi.fn()}
+        onBlacklistCompany={onBlacklist}
+        globalCompanyBlacklist={["某外包公司"]}
+      />,
+    );
+
+    const blacklistedBtn = await screen.findByRole("button", { name: /已拉黑/ });
+    expect(blacklistedBtn).toBeDisabled();
+
+    // When removed from globalCompanyBlacklist in config, button reactively re-enables
+    rerender(
+      <DecisionAuditDrawer
+        open
+        onClose={vi.fn()}
+        onBlacklistCompany={onBlacklist}
+        globalCompanyBlacklist={[]}
+      />,
+    );
+
+    const activeBtn = await screen.findByRole("button", { name: /拉黑公司/ });
+    expect(activeBtn).toBeEnabled();
+  });
 });

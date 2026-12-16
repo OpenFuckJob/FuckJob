@@ -24,6 +24,9 @@ import {
 } from "../../types/analysis";
 import { commandErrorMessage, type CommandResult } from "../../types/command";
 import type { JobListItem, JobPipelineStage, OfferPackage } from "../../types/job-detail";
+import { hasOfferPackage } from "./job-helpers";
+
+export { hasOfferPackage };
 
 export interface OfferAdviceDimension {
   dimension: string;
@@ -104,23 +107,6 @@ function resolveEffectiveStageLocal(job: JobListItem): JobPipelineStage {
   }
   if (job.is_send_resume) return "applied";
   return "pending";
-}
-
-export function hasOfferPackage(pkg?: OfferPackage | null): boolean {
-  if (!pkg) return false;
-  if (typeof pkg.base_monthly_k === "number" && Number.isFinite(pkg.base_monthly_k) && pkg.base_monthly_k > 0) {
-    return true;
-  }
-  if (typeof pkg.months === "number" && Number.isFinite(pkg.months) && pkg.months > 0) {
-    return true;
-  }
-  return Boolean(
-    pkg.bonus_note?.trim() ||
-      pkg.equity_note?.trim() ||
-      pkg.sign_on_note?.trim() ||
-      pkg.commute_note?.trim() ||
-      pkg.deadline?.trim(),
-  );
 }
 
 export function calcAnnualPackageWan(pkg?: OfferPackage | null): number | null {

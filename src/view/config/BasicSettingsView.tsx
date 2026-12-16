@@ -58,7 +58,7 @@ import {
 import { NumberField } from "@/components/NumberField";
 import { LlmConfigPanel } from "./LlmConfigPanel";
 import { GlobalBlacklistSection } from "./GlobalBlacklistSection";
-import { useDesktopRuntimePrefs } from "./NotificationSection";
+import { useDesktopRuntimePrefs } from "@/context/desktopRuntimePrefs";
 
 const { Title, Text } = Typography;
 
