@@ -13,6 +13,7 @@
 //! 无依赖才能让每条规则都能被单独构造用例验证，也方便在调用链的任意位置复用。
 
 use regex::Regex;
+use serde::de::DeserializeOwned;
 use std::sync::LazyLock;
 
 /// 推理标签成对出现的情况。用非贪婪匹配，遇到「一次回答里吐了多段思考」时逐段剥离；
@@ -286,25 +287,55 @@ pub fn sanitize(raw: &str) -> String {
     text.trim().to_string()
 }
 
-/// 从净化后的文本里抽出第一段完整 JSON 对象，抽不到返回 None。
+/// 从净化后的文本里抽出首个合法 JSON 对象（优先代码围栏，其次遍历全部顶层 `{...}` 平衡块），抽不到返回 None。
 pub fn extract_json(text: &str) -> Option<&str> {
-    extract_balanced(text, b'{', b'}')
+    extract_valid_json_block(text, b'{', b'}')
 }
 
-/// 从净化后的文本里抽出第一段完整 JSON 数组，抽不到返回 None。
+/// 从净化后的文本里抽出首个合法 JSON 数组（优先代码围栏，其次遍历全部顶层 `[...]` 平衡块），抽不到返回 None。
 ///
 /// 规则生成、面试问题预测这类任务要的是数组而不是对象。它们此前各自手撕
 /// `` ```json `` 围栏再整段 parse，模型只要在数组前后多说一句就整个失败。
 pub fn extract_json_array(text: &str) -> Option<&str> {
-    extract_balanced(text, b'[', b']')
+    extract_valid_json_block(text, b'[', b']')
 }
 
-/// 括号配对扫描。不能简单用 `find` + `rfind`：JSON 后面跟的解释文字里
-/// 只要出现一个闭括号，边界就错了。
-fn extract_balanced(text: &str, open: u8, close: u8) -> Option<&str> {
-    let bytes = text.as_bytes();
-    let start = bytes.iter().position(|byte| *byte == open)?;
+/// 优先解析代码围栏，其次依次尝试文本中全部顶层 `{...}` 平衡块，返回首个能反序列化为 `T` 的 JSON 对象。
+pub fn extract_and_parse_json<T: DeserializeOwned>(text: &str) -> Result<T, String> {
+    extract_and_parse_balanced(text, b'{', b'}', "输出里没有找到 JSON 对象")
+}
 
+/// 优先解析代码围栏，其次依次尝试文本中全部顶层 `[...]` 平衡块，返回首个能反序列化为 `T` 的 JSON 数组。
+pub fn extract_and_parse_json_array<T: DeserializeOwned>(text: &str) -> Result<T, String> {
+    extract_and_parse_balanced(text, b'[', b']', "输出里没有找到 JSON 数组")
+}
+
+/// 遍历文本中全部顶层括号平衡块（如全部 `{...}` 或 `[...]`）。
+/// 遇到未闭合的孤立开括号时会跳过它并继续向后扫描，防止前言噪声阻断正文 JSON。
+pub fn extract_all_balanced(text: &str, open: u8, close: u8) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut blocks = Vec::new();
+    let mut cursor = 0usize;
+
+    while cursor < bytes.len() {
+        let Some(rel_start) = bytes[cursor..].iter().position(|byte| *byte == open) else {
+            break;
+        };
+        let start = cursor + rel_start;
+        match scan_balanced_end(bytes, start, open, close) {
+            Some(end) => {
+                blocks.push(&text[start..=end]);
+                cursor = end + 1;
+            }
+            None => {
+                cursor = start + 1;
+            }
+        }
+    }
+    blocks
+}
+
+fn scan_balanced_end(bytes: &[u8], start: usize, open: u8, close: u8) -> Option<usize> {
     let mut depth = 0usize;
     let mut in_string = false;
     let mut escaped = false;
@@ -329,11 +360,127 @@ fn extract_balanced(text: &str, open: u8, close: u8) -> Option<&str> {
         } else if *byte == close {
             depth -= 1;
             if depth == 0 {
-                return Some(&text[start..=index]);
+                return Some(index);
             }
         }
     }
     None
+}
+
+/// 提取文本中全部 Markdown 代码围栏的正文切片，显式标注 `json`/`jsonc` 的围栏优先。
+fn extract_fenced_blocks(text: &str) -> Vec<&str> {
+    let mut json_blocks = Vec::new();
+    let mut other_blocks = Vec::new();
+
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let line_start = pos;
+        let line_end = text[pos..]
+            .find('\n')
+            .map(|offset| pos + offset)
+            .unwrap_or(bytes.len());
+        let next_pos = (line_end + 1).min(bytes.len());
+        let line = text[line_start..line_end].trim_end_matches('\r').trim();
+
+        if let Some(captures) = FENCE_OPEN.captures(line) {
+            let ticks = captures.get(1).map(|m| m.as_str().len()).unwrap_or(3);
+            let lang = line[ticks..].trim();
+            let is_json_fence =
+                lang.eq_ignore_ascii_case("json") || lang.eq_ignore_ascii_case("jsonc");
+
+            let body_start = next_pos;
+            let mut body_end = bytes.len();
+            let mut scan = next_pos;
+            while scan < bytes.len() {
+                let s_start = scan;
+                let s_end = text[scan..]
+                    .find('\n')
+                    .map(|offset| scan + offset)
+                    .unwrap_or(bytes.len());
+                let s_next = (s_end + 1).min(bytes.len());
+                let s_line = text[s_start..s_end].trim_end_matches('\r').trim();
+                if s_line.len() >= ticks && s_line.chars().all(|c| c == '`') {
+                    body_end = s_start;
+                    scan = s_next;
+                    break;
+                }
+                scan = s_next;
+            }
+
+            let block = text[body_start..body_end].trim();
+            if !block.is_empty() {
+                if is_json_fence {
+                    json_blocks.push(block);
+                } else {
+                    other_blocks.push(block);
+                }
+            }
+            pos = scan;
+            continue;
+        }
+        pos = next_pos;
+    }
+
+    json_blocks.extend(other_blocks);
+    json_blocks
+}
+
+fn collect_json_candidates(text: &str, open: u8, close: u8) -> Vec<&str> {
+    let mut candidates = Vec::new();
+    for block in extract_fenced_blocks(text) {
+        for slice in extract_all_balanced(block, open, close) {
+            if !candidates.contains(&slice) {
+                candidates.push(slice);
+            }
+        }
+    }
+    for slice in extract_all_balanced(text, open, close) {
+        if !candidates.contains(&slice) {
+            candidates.push(slice);
+        }
+    }
+    candidates
+}
+
+fn extract_valid_json_block(text: &str, open: u8, close: u8) -> Option<&str> {
+    let candidates = collect_json_candidates(text, open, close);
+    candidates
+        .iter()
+        .copied()
+        .find(|candidate| serde_json::from_str::<serde_json::Value>(candidate).is_ok())
+        .or_else(|| candidates.first().copied())
+}
+
+fn extract_and_parse_balanced<T: DeserializeOwned>(
+    text: &str,
+    open: u8,
+    close: u8,
+    missing_error: &str,
+) -> Result<T, String> {
+    let candidates = collect_json_candidates(text, open, close);
+    if candidates.is_empty() {
+        return Err(missing_error.to_string());
+    }
+    let mut last_valid_json_error: Option<String> = None;
+    let mut first_error: Option<String> = None;
+    for candidate in candidates {
+        match serde_json::from_str::<T>(candidate) {
+            Ok(parsed) => return Ok(parsed),
+            Err(error) => {
+                let message = format!("JSON 结构不符合要求：{error}");
+                if first_error.is_none() {
+                    first_error = Some(message.clone());
+                }
+                if serde_json::from_str::<serde_json::Value>(candidate).is_ok() {
+                    last_valid_json_error = Some(message);
+                }
+            }
+        }
+    }
+    Err(last_valid_json_error
+        .or(first_error)
+        .unwrap_or_else(|| missing_error.to_string()))
 }
 
 /// 文本是否表达了「不想要这个机会」。
@@ -754,6 +901,80 @@ mod tests {
         assert_eq!(extract_json("完全没有花括号"), None);
         assert_eq!(extract_json("{\"a\":1"), None);
         assert_eq!(extract_json("{\"a\":\"没闭合的字符串}"), None);
+    }
+
+    #[test]
+    fn extract_json_skips_preamble_brace_noise_and_prefers_code_fences() {
+        // 模型前言提到 `{action, reply}` 模板格式，真实 JSON 在后方
+        let prose =
+            "请按 {action, reply} 结构返回，我的最终结论是：{\"action\":\"reply\",\"reply\":\"您好\"}";
+        assert_eq!(
+            extract_json(prose),
+            Some("{\"action\":\"reply\",\"reply\":\"您好\"}")
+        );
+
+        // 前言有孤立未闭合 `{`，不影响提取后方合法 JSON
+        let orphan_brace = "注意保留 { 符号，输出如下：{\"score\":88}";
+        assert_eq!(extract_json(orphan_brace), Some("{\"score\":88}"));
+
+        // 优先提取 ```json 代码围栏，无视前言中的合法/非法花括号
+        let fenced = "参考示例 {\"draft\":true}，正式输出：\n```json\n{\"score\":95}\n```\n以上。";
+        assert_eq!(extract_json(fenced), Some("{\"score\":95}"));
+    }
+
+    #[test]
+    fn extract_all_balanced_and_typed_parse_ignore_citation_and_example_noise() {
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        struct RuleItem {
+            name: String,
+            pattern: String,
+        }
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        struct DecisionItem {
+            action: String,
+            reply: String,
+        }
+
+        // 前言带 `[1]` 引用标记且无代码围栏：extract_and_parse_json_array 应跳过 `[1]` 解析出真正的规则数组
+        let raw_rules =
+            "依据需求 [1] 与 [2]，生成筛选规则如下：[{\"name\":\"排除外包\",\"pattern\":\"外包\"}]";
+        assert_eq!(
+            super::extract_all_balanced(raw_rules, b'[', b']'),
+            vec![
+                "[1]",
+                "[2]",
+                "[{\"name\":\"排除外包\",\"pattern\":\"外包\"}]"
+            ]
+        );
+        let parsed_rules: Vec<RuleItem> =
+            super::extract_and_parse_json_array(raw_rules).expect("应跳过 [1]/[2] 解析规则数组");
+        assert_eq!(
+            parsed_rules,
+            vec![RuleItem {
+                name: "排除外包".to_string(),
+                pattern: "外包".to_string(),
+            }]
+        );
+
+        // 前言带合法但结构不匹配的示例 JSON：extract_and_parse_json 应跳过并命中真实目标结构
+        let raw_decision =
+            "参考示例 {\"note\":\"example\"} 与 {action, reply}，最终决策：{\"action\":\"reply\",\"reply\":\"方便沟通\"}";
+        let parsed_decision: DecisionItem =
+            super::extract_and_parse_json(raw_decision).expect("应跳过示例块命中真实决策");
+        assert_eq!(
+            parsed_decision,
+            DecisionItem {
+                action: "reply".to_string(),
+                reply: "方便沟通".to_string(),
+            }
+        );
+
+        // 有代码围栏时即使前言含 `[1]` 也优先解析围栏里的数组
+        let fenced_rules = "参考 [1]：\n```json\n[{\"name\":\"Rust\",\"pattern\":\"rust\"}]\n```";
+        assert_eq!(
+            super::extract_json_array(fenced_rules),
+            Some("[{\"name\":\"Rust\",\"pattern\":\"rust\"}]")
+        );
     }
 
     #[test]

@@ -64,9 +64,35 @@ pub struct AgentTrace {
 
 /// 环形缓冲容量。
 ///
-/// 200 条按一次运行上限两轮、每轮几 KB 提示词估算，最坏也就是几 MB 常驻内存；
+/// 200 条按一次运行上限两轮、每轮受 [`TRACE_FIELD_MAX_BYTES`] 封顶估算，最坏占用可控在数 MB 内；
 /// 再大就要为「调提示词」这件辅助工作长期占用用户内存，不划算。
 pub const TRACE_CAPACITY: usize = 200;
+
+/// 单轮轨迹 `prompt` 与 `raw` 字段的安全截断上限（16 KB），防止超大简历/响应在内存中常驻膨胀。
+pub const TRACE_FIELD_MAX_BYTES: usize = 16 * 1024;
+const TRACE_TRUNCATED_SUFFIX: &str = "...[truncated]";
+
+/// 按 UTF-8 字符边界安全截断轨迹文本，总字节数不超过 `max_bytes` 并附带 `...[truncated]` 标记。
+pub fn truncate_trace_text(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    if max_bytes <= TRACE_TRUNCATED_SUFFIX.len() {
+        let mut end = max_bytes;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        return text[..end].to_string();
+    }
+    let mut cut = max_bytes - TRACE_TRUNCATED_SUFFIX.len();
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let mut out = String::with_capacity(cut + TRACE_TRUNCATED_SUFFIX.len());
+    out.push_str(&text[..cut]);
+    out.push_str(TRACE_TRUNCATED_SUFFIX);
+    out
+}
 
 static TRACES: Lazy<Mutex<VecDeque<AgentTrace>>> =
     Lazy::new(|| Mutex::new(VecDeque::with_capacity(TRACE_CAPACITY)));
@@ -85,8 +111,16 @@ fn buffer() -> MutexGuard<'static, VecDeque<AgentTrace>> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// 记录一条轨迹，超出容量时挤掉最旧的一条
-pub fn record(trace: AgentTrace) {
+/// 记录一条轨迹，超出容量时挤掉最旧的一条；并对每轮 `prompt` 与 `raw` 施加 16 KB 安全截断上限。
+pub fn record(mut trace: AgentTrace) {
+    for round in &mut trace.rounds {
+        if round.prompt.len() > TRACE_FIELD_MAX_BYTES {
+            round.prompt = truncate_trace_text(&round.prompt, TRACE_FIELD_MAX_BYTES);
+        }
+        if round.raw.len() > TRACE_FIELD_MAX_BYTES {
+            round.raw = truncate_trace_text(&round.raw, TRACE_FIELD_MAX_BYTES);
+        }
+    }
     let mut buffer = buffer();
     while buffer.len() >= TRACE_CAPACITY {
         buffer.pop_front();
@@ -102,6 +136,21 @@ pub fn recent(ids: &[String]) -> Vec<AgentTrace> {
         .iter()
         .rev()
         .filter(|trace| ids.is_empty() || ids.iter().any(|id| id == &trace.id))
+        .cloned()
+        .collect()
+}
+
+/// 取最近不超过 `limit` 条轨迹（按时间倒序），先截断再克隆避免 IPC 一次克隆全部缓冲。
+pub fn recent_limited(ids: &[String], limit: usize) -> Vec<AgentTrace> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let buffer = buffer();
+    buffer
+        .iter()
+        .rev()
+        .filter(|trace| ids.is_empty() || ids.iter().any(|id| id == &trace.id))
+        .take(limit)
         .cloned()
         .collect()
 }
@@ -298,5 +347,41 @@ mod tests {
             serde_json::to_value(RoundVerdict::Passed).expect("序列化判定")["kind"],
             "passed"
         );
+    }
+
+    #[test]
+    fn record_truncates_oversized_prompt_and_raw_at_utf8_char_boundary() {
+        let _guard = isolated();
+
+        // 构造包含 3 字节中文与 4 字节 emoji、超过 16 KB 的 prompt 与 raw
+        let huge_prompt = "简历内容👍".repeat(4_000);
+        let huge_raw = "分析结果🚀".repeat(4_000);
+        assert!(huge_prompt.len() > TRACE_FIELD_MAX_BYTES);
+        assert!(huge_raw.len() > TRACE_FIELD_MAX_BYTES);
+
+        let mut oversized = sample("trace-huge", "job_analysis");
+        oversized.rounds[0].prompt = huge_prompt;
+        oversized.rounds[0].raw = huge_raw;
+        record(oversized);
+
+        let stored = recent_limited(&[], 1);
+        assert_eq!(stored.len(), 1);
+        let round = &stored[0].rounds[0];
+        assert!(round.prompt.len() <= TRACE_FIELD_MAX_BYTES);
+        assert!(round.raw.len() <= TRACE_FIELD_MAX_BYTES);
+        assert!(round.prompt.ends_with(TRACE_TRUNCATED_SUFFIX));
+        assert!(round.raw.ends_with(TRACE_TRUNCATED_SUFFIX));
+
+        // 短文本保持原样不加后缀
+        let mut normal = sample("trace-normal", "job_analysis");
+        normal.rounds[0].prompt = "短提示词".to_string();
+        normal.rounds[0].raw = "短输出".to_string();
+        record(normal);
+
+        let latest = recent_limited(&[], 1);
+        assert_eq!(latest[0].id, "trace-normal");
+        assert_eq!(latest[0].rounds[0].prompt, "短提示词");
+        assert_eq!(latest[0].rounds[0].raw, "短输出");
+        assert!(recent_limited(&[], 0).is_empty());
     }
 }
