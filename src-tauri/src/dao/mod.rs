@@ -14,11 +14,61 @@ pub mod sync_state_dao;
 pub mod task_history_dao;
 
 use anyhow::Result;
+use std::cell::Cell;
+use std::marker::PhantomData;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+const JOB_DATA_EVENT_DEBOUNCE: Duration = Duration::from_millis(300);
 const TRAY_REFRESH_DEBOUNCE: Duration = Duration::from_millis(1200);
+
+thread_local! {
+    static SUPPRESS_EVENT_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static SUPPRESSED_EVENT_PENDING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// 在批量跨表写入（如备份导入）期间暂缓发射 `job-data-changed` 与托盘刷新，
+/// 避免写锁未释放前触发前端并发读撕裂与事件风暴。
+pub(crate) struct SuppressJobDataEventsGuard {
+    discard: bool,
+    _not_send: PhantomData<Rc<()>>,
+}
+
+impl SuppressJobDataEventsGuard {
+    /// 回滚/取消路径使用：丢弃期间累积的脏标记，退出作用域时不补发变更事件。
+    pub(crate) fn discard(&mut self) {
+        self.discard = true;
+        SUPPRESSED_EVENT_PENDING.with(|pending| pending.set(false));
+    }
+}
+
+impl Drop for SuppressJobDataEventsGuard {
+    fn drop(&mut self) {
+        let should_emit = SUPPRESS_EVENT_DEPTH.with(|depth| {
+            let next = depth.get().saturating_sub(1);
+            depth.set(next);
+            if next == 0 {
+                let pending = SUPPRESSED_EVENT_PENDING.with(|flag| flag.replace(false));
+                !self.discard && pending
+            } else {
+                false
+            }
+        });
+        if should_emit {
+            notify_job_data_changed();
+        }
+    }
+}
+
+pub(crate) fn suppress_job_data_changed() -> SuppressJobDataEventsGuard {
+    SUPPRESS_EVENT_DEPTH.with(|depth| depth.set(depth.get() + 1));
+    SuppressJobDataEventsGuard {
+        discard: false,
+        _not_send: PhantomData,
+    }
+}
 
 struct DebouncerState {
     dirty: AtomicBool,
@@ -73,12 +123,26 @@ impl DebouncerState {
     }
 }
 
+static JOB_DATA_EVENT_DEBOUNCER: DebouncerState = DebouncerState::new();
 static TRAY_REFRESH_DEBOUNCER: DebouncerState = DebouncerState::new();
 
 pub(crate) fn notify_job_data_changed() {
+    let suppressed = SUPPRESS_EVENT_DEPTH.with(|depth| depth.get() > 0);
+    if suppressed {
+        SUPPRESSED_EVENT_PENDING.with(|pending| pending.set(true));
+        return;
+    }
+
     use tauri::Emitter;
     if let Some(handle) = crate::browser::app_handle() {
-        let _ = handle.emit("job-data-changed", ());
+        let handle_for_event = handle.clone();
+        JOB_DATA_EVENT_DEBOUNCER.trigger(
+            JOB_DATA_EVENT_DEBOUNCE,
+            "job-data-event-debouncer",
+            move || {
+                let _ = handle_for_event.emit("job-data-changed", ());
+            },
+        );
         TRAY_REFRESH_DEBOUNCER.trigger(TRAY_REFRESH_DEBOUNCE, "tray-refresh-debouncer", move || {
             crate::tray::refresh_tray_status(&handle);
         });
@@ -129,5 +193,28 @@ mod tests {
         });
         std::thread::sleep(Duration::from_millis(120));
         assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn suppress_guard_batches_and_discard_clears_pending_flag() {
+        assert_eq!(JOB_DATA_EVENT_DEBOUNCE, Duration::from_millis(300));
+        SUPPRESSED_EVENT_PENDING.with(|flag| flag.set(false));
+
+        {
+            let _guard = suppress_job_data_changed();
+            notify_job_data_changed();
+            notify_job_data_changed();
+            assert!(SUPPRESSED_EVENT_PENDING.with(Cell::get));
+        }
+        assert!(!SUPPRESSED_EVENT_PENDING.with(Cell::get));
+
+        {
+            let mut guard = suppress_job_data_changed();
+            notify_job_data_changed();
+            assert!(SUPPRESSED_EVENT_PENDING.with(Cell::get));
+            guard.discard();
+            assert!(!SUPPRESSED_EVENT_PENDING.with(Cell::get));
+        }
+        assert!(!SUPPRESSED_EVENT_PENDING.with(Cell::get));
     }
 }

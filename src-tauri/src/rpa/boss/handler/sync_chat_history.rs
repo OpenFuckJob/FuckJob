@@ -52,11 +52,15 @@ struct SyncedJobSnapshot {
     location: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum JobSyncChange {
-    None,
-    Inserted,
-    Updated,
+#[derive(Debug, Default)]
+struct BossSyncBatch {
+    scanned: usize,
+    conversations: usize,
+    unread_total: u32,
+    interview_detected: usize,
+    pending_job_upserts: Vec<JobDetail>,
+    rejected_entries: Vec<crate::dao::company_history_dao::RejectedCompanyEntry>,
+    signals_to_save: Vec<SyncedJobSignal>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -936,83 +940,70 @@ pub(crate) fn synced_job_created_at(last_message_at_ms: i64) -> String {
     "2000-01-01 00:00:00".to_string()
 }
 
-fn apply_boss_list_entry(
+fn should_update_boss_job(existing: &JobDetail, incoming: &JobDetail) -> bool {
+    existing.is_reply != incoming.is_reply
+        || existing.is_send_resume != incoming.is_send_resume
+        || existing.resume_sent_at != incoming.resume_sent_at
+        || existing.title != incoming.title
+        || existing.company_name != incoming.company_name
+        || existing.salary != incoming.salary
+        || existing.location != incoming.location
+}
+
+fn apply_boss_entry_to_job(
+    job: &mut JobDetail,
     entry: &BossListEntry,
-    local_jobs: &mut Vec<JobDetail>,
-) -> Result<(Option<String>, JobSyncChange), anyhow::Error> {
-    let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-    let replied = entry.unread_count > 0 || entry.last_message_received == Some(true);
-
-    if let Some(matched) = match_local_boss_job(entry, local_jobs) {
-        let job_id = matched.id.clone();
-        let entry_title = entry.title.clone();
-        let entry_company = entry.company_name.clone();
-        let entry_salary = entry.salary.clone();
-        let entry_location = entry.location.clone();
-        let resume_sent = entry.resume_sent;
-        let mut modified = false;
-
-        let updated = job_detail_dao::patch_by_id(&job_id, |job| {
-            let mut changed = false;
-            if replied && !job.is_reply {
-                job.is_reply = true;
-                changed = true;
-            }
-            if resume_sent && !job.is_send_resume {
-                job.is_send_resume = true;
-                if job.resume_sent_at.is_none() {
-                    job.resume_sent_at = Some(now.clone());
-                }
-                changed = true;
-            }
-            changed |= fill_if_empty_or_placeholder(
-                &mut job.title,
-                entry_title.clone(),
-                &["聊天同步岗位"],
-            );
-            changed |= fill_if_empty_or_placeholder(
-                &mut job.company_name,
-                entry_company.clone(),
-                &["BOSS 会话"],
-            );
-            changed |= fill_if_empty(&mut job.salary, entry_salary.clone());
-            if job.location.as_deref().is_none_or(str::is_empty) && entry_location.is_some() {
-                job.location = entry_location.clone();
-                changed = true;
-            }
-            if changed {
-                job.updated_at = now.clone();
-            }
-            modified = changed;
-            changed
-        })?;
-
-        if let Some(job) = updated {
-            if modified {
-                if let Some(slot) = local_jobs.iter_mut().find(|item| item.id == job_id) {
-                    *slot = job;
-                }
-                return Ok((Some(job_id), JobSyncChange::Updated));
-            }
-            return Ok((Some(job_id), JobSyncChange::None));
-        }
-        return Ok((None, JobSyncChange::None));
+    replied: bool,
+    now: &str,
+) -> bool {
+    let mut changed = false;
+    if replied && !job.is_reply {
+        job.is_reply = true;
+        changed = true;
     }
+    if entry.resume_sent && !job.is_send_resume {
+        job.is_send_resume = true;
+        if job.resume_sent_at.is_none() {
+            job.resume_sent_at = Some(now.to_string());
+        }
+        changed = true;
+    }
+    changed |= fill_if_empty_or_placeholder(&mut job.title, entry.title.clone(), &["聊天同步岗位"]);
+    changed |= fill_if_empty_or_placeholder(
+        &mut job.company_name,
+        entry.company_name.clone(),
+        &["BOSS 会话"],
+    );
+    changed |= fill_if_empty(&mut job.salary, entry.salary.clone());
+    if job.location.as_deref().is_none_or(str::is_empty) && entry.location.is_some() {
+        job.location = entry.location.clone();
+        changed = true;
+    }
+    if changed {
+        job.updated_at = now.to_string();
+    }
+    changed
+}
 
+fn build_backfill_boss_job(
+    entry: &BossListEntry,
+    replied: bool,
+    now: &str,
+) -> Option<JobDetail> {
     // 仅当结构化接口提供了真实的 encryptJobId 与岗位名时，才把手机端新发起的沟通自动补录进本地看板
     let (Some(job_id), Some(title)) = (entry.job_id.clone(), entry.title.clone()) else {
-        return Ok((None, JobSyncChange::None));
+        return None;
     };
     if title.trim().is_empty() || title.trim() == "聊天同步岗位" {
-        return Ok((None, JobSyncChange::None));
+        return None;
     }
 
     let created_at = synced_job_created_at(entry.last_message_at);
-    let created = JobDetail {
+    Some(JobDetail {
         source_kind: None,
         resume_delivery_pending: false,
         source_url: None,
-        id: job_id.clone(),
+        id: job_id,
         platform: PLATFORM.to_string(),
         source_task_id: None,
         profile_id: None,
@@ -1039,11 +1030,108 @@ fn apply_boss_list_entry(
         greet_variant: None,
         created_at: created_at.clone(),
         resume_sent_at: entry.resume_sent.then_some(created_at),
-        updated_at: now,
-    };
-    job_detail_dao::create(created.clone())?;
-    local_jobs.push(created);
-    Ok((Some(job_id), JobSyncChange::Inserted))
+        updated_at: now.to_string(),
+    })
+}
+
+fn prepare_boss_sync_batch(
+    final_entries: Vec<BossListEntry>,
+    local_jobs: &mut Vec<JobDetail>,
+    now: &str,
+    fallback_now_ms: i64,
+) -> BossSyncBatch {
+    let mut batch = BossSyncBatch::default();
+    let mut pending_upserts: HashMap<String, JobDetail> = HashMap::new();
+    let mut upsert_order: Vec<String> = Vec::new();
+
+    for entry in final_entries {
+        batch.scanned += 1;
+        batch.unread_total = batch.unread_total.saturating_add(entry.unread_count);
+        let replied = entry.unread_count > 0 || entry.last_message_received == Some(true);
+
+        let matched_job_id = if let Some(mut matched) = match_local_boss_job(&entry, local_jobs) {
+            let job_id = matched.id.clone();
+            if apply_boss_entry_to_job(&mut matched, &entry, replied, now) {
+                if let Some(slot) = local_jobs.iter_mut().find(|item| item.id == job_id) {
+                    *slot = matched.clone();
+                }
+                if !pending_upserts.contains_key(&job_id) {
+                    upsert_order.push(job_id.clone());
+                }
+                pending_upserts.insert(job_id.clone(), matched);
+            }
+            Some(job_id)
+        } else if let Some(created) = build_backfill_boss_job(&entry, replied, now) {
+            let job_id = created.id.clone();
+            local_jobs.push(created.clone());
+            if !pending_upserts.contains_key(&job_id) {
+                upsert_order.push(job_id.clone());
+            }
+            pending_upserts.insert(job_id.clone(), created);
+            Some(job_id)
+        } else {
+            None
+        };
+
+        if let Some(job_id) = matched_job_id {
+            batch.conversations += 1;
+            if entry.interview_invited {
+                batch.interview_detected += 1;
+            }
+            if entry.rejected {
+                let local = local_jobs.iter().find(|j| j.id == job_id);
+                let company = entry
+                    .company_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| local.map(|j| j.company_name.as_str()))
+                    .unwrap_or_default()
+                    .to_string();
+                let title = entry
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| local.map(|j| j.title.as_str()))
+                    .unwrap_or_default()
+                    .to_string();
+                let rejected_ts = if entry.last_message_at > 0 {
+                    entry.last_message_at
+                } else {
+                    fallback_now_ms
+                };
+                batch
+                    .rejected_entries
+                    .push(crate::dao::company_history_dao::RejectedCompanyEntry {
+                        job_id: job_id.clone(),
+                        company_name: company,
+                        platform: PLATFORM.to_string(),
+                        title,
+                        rejected_at_ms: rejected_ts,
+                    });
+            }
+            batch.signals_to_save.push(SyncedJobSignal {
+                job_id,
+                platform: PLATFORM.to_string(),
+                unread_count: entry.unread_count,
+                last_message_preview: entry.last_message,
+                last_message_at: (entry.last_message_at > 0).then_some(entry.last_message_at),
+                last_message_received: entry.last_message_received,
+                hr_read: entry.hr_read,
+                platform_status_tag: entry.status_tag,
+                interview_invited: entry.interview_invited,
+                rejected_by_platform: entry.rejected,
+                updated_at: String::new(),
+            });
+        }
+    }
+
+    batch.pending_job_upserts = upsert_order
+        .into_iter()
+        .filter_map(|id| pending_upserts.remove(&id))
+        .collect();
+    batch
 }
 
 fn drain_friend_packets(
@@ -1196,7 +1284,7 @@ pub async fn sync_chat_history_on_page(
         return Ok(ChatHistorySyncResult::default());
     }
 
-    let mut local_jobs = job_detail_dao::list()?;
+    let local_jobs = job_detail_dao::list()?;
     let mut pending_local_unread: HashSet<String> = sync_state_dao::list_signals()
         .into_values()
         .filter(|sig| {
@@ -1368,70 +1456,31 @@ pub async fn sync_chat_history_on_page(
         dom_cards_to_fallback_entries(ordered_dom_cards)
     };
 
-    let mut result = ChatHistorySyncResult::default();
-    let mut signals_to_save: Vec<SyncedJobSignal> = Vec::new();
-    for entry in final_entries {
-        result.scanned += 1;
-        result.unread_total = result.unread_total.saturating_add(entry.unread_count);
+    let mut local_jobs = job_detail_dao::list()?;
+    let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let batch = prepare_boss_sync_batch(final_entries, &mut local_jobs, &now, now_ms);
 
-        let (matched_job_id, change) = apply_boss_list_entry(&entry, &mut local_jobs)?;
-        match change {
-            JobSyncChange::Inserted => result.jobs_inserted += 1,
-            JobSyncChange::Updated => result.jobs_updated += 1,
-            JobSyncChange::None => {}
-        }
+    let mut result = ChatHistorySyncResult {
+        scanned: batch.scanned,
+        conversations: batch.conversations,
+        unread_total: batch.unread_total,
+        interview_detected: batch.interview_detected,
+        ..Default::default()
+    };
 
-        if let Some(job_id) = matched_job_id {
-            result.conversations += 1;
-            if entry.interview_invited {
-                result.interview_detected += 1;
-            }
-            if entry.rejected {
-                let local = local_jobs.iter().find(|j| j.id == job_id);
-                let company = entry
-                    .company_name
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| local.map(|j| j.company_name.as_str()))
-                    .unwrap_or_default();
-                let title = entry
-                    .title
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| local.map(|j| j.title.as_str()))
-                    .unwrap_or_default();
-                let rejected_ts = if entry.last_message_at > 0 {
-                    entry.last_message_at
-                } else {
-                    chrono::Utc::now().timestamp_millis()
-                };
-                let _ = crate::dao::company_history_dao::mark_rejected(
-                    &job_id,
-                    company,
-                    PLATFORM,
-                    title,
-                    rejected_ts,
-                );
-            }
-            signals_to_save.push(SyncedJobSignal {
-                job_id,
-                platform: PLATFORM.to_string(),
-                unread_count: entry.unread_count,
-                last_message_preview: entry.last_message,
-                last_message_at: (entry.last_message_at > 0).then_some(entry.last_message_at),
-                last_message_received: entry.last_message_received,
-                hr_read: entry.hr_read,
-                platform_status_tag: entry.status_tag,
-                interview_invited: entry.interview_invited,
-                rejected_by_platform: entry.rejected,
-                updated_at: String::new(),
-            });
-        }
+    if !batch.pending_job_upserts.is_empty() {
+        let batch_res =
+            job_detail_dao::batch_upsert(batch.pending_job_upserts, should_update_boss_job)?;
+        result.jobs_inserted = batch_res.added;
+        result.jobs_updated = batch_res.updated;
     }
 
-    let signals_changed = sync_state_dao::upsert_signals(signals_to_save)?;
+    if !batch.rejected_entries.is_empty() {
+        let _ = crate::dao::company_history_dao::batch_mark_rejected(&batch.rejected_entries);
+    }
+
+    let signals_changed = sync_state_dao::upsert_signals(batch.signals_to_save)?;
     result.updated = signals_changed;
     let signal_only_updates = signals_changed.saturating_sub(result.jobs_inserted);
     result.jobs_updated = result.jobs_updated.max(signal_only_updates);
@@ -1895,5 +1944,126 @@ mod tests {
         // 2024-01-15 12:00:00 UTC in ms -> formats as 2024-01-15 across UTC-12..UTC+11
         let formatted = synced_job_created_at(1_705_320_000_000);
         assert!(formatted.starts_with("2024-01-15 "), "{formatted}");
+    }
+
+    #[test]
+    fn prepare_boss_sync_batch_collects_updates_backfills_and_rejections_without_per_entry_writes() {
+        let mut local_jobs = vec![JobDetail {
+            source_kind: None,
+            resume_delivery_pending: false,
+            source_url: None,
+            id: "boss-existing".into(),
+            platform: "boss".into(),
+            source_task_id: None,
+            profile_id: None,
+            profile_name: None,
+            profile_snapshot_id: None,
+            title: "聊天同步岗位".into(),
+            company_name: "BOSS 会话".into(),
+            detail: String::new(),
+            salary: String::new(),
+            location: None,
+            is_reply: false,
+            is_send_resume: false,
+            pipeline_stage: None,
+            notes: Some("用户备注".into()),
+            interview_at: None,
+            interview_rounds: Vec::new(),
+            offer_package: None,
+            tags: Vec::new(),
+            recruiter_active_time: None,
+            pre_match_score: None,
+            pre_match_reason: None,
+            search_query: None,
+            greet_mode: None,
+            greet_variant: None,
+            created_at: "2026-12-01 10:00:00".into(),
+            resume_sent_at: None,
+            updated_at: "2026-12-01 10:00:00".into(),
+        }];
+
+        let entries = vec![
+            BossListEntry {
+                dedup_key: "boss-existing".into(),
+                uid: Some("1".into()),
+                encrypt_boss_id: None,
+                boss_name: Some("李女士".into()),
+                job_id: Some("boss-existing".into()),
+                title: Some("Rust 架构师".into()),
+                company_name: Some("星辰科技".into()),
+                salary: Some("35-50K".into()),
+                location: Some("上海".into()),
+                unread_count: 1,
+                last_message: Some("抱歉暂不合适".into()),
+                last_message_at: 1_760_000_100_000,
+                last_message_received: Some(true),
+                hr_read: false,
+                status_tag: Some("不合适".into()),
+                resume_sent: true,
+                rejected: true,
+                interview_invited: false,
+                is_top: false,
+            },
+            BossListEntry {
+                dedup_key: "boss-new-mobile".into(),
+                uid: Some("2".into()),
+                encrypt_boss_id: None,
+                boss_name: Some("张先生".into()),
+                job_id: Some("boss-new-mobile".into()),
+                title: Some("后端工程师".into()),
+                company_name: Some("深蓝智能".into()),
+                salary: Some("25-35K".into()),
+                location: Some("北京".into()),
+                unread_count: 2,
+                last_message: Some("明天下午三点面试方便吗？".into()),
+                last_message_at: 1_760_000_200_000,
+                last_message_received: Some(true),
+                hr_read: false,
+                status_tag: Some("收到约面".into()),
+                resume_sent: false,
+                rejected: false,
+                interview_invited: true,
+                is_top: false,
+            },
+        ];
+
+        let batch = prepare_boss_sync_batch(
+            entries,
+            &mut local_jobs,
+            "2026-12-16 18:00:00",
+            1_760_000_999_000,
+        );
+        assert_eq!(batch.scanned, 2);
+        assert_eq!(batch.conversations, 2);
+        assert_eq!(batch.unread_total, 3);
+        assert_eq!(batch.interview_detected, 1);
+        assert_eq!(batch.pending_job_upserts.len(), 2);
+        assert_eq!(batch.pending_job_upserts[0].id, "boss-existing");
+        assert!(batch.pending_job_upserts[0].is_reply);
+        assert!(batch.pending_job_upserts[0].is_send_resume);
+        assert_eq!(batch.pending_job_upserts[0].title, "Rust 架构师");
+        assert_eq!(batch.pending_job_upserts[0].company_name, "星辰科技");
+        assert_eq!(batch.pending_job_upserts[0].notes.as_deref(), Some("用户备注"));
+        assert_eq!(batch.pending_job_upserts[1].id, "boss-new-mobile");
+        assert_eq!(batch.rejected_entries.len(), 1);
+        assert_eq!(batch.rejected_entries[0].job_id, "boss-existing");
+        assert_eq!(batch.rejected_entries[0].company_name, "星辰科技");
+        assert_eq!(batch.rejected_entries[0].rejected_at_ms, 1_760_000_100_000);
+        assert_eq!(batch.signals_to_save.len(), 2);
+    }
+
+    #[test]
+    fn sync_chat_history_uses_batch_dao_writes_instead_of_per_entry_loop_writes() {
+        let src = include_str!("sync_chat_history.rs");
+        let fn_start = src
+            .find("pub async fn sync_chat_history_on_page(")
+            .expect("sync_chat_history_on_page must exist");
+        let test_start = src.rfind("#[cfg(test)]").expect("tests module must exist");
+        let body = &src[fn_start..test_start];
+        assert!(body.contains("job_detail_dao::batch_upsert("));
+        assert!(body.contains("company_history_dao::batch_mark_rejected("));
+        assert!(!body.contains("job_detail_dao::patch_by_id("));
+        assert!(!body.contains("job_detail_dao::create("));
+        assert!(!body.contains("company_history_dao::mark_rejected("));
     }
 }
