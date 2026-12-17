@@ -154,6 +154,33 @@ trait BackupStoreOps {
     fn merge_task_history(&self, items: Vec<task_history_dao::TaskRunRecord>) -> Result<usize>;
 }
 
+fn should_replace_job(existing: &JobDetail, incoming: &JobDetail) -> bool {
+    incoming.updated_at >= existing.updated_at
+}
+
+fn should_replace_analysis(
+    existing: &InterviewJobAnalysis,
+    incoming: &InterviewJobAnalysis,
+) -> bool {
+    incoming.analyzed_at >= existing.analyzed_at
+}
+
+fn should_replace_manual_review(
+    existing: &ManualReviewRecord,
+    incoming: &ManualReviewRecord,
+) -> bool {
+    incoming.updated_at >= existing.updated_at
+}
+
+fn should_replace_company_history(
+    existing: &company_history_dao::CompanyHistoryRecord,
+    incoming: &company_history_dao::CompanyHistoryRecord,
+) -> bool {
+    let existing_ts = existing.greeted_at.max(existing.rejected_at.unwrap_or(0));
+    let incoming_ts = incoming.greeted_at.max(incoming.rejected_at.unwrap_or(0));
+    incoming_ts > existing_ts || (existing.rejected_at.is_none() && incoming.rejected_at.is_some())
+}
+
 struct GlobalDaoOps;
 
 impl BackupStoreOps for GlobalDaoOps {
@@ -198,9 +225,7 @@ impl BackupStoreOps for GlobalDaoOps {
         job_detail_dao::replace_all(items)
     }
     fn merge_jobs(&self, items: Vec<JobDetail>) -> Result<BatchResult> {
-        job_detail_dao::batch_upsert(items, |existing, incoming| {
-            incoming.updated_at >= existing.updated_at
-        })
+        job_detail_dao::batch_upsert(items, should_replace_job)
     }
     fn replace_chats(&self, items: Vec<ChatMessageRecord>) -> Result<()> {
         chat_message_dao::replace_all(items)
@@ -212,9 +237,7 @@ impl BackupStoreOps for GlobalDaoOps {
         analysis_dao::replace_all(items)
     }
     fn merge_analyses(&self, items: Vec<InterviewJobAnalysis>) -> Result<BatchResult> {
-        analysis_dao::batch_upsert(items, |existing, incoming| {
-            incoming.analyzed_at >= existing.analyzed_at
-        })
+        analysis_dao::batch_upsert(items, should_replace_analysis)
     }
     fn replace_snapshots(&self, items: Vec<JobProfileSnapshot>) -> Result<()> {
         profile_snapshot_dao::replace_all(items)
@@ -232,9 +255,7 @@ impl BackupStoreOps for GlobalDaoOps {
         manual_review_dao::replace_all(items)
     }
     fn merge_manual_reviews(&self, items: Vec<ManualReviewRecord>) -> Result<BatchResult> {
-        manual_review_dao::batch_upsert(items, |existing, incoming| {
-            incoming.updated_at >= existing.updated_at
-        })
+        manual_review_dao::batch_upsert(items, should_replace_manual_review)
     }
     fn replace_auto_reply_logs(&self, items: Vec<AutoReplyLogRecord>) -> Result<()> {
         auto_reply_log_dao::replace_all(items)
@@ -261,12 +282,7 @@ impl BackupStoreOps for GlobalDaoOps {
         &self,
         items: Vec<company_history_dao::CompanyHistoryRecord>,
     ) -> Result<BatchResult> {
-        company_history_dao::batch_upsert(items, |existing, incoming| {
-            let existing_ts = existing.greeted_at.max(existing.rejected_at.unwrap_or(0));
-            let incoming_ts = incoming.greeted_at.max(incoming.rejected_at.unwrap_or(0));
-            incoming_ts > existing_ts
-                || (existing.rejected_at.is_none() && incoming.rejected_at.is_some())
-        })
+        company_history_dao::batch_upsert(items, should_replace_company_history)
     }
     fn replace_llm_usage(&self, items: Vec<llm_usage_dao::LlmUsageRecord>) -> Result<()> {
         llm_usage_dao::replace_all(items)
@@ -451,57 +467,35 @@ fn export_bundle_with_ops(
         includes_config: sanitized_config.is_some(),
     };
 
-    let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
-    let jobs_bytes = serde_json::to_vec_pretty(&jobs)?;
-    let chats_bytes = serde_json::to_vec_pretty(&chats)?;
-    let analyses_bytes = serde_json::to_vec_pretty(&analyses)?;
-    let snapshots_bytes = serde_json::to_vec_pretty(&profile_snapshots)?;
-    let sync_state_bytes = serde_json::to_vec_pretty(&sync_state)?;
-    let manual_reviews_bytes = serde_json::to_vec_pretty(&manual_reviews)?;
-    let auto_reply_bytes = serde_json::to_vec_pretty(&auto_reply_logs)?;
-    let processed_jobs_bytes = serde_json::to_vec_pretty(&processed_jobs)?;
-    let company_history_bytes = serde_json::to_vec_pretty(&company_history)?;
-    let llm_usage_bytes = serde_json::to_vec_pretty(&llm_usage)?;
-    let decision_audit_bytes = serde_json::to_vec_pretty(&decision_audit)?;
-    let task_history_bytes = serde_json::to_vec_pretty(&task_history)?;
+    let mut zip_entries = vec![
+        json_zip_entry("manifest.json", &manifest)?,
+        json_zip_entry("data/job_details.json", &jobs)?,
+        json_zip_entry("data/chat_messages.json", &chats)?,
+        json_zip_entry("data/interview_analyses.json", &analyses)?,
+        json_zip_entry("data/job_profile_snapshots.json", &profile_snapshots)?,
+        json_zip_entry("data/sync_state.json", &sync_state)?,
+        json_zip_entry("data/manual_review.json", &manual_reviews)?,
+        json_zip_entry("data/auto_reply_log.json", &auto_reply_logs)?,
+        json_zip_entry("data/processed_job_ids.json", &processed_jobs)?,
+        json_zip_entry("data/company_history.json", &company_history)?,
+        json_zip_entry("data/llm_usage_ledger.json", &llm_usage)?,
+        json_zip_entry("data/decision_audit.json", &decision_audit)?,
+        json_zip_entry("data/task_history.json", &task_history)?,
+        ("data/user_resumes.json", user_resumes_content.into_bytes()),
+    ];
+    if let Some(cfg_content) = sanitized_config {
+        zip_entries.push(("config.yaml", cfg_content.into_bytes()));
+    }
 
     atomic_write_with(&validated_target, |temp_file| {
         let mut zip = ZipWriter::new(temp_file);
         let options =
             SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
 
-        let write_entry =
-            |zip: &mut ZipWriter<&mut File>, name: &str, bytes: &[u8]| -> std::io::Result<()> {
-                zip.start_file(name, options)
-                    .map_err(std::io::Error::other)?;
-                zip.write_all(bytes)
-            };
-
-        write_entry(&mut zip, "manifest.json", &manifest_bytes)?;
-        write_entry(&mut zip, "data/job_details.json", &jobs_bytes)?;
-        write_entry(&mut zip, "data/chat_messages.json", &chats_bytes)?;
-        write_entry(&mut zip, "data/interview_analyses.json", &analyses_bytes)?;
-        write_entry(
-            &mut zip,
-            "data/job_profile_snapshots.json",
-            &snapshots_bytes,
-        )?;
-        write_entry(&mut zip, "data/sync_state.json", &sync_state_bytes)?;
-        write_entry(&mut zip, "data/manual_review.json", &manual_reviews_bytes)?;
-        write_entry(&mut zip, "data/auto_reply_log.json", &auto_reply_bytes)?;
-        write_entry(&mut zip, "data/processed_job_ids.json", &processed_jobs_bytes)?;
-        write_entry(&mut zip, "data/company_history.json", &company_history_bytes)?;
-        write_entry(&mut zip, "data/llm_usage_ledger.json", &llm_usage_bytes)?;
-        write_entry(&mut zip, "data/decision_audit.json", &decision_audit_bytes)?;
-        write_entry(&mut zip, "data/task_history.json", &task_history_bytes)?;
-        write_entry(
-            &mut zip,
-            "data/user_resumes.json",
-            user_resumes_content.as_bytes(),
-        )?;
-
-        if let Some(ref cfg_content) = sanitized_config {
-            write_entry(&mut zip, "config.yaml", cfg_content.as_bytes())?;
+        for (name, bytes) in &zip_entries {
+            zip.start_file(*name, options)
+                .map_err(std::io::Error::other)?;
+            zip.write_all(bytes)?;
         }
 
         zip.finish().map(|_| ()).map_err(std::io::Error::other)
@@ -509,6 +503,10 @@ fn export_bundle_with_ops(
     .context("无法安全写入导出备份文件")?;
 
     Ok(manifest)
+}
+
+fn json_zip_entry<T: Serialize>(name: &'static str, value: &T) -> Result<(&'static str, Vec<u8>)> {
+    Ok((name, serde_json::to_vec_pretty(value)?))
 }
 
 #[tauri::command]
@@ -588,35 +586,35 @@ fn read_optional_zip_entry(zip: &mut ZipArchive<File>, name: &str) -> Result<Opt
     }
 }
 
+fn parse_optional_data_json<T: serde::de::DeserializeOwned>(
+    zip: &mut ZipArchive<File>,
+    file_name: &str,
+    display_name: &str,
+) -> Result<Option<T>> {
+    let entry_name = format!("data/{file_name}");
+    read_optional_zip_entry(zip, &entry_name)?
+        .map(|content| {
+            serde_json::from_str::<T>(&content)
+                .with_context(|| format!("解析备份中的{display_name} ({file_name}) 失败"))
+        })
+        .transpose()
+}
+
 enum StoreSnapshot<T> {
-    Items(Vec<T>),
+    Value(T),
     RawFile {
         path: PathBuf,
         bytes: Option<Vec<u8>>,
     },
 }
 
-enum SyncStateSnapshot {
-    State(sync_state_dao::SyncStateFile),
-    RawFile {
-        path: PathBuf,
-        bytes: Option<Vec<u8>>,
-    },
+struct TableRollback<Ops> {
+    label: &'static str,
+    restore: Box<dyn FnOnce(&Ops) -> Result<()>>,
 }
 
-struct PreImportSnapshot {
-    jobs: StoreSnapshot<JobDetail>,
-    chats: StoreSnapshot<ChatMessageRecord>,
-    analyses: StoreSnapshot<InterviewJobAnalysis>,
-    snapshots: StoreSnapshot<JobProfileSnapshot>,
-    sync_state: SyncStateSnapshot,
-    manual_reviews: StoreSnapshot<ManualReviewRecord>,
-    auto_reply_logs: StoreSnapshot<AutoReplyLogRecord>,
-    processed_jobs: StoreSnapshot<processed_job_dao::ProcessedJobId>,
-    company_history: StoreSnapshot<company_history_dao::CompanyHistoryRecord>,
-    llm_usage: StoreSnapshot<llm_usage_dao::LlmUsageRecord>,
-    decision_audit: StoreSnapshot<decision_audit_dao::DecisionAuditRecord>,
-    task_history: StoreSnapshot<task_history_dao::TaskRunRecord>,
+struct PreImportSnapshot<Ops> {
+    tables: Vec<TableRollback<Ops>>,
     user_resumes_path: PathBuf,
     user_resumes_bytes: Option<Vec<u8>>,
     app_config_backup: Option<(PathBuf, Option<Vec<u8>>)>,
@@ -652,10 +650,10 @@ fn capture_store_snapshot<T, F>(
     load: F,
 ) -> Result<StoreSnapshot<T>>
 where
-    F: FnOnce() -> Result<Vec<T>>,
+    F: FnOnce() -> Result<T>,
 {
     match load() {
-        Ok(items) => Ok(StoreSnapshot::Items(items)),
+        Ok(value) => Ok(StoreSnapshot::Value(value)),
         Err(_err) if matches!(strategy, ImportStrategy::Overwrite) => {
             let bytes = read_optional_raw_file(&file_path)?;
             Ok(StoreSnapshot::RawFile {
@@ -669,31 +667,23 @@ where
 
 fn restore_store_snapshot<T, F>(snapshot: StoreSnapshot<T>, replace: F) -> Result<()>
 where
-    F: FnOnce(Vec<T>) -> Result<()>,
+    F: FnOnce(T) -> Result<()>,
 {
     match snapshot {
-        StoreSnapshot::Items(items) => replace(items),
+        StoreSnapshot::Value(value) => replace(value),
         StoreSnapshot::RawFile { path, bytes } => restore_raw_file(&path, &bytes),
     }
 }
 
-impl PreImportSnapshot {
+impl<Ops: BackupStoreOps> PreImportSnapshot<Ops> {
     fn capture(
-        ops: &impl BackupStoreOps,
+        ops: &Ops,
         data_dir: &Path,
         config_file_path: Option<&Path>,
         strategy: &ImportStrategy,
+        capture_steps: Vec<CaptureStep<Ops>>,
     ) -> Result<Self> {
         let store_dir = data_dir.join("data");
-        let sync_state = match ops.export_sync_state() {
-            Ok(state) => SyncStateSnapshot::State(state),
-            Err(_err) if matches!(strategy, ImportStrategy::Overwrite) => {
-                let path = store_dir.join("sync_state.json");
-                let bytes = read_optional_raw_file(&path)?;
-                SyncStateSnapshot::RawFile { path, bytes }
-            }
-            Err(err) => return Err(err),
-        };
         let user_resumes_file = user_resumes_path(data_dir);
         let user_resumes_bytes = read_optional_raw_file(&user_resumes_file)?;
         let app_config_backup = match config_file_path {
@@ -701,66 +691,20 @@ impl PreImportSnapshot {
             None => None,
         };
 
+        let mut tables = Vec::with_capacity(capture_steps.len());
+        for capture_step in capture_steps {
+            tables.push(capture_step(ops, &store_dir, strategy)?);
+        }
+
         Ok(Self {
-            jobs: capture_store_snapshot(strategy, store_dir.join("job_details.json"), || {
-                ops.list_jobs()
-            })?,
-            chats: capture_store_snapshot(strategy, store_dir.join("chat_messages.json"), || {
-                ops.list_chats()
-            })?,
-            analyses: capture_store_snapshot(
-                strategy,
-                store_dir.join("interview_analyses.json"),
-                || ops.list_analyses(),
-            )?,
-            snapshots: capture_store_snapshot(
-                strategy,
-                store_dir.join("job_profile_snapshots.json"),
-                || ops.list_snapshots(),
-            )?,
-            sync_state,
-            manual_reviews: capture_store_snapshot(
-                strategy,
-                store_dir.join("manual_review.json"),
-                || ops.list_manual_reviews(),
-            )?,
-            auto_reply_logs: capture_store_snapshot(
-                strategy,
-                store_dir.join("auto_reply_log.json"),
-                || ops.list_auto_reply_logs(),
-            )?,
-            processed_jobs: capture_store_snapshot(
-                strategy,
-                store_dir.join("processed_job_ids.json"),
-                || ops.list_processed_jobs(),
-            )?,
-            company_history: capture_store_snapshot(
-                strategy,
-                store_dir.join("company_history.json"),
-                || ops.list_company_history(),
-            )?,
-            llm_usage: capture_store_snapshot(
-                strategy,
-                store_dir.join("llm_usage_ledger.json"),
-                || ops.list_llm_usage(),
-            )?,
-            decision_audit: capture_store_snapshot(
-                strategy,
-                store_dir.join("decision_audit.json"),
-                || ops.list_decision_audit(),
-            )?,
-            task_history: capture_store_snapshot(
-                strategy,
-                store_dir.join("task_history.json"),
-                || ops.list_task_history(),
-            )?,
+            tables,
             user_resumes_path: user_resumes_file,
             user_resumes_bytes,
             app_config_backup,
         })
     }
 
-    fn restore(self, ops: &impl BackupStoreOps) -> Vec<String> {
+    fn restore(self, ops: &Ops) -> Vec<String> {
         let mut failures = Vec::new();
         let mut record = |label: &str, result: Result<()>| {
             if let Err(err) = result {
@@ -768,61 +712,9 @@ impl PreImportSnapshot {
             }
         };
 
-        record(
-            "job_details",
-            restore_store_snapshot(self.jobs, |items| ops.replace_jobs(items)),
-        );
-        record(
-            "chat_messages",
-            restore_store_snapshot(self.chats, |items| ops.replace_chats(items)),
-        );
-        record(
-            "interview_analyses",
-            restore_store_snapshot(self.analyses, |items| ops.replace_analyses(items)),
-        );
-        record(
-            "job_profile_snapshots",
-            restore_store_snapshot(self.snapshots, |items| ops.replace_snapshots(items)),
-        );
-        record(
-            "sync_state",
-            match self.sync_state {
-                SyncStateSnapshot::State(state) => ops.replace_sync_state(state),
-                SyncStateSnapshot::RawFile { path, bytes } => restore_raw_file(&path, &bytes),
-            },
-        );
-        record(
-            "manual_review",
-            restore_store_snapshot(self.manual_reviews, |items| ops.replace_manual_reviews(items)),
-        );
-        record(
-            "auto_reply_log",
-            restore_store_snapshot(self.auto_reply_logs, |items| {
-                ops.replace_auto_reply_logs(items)
-            }),
-        );
-        record(
-            "processed_job_ids",
-            restore_store_snapshot(self.processed_jobs, |items| ops.replace_processed_jobs(items)),
-        );
-        record(
-            "company_history",
-            restore_store_snapshot(self.company_history, |items| {
-                ops.replace_company_history(items)
-            }),
-        );
-        record(
-            "llm_usage_ledger",
-            restore_store_snapshot(self.llm_usage, |items| ops.replace_llm_usage(items)),
-        );
-        record(
-            "decision_audit",
-            restore_store_snapshot(self.decision_audit, |items| ops.replace_decision_audit(items)),
-        );
-        record(
-            "task_history",
-            restore_store_snapshot(self.task_history, |items| ops.replace_task_history(items)),
-        );
+        for step in self.tables {
+            record(step.label, (step.restore)(ops));
+        }
         record(
             "user_resumes",
             restore_raw_file(&self.user_resumes_path, &self.user_resumes_bytes),
@@ -835,6 +727,395 @@ impl PreImportSnapshot {
         ops.clear_caches();
         failures
     }
+}
+
+#[derive(Clone, Copy)]
+enum MissingOnOverwrite {
+    KeepLocal,
+    ClearLocal,
+}
+
+fn apply_table_strategy<T, Stats, C, R, M>(
+    incoming: Option<T>,
+    strategy: &ImportStrategy,
+    missing: MissingOnOverwrite,
+    overwrite_stats: C,
+    replace: R,
+    merge: M,
+) -> Result<Stats>
+where
+    T: Default,
+    Stats: Default,
+    C: FnOnce(&T) -> Stats,
+    R: FnOnce(T) -> Result<()>,
+    M: FnOnce(T) -> Result<Stats>,
+{
+    match incoming {
+        Some(data) => match strategy {
+            ImportStrategy::Overwrite => {
+                let stats = overwrite_stats(&data);
+                replace(data)?;
+                Ok(stats)
+            }
+            ImportStrategy::Merge => merge(data),
+        },
+        None if matches!(strategy, ImportStrategy::Overwrite)
+            && matches!(missing, MissingOnOverwrite::ClearLocal) =>
+        {
+            replace(T::default())?;
+            Ok(Stats::default())
+        }
+        None => Ok(Stats::default()),
+    }
+}
+
+fn apply_upsert_table<T, R, M>(
+    incoming: Option<Vec<T>>,
+    strategy: &ImportStrategy,
+    missing: MissingOnOverwrite,
+    replace: R,
+    merge: M,
+) -> Result<BatchResult>
+where
+    R: FnOnce(Vec<T>) -> Result<()>,
+    M: FnOnce(Vec<T>) -> Result<BatchResult>,
+{
+    apply_table_strategy(
+        incoming,
+        strategy,
+        missing,
+        |items| BatchResult {
+            added: items.len(),
+            updated: 0,
+        },
+        replace,
+        merge,
+    )
+}
+
+fn apply_insert_table<T, C, R, M>(
+    incoming: Option<Vec<T>>,
+    strategy: &ImportStrategy,
+    missing: MissingOnOverwrite,
+    overwrite_count: C,
+    replace: R,
+    merge: M,
+) -> Result<usize>
+where
+    C: FnOnce(&[T]) -> usize,
+    R: FnOnce(Vec<T>) -> Result<()>,
+    M: FnOnce(Vec<T>) -> Result<usize>,
+{
+    apply_table_strategy(
+        incoming,
+        strategy,
+        missing,
+        |items| overwrite_count(items),
+        replace,
+        merge,
+    )
+}
+
+fn count_distinct_non_empty_job_ids(items: &[processed_job_dao::ProcessedJobId]) -> usize {
+    items
+        .iter()
+        .filter(|item| !item.id.trim().is_empty())
+        .map(|item| item.id.as_str())
+        .collect::<std::collections::HashSet<_>>()
+        .len()
+}
+
+type CaptureStep<Ops> =
+    Box<dyn FnOnce(&Ops, &Path, &ImportStrategy) -> Result<TableRollback<Ops>>>;
+type ApplyStep<Ops> = Box<dyn FnOnce(&Ops, &ImportStrategy, &mut ImportResultStats) -> Result<()>>;
+
+struct TableImportPlanner<'a, Ops> {
+    zip: &'a mut ZipArchive<File>,
+    capture_steps: Vec<CaptureStep<Ops>>,
+    apply_steps: Vec<ApplyStep<Ops>>,
+}
+
+impl<'a, Ops: BackupStoreOps + 'static> TableImportPlanner<'a, Ops> {
+    fn new(zip: &'a mut ZipArchive<File>) -> Self {
+        Self {
+            zip,
+            capture_steps: Vec::with_capacity(12),
+            apply_steps: Vec::with_capacity(12),
+        }
+    }
+
+    fn register_raw<T, Load, Replace, Apply>(
+        &mut self,
+        key: &'static str,
+        display_name: &str,
+        load: Load,
+        replace: Replace,
+        apply: Apply,
+    ) -> Result<()>
+    where
+        T: serde::de::DeserializeOwned + 'static,
+        Load: FnOnce(&Ops) -> Result<T> + 'static,
+        Replace: Fn(&Ops, T) -> Result<()> + Copy + 'static,
+        Apply:
+            FnOnce(&Ops, Option<T>, &ImportStrategy, &mut ImportResultStats) -> Result<()> + 'static,
+    {
+        let file_name = format!("{key}.json");
+        let incoming: Option<T> = parse_optional_data_json(self.zip, &file_name, display_name)?;
+        self.capture_steps
+            .push(Box::new(move |ops, store_dir, strategy| {
+                let snapshot =
+                    capture_store_snapshot(strategy, store_dir.join(&file_name), || load(ops))?;
+                Ok(TableRollback {
+                    label: key,
+                    restore: Box::new(move |ops| {
+                        restore_store_snapshot(snapshot, |value| replace(ops, value))
+                    }),
+                })
+            }));
+        self.apply_steps
+            .push(Box::new(move |ops, strategy, stats| {
+                apply(ops, incoming, strategy, stats)
+            }));
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upsert<T, Load, Replace, Merge, SetStats>(
+        &mut self,
+        key: &'static str,
+        display_name: &str,
+        missing: MissingOnOverwrite,
+        load: Load,
+        replace: Replace,
+        merge: Merge,
+        set_stats: SetStats,
+    ) -> Result<()>
+    where
+        T: serde::de::DeserializeOwned + 'static,
+        Load: FnOnce(&Ops) -> Result<Vec<T>> + 'static,
+        Replace: Fn(&Ops, Vec<T>) -> Result<()> + Copy + 'static,
+        Merge: FnOnce(&Ops, Vec<T>) -> Result<BatchResult> + 'static,
+        SetStats: FnOnce(&mut ImportResultStats, BatchResult) + 'static,
+    {
+        self.register_raw(
+            key,
+            display_name,
+            load,
+            replace,
+            move |ops, incoming, strategy, stats| {
+                let batch = apply_upsert_table(
+                    incoming,
+                    strategy,
+                    missing,
+                    |items| replace(ops, items),
+                    |items| merge(ops, items),
+                )?;
+                set_stats(stats, batch);
+                Ok(())
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert<T, Load, Replace, Merge, Count, SetStats>(
+        &mut self,
+        key: &'static str,
+        display_name: &str,
+        missing: MissingOnOverwrite,
+        load: Load,
+        replace: Replace,
+        merge: Merge,
+        overwrite_count: Count,
+        set_stats: SetStats,
+    ) -> Result<()>
+    where
+        T: serde::de::DeserializeOwned + 'static,
+        Load: FnOnce(&Ops) -> Result<Vec<T>> + 'static,
+        Replace: Fn(&Ops, Vec<T>) -> Result<()> + Copy + 'static,
+        Merge: FnOnce(&Ops, Vec<T>) -> Result<usize> + 'static,
+        Count: FnOnce(&[T]) -> usize + 'static,
+        SetStats: FnOnce(&mut ImportResultStats, usize) + 'static,
+    {
+        self.register_raw(
+            key,
+            display_name,
+            load,
+            replace,
+            move |ops, incoming, strategy, stats| {
+                let added = apply_insert_table(
+                    incoming,
+                    strategy,
+                    missing,
+                    overwrite_count,
+                    |items| replace(ops, items),
+                    |items| merge(ops, items),
+                )?;
+                set_stats(stats, added);
+                Ok(())
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn state<T, Load, Replace, Merge>(
+        &mut self,
+        key: &'static str,
+        display_name: &str,
+        missing: MissingOnOverwrite,
+        load: Load,
+        replace: Replace,
+        merge: Merge,
+    ) -> Result<()>
+    where
+        T: serde::de::DeserializeOwned + Default + 'static,
+        Load: FnOnce(&Ops) -> Result<T> + 'static,
+        Replace: Fn(&Ops, T) -> Result<()> + Copy + 'static,
+        Merge: FnOnce(&Ops, T) -> Result<usize> + 'static,
+    {
+        self.register_raw(
+            key,
+            display_name,
+            load,
+            replace,
+            move |ops, incoming, strategy, _stats| {
+                apply_table_strategy(
+                    incoming,
+                    strategy,
+                    missing,
+                    |_| (),
+                    |state| replace(ops, state),
+                    |state| merge(ops, state).map(|_| ()),
+                )
+            },
+        )
+    }
+
+    fn finish(self) -> (Vec<CaptureStep<Ops>>, Vec<ApplyStep<Ops>>) {
+        (self.capture_steps, self.apply_steps)
+    }
+}
+
+fn plan_table_imports<Ops: BackupStoreOps + 'static>(
+    zip: &mut ZipArchive<File>,
+) -> Result<(Vec<CaptureStep<Ops>>, Vec<ApplyStep<Ops>>)> {
+    use MissingOnOverwrite::{ClearLocal, KeepLocal};
+
+    let mut plan = TableImportPlanner::<Ops>::new(zip);
+
+    // 1-4. 核心历史表：老备份缺省时保持本地数据不变，避免误清空
+    plan.upsert("job_details", "岗位数据", KeepLocal, Ops::list_jobs, Ops::replace_jobs, Ops::merge_jobs, |s, b| {
+        (s.job_details_added, s.job_details_updated) = (b.added, b.updated);
+    })?;
+    plan.insert("chat_messages", "聊天记录", KeepLocal, Ops::list_chats, Ops::replace_chats, Ops::insert_new_chats, <[_]>::len, |s, n| {
+        s.chat_messages_added = n;
+    })?;
+    plan.upsert("interview_analyses", "岗位分析", KeepLocal, Ops::list_analyses, Ops::replace_analyses, Ops::merge_analyses, |s, b| {
+        (s.interview_analyses_added, s.interview_analyses_updated) = (b.added, b.updated);
+    })?;
+    plan.upsert("job_profile_snapshots", "求职方案快照", KeepLocal, Ops::list_snapshots, Ops::replace_snapshots, Ops::merge_snapshots, |s, b| {
+        (s.job_profile_snapshots_added, s.job_profile_snapshots_updated) = (b.added, b.updated);
+    })?;
+
+    // 5-8.8 增量引入的状态/台账表：老版本备份不含对应条目，覆盖恢复时需清空本地陈旧记录
+    plan.state("sync_state", "同步状态", ClearLocal, Ops::export_sync_state, Ops::replace_sync_state, Ops::merge_sync_state)?;
+    plan.upsert("manual_review", "待人工处理记录", ClearLocal, Ops::list_manual_reviews, Ops::replace_manual_reviews, Ops::merge_manual_reviews, |s, b| {
+        (s.manual_reviews_added, s.manual_reviews_updated) = (b.added, b.updated);
+    })?;
+    plan.insert("auto_reply_log", "自动回复流水", ClearLocal, Ops::list_auto_reply_logs, Ops::replace_auto_reply_logs, Ops::insert_new_auto_reply_logs, <[_]>::len, |s, n| {
+        s.auto_reply_logs_added = n;
+    })?;
+    plan.insert("processed_job_ids", "已处理岗位记录", ClearLocal, Ops::list_processed_jobs, Ops::replace_processed_jobs, Ops::insert_new_processed_jobs, count_distinct_non_empty_job_ids, |s, n| {
+        s.processed_job_ids_added = n;
+    })?;
+    plan.upsert("company_history", "公司冷却台账", ClearLocal, Ops::list_company_history, Ops::replace_company_history, Ops::merge_company_history, |s, b| {
+        (s.company_history_added, s.company_history_updated) = (b.added, b.updated);
+    })?;
+    plan.upsert("llm_usage_ledger", "大模型用量账本", ClearLocal, Ops::list_llm_usage, Ops::replace_llm_usage, Ops::merge_llm_usage, |s, b| {
+        (s.llm_usage_records_added, s.llm_usage_records_updated) = (b.added, b.updated);
+    })?;
+    plan.insert("decision_audit", "决策审计记录", ClearLocal, Ops::list_decision_audit, Ops::replace_decision_audit, Ops::merge_decision_audit, |items| items.len().min(decision_audit_dao::MAX_AUDIT_RECORDS), |s, n| {
+        s.decision_audit_records_added = n;
+    })?;
+    plan.insert("task_history", "任务运行历史", ClearLocal, Ops::list_task_history, Ops::replace_task_history, Ops::merge_task_history, |items| items.len().min(task_history_dao::MAX_TASK_HISTORY_RECORDS), |s, n| {
+        s.task_history_records_added = n;
+    })?;
+
+    Ok(plan.finish())
+}
+
+fn parse_optional_resumes_and_config<P>(
+    zip: &mut ZipArchive<File>,
+    import_config: bool,
+    prepare_config: P,
+) -> Result<(Option<UserResumes>, Option<crate::config::AppRuntimeConfig>)>
+where
+    P: FnOnce(&mut crate::config::AppRuntimeConfig) -> Result<()>,
+{
+    let resumes = read_optional_zip_entry(zip, "data/user_resumes.json")?
+        .map(|content| {
+            if content.trim().is_empty() {
+                Ok(UserResumes::new())
+            } else {
+                serde_json::from_str::<UserResumes>(&content)
+                    .context("解析备份中的简历数据 (user_resumes.json) 失败")
+            }
+        })
+        .transpose()?;
+    let config = if import_config {
+        read_optional_zip_entry(zip, "config.yaml")?
+            .map(|content| {
+                // 统一走应用自己的兼容解析器。直接反序列化 v0-v2 备份会得到空的
+                // job_profiles，随后被 v3 校验拒绝，也无法把旧五块策略迁移为默认方案。
+                let mut cfg = crate::config::parse_config_content(&content).map_err(|error| {
+                    anyhow::anyhow!("解析备份中的应用配置 (config.yaml) 失败：{error}")
+                })?;
+                // 配置校验与路径规范化必须在任何写盘之前完成，避免前序表已改写后再失败。
+                crate::config::validate_and_normalize(&mut cfg)
+                    .map_err(|error| anyhow::anyhow!("备份中的应用配置校验失败：{error}"))?;
+                prepare_config(&mut cfg)?;
+                crate::config::validate_llm_config_for_persistence(&cfg)
+                    .map_err(|error| anyhow::anyhow!("备份中的大模型配置校验失败：{error}"))?;
+                Ok::<_, anyhow::Error>(cfg)
+            })
+            .transpose()?
+    } else {
+        None
+    };
+
+    Ok((resumes, config))
+}
+
+fn apply_user_resumes_import(
+    data_dir: &Path,
+    incoming_resumes: UserResumes,
+    strategy: &ImportStrategy,
+) -> Result<usize> {
+    let target_file = user_resumes_path(data_dir);
+    let mut local_resumes: UserResumes = if matches!(strategy, ImportStrategy::Overwrite) {
+        UserResumes::new()
+    } else if target_file.exists() {
+        let text = fs::read_to_string(&target_file)
+            .with_context(|| format!("读取本地简历数据失败：{}", target_file.display()))?;
+        if text.trim().is_empty() {
+            UserResumes::new()
+        } else {
+            serde_json::from_str(&text)
+                .with_context(|| format!("解析本地简历数据失败：{}", target_file.display()))?
+        }
+    } else {
+        UserResumes::new()
+    };
+
+    let mut added = 0;
+    for (key, val) in incoming_resumes {
+        if !local_resumes.contains_key(&key) || matches!(strategy, ImportStrategy::Overwrite) {
+            local_resumes.insert(key, val);
+            added += 1;
+        }
+    }
+    let serialized = serde_json::to_string_pretty(&local_resumes)?;
+    atomic_write(&target_file, serialized.as_bytes()).context("写入简历数据失败")?;
+    Ok(added)
 }
 
 fn import_data_bundle_inner(
@@ -871,8 +1152,8 @@ fn import_data_bundle_inner(
 }
 
 #[cfg(test)]
-fn import_bundle_with_ops<F>(
-    ops: &impl BackupStoreOps,
+fn import_bundle_with_ops<Ops, F>(
+    ops: &Ops,
     data_dir: &Path,
     archive_path: &str,
     strategy: ImportStrategy,
@@ -880,6 +1161,7 @@ fn import_bundle_with_ops<F>(
     save_config: F,
 ) -> Result<ImportResultStats>
 where
+    Ops: BackupStoreOps + 'static,
     F: FnOnce(crate::config::AppRuntimeConfig) -> Result<()>,
 {
     import_bundle_with_ops_inner(
@@ -895,8 +1177,8 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn import_bundle_with_ops_inner<P, F>(
-    ops: &impl BackupStoreOps,
+fn import_bundle_with_ops_inner<Ops, P, F>(
+    ops: &Ops,
     data_dir: &Path,
     config_file_path: Option<&Path>,
     archive_path: &str,
@@ -906,6 +1188,7 @@ fn import_bundle_with_ops_inner<P, F>(
     save_config: F,
 ) -> Result<ImportResultStats>
 where
+    Ops: BackupStoreOps + 'static,
     P: FnOnce(&mut crate::config::AppRuntimeConfig) -> Result<()>,
     F: FnOnce(crate::config::AppRuntimeConfig) -> Result<()>,
 {
@@ -913,112 +1196,9 @@ where
     let mut zip = ZipArchive::new(file).context("无效的备份压缩包格式")?;
 
     // 先完成所有条目的解析与校验，任一文件损坏即立刻中止，避免半覆盖本地数据
-    let incoming_jobs = read_optional_zip_entry(&mut zip, "data/job_details.json")?
-        .map(|content| {
-            serde_json::from_str::<Vec<JobDetail>>(&content)
-                .context("解析备份中的岗位数据 (job_details.json) 失败")
-        })
-        .transpose()?;
-    let incoming_chats = read_optional_zip_entry(&mut zip, "data/chat_messages.json")?
-        .map(|content| {
-            serde_json::from_str::<Vec<ChatMessageRecord>>(&content)
-                .context("解析备份中的聊天记录 (chat_messages.json) 失败")
-        })
-        .transpose()?;
-    let incoming_analyses = read_optional_zip_entry(&mut zip, "data/interview_analyses.json")?
-        .map(|content| {
-            serde_json::from_str::<Vec<InterviewJobAnalysis>>(&content)
-                .context("解析备份中的岗位分析 (interview_analyses.json) 失败")
-        })
-        .transpose()?;
-    let incoming_snapshots = read_optional_zip_entry(&mut zip, "data/job_profile_snapshots.json")?
-        .map(|content| {
-            serde_json::from_str::<Vec<JobProfileSnapshot>>(&content)
-                .context("解析备份中的求职方案快照 (job_profile_snapshots.json) 失败")
-        })
-        .transpose()?;
-    let incoming_sync_state = read_optional_zip_entry(&mut zip, "data/sync_state.json")?
-        .map(|content| {
-            serde_json::from_str::<sync_state_dao::SyncStateFile>(&content)
-                .context("解析备份中的同步状态 (sync_state.json) 失败")
-        })
-        .transpose()?;
-    let incoming_manual_reviews = read_optional_zip_entry(&mut zip, "data/manual_review.json")?
-        .map(|content| {
-            serde_json::from_str::<Vec<ManualReviewRecord>>(&content)
-                .context("解析备份中的待人工处理记录 (manual_review.json) 失败")
-        })
-        .transpose()?;
-    let incoming_auto_reply_logs = read_optional_zip_entry(&mut zip, "data/auto_reply_log.json")?
-        .map(|content| {
-            serde_json::from_str::<Vec<AutoReplyLogRecord>>(&content)
-                .context("解析备份中的自动回复流水 (auto_reply_log.json) 失败")
-        })
-        .transpose()?;
-    let incoming_processed_jobs =
-        read_optional_zip_entry(&mut zip, "data/processed_job_ids.json")?
-            .map(|content| {
-                serde_json::from_str::<Vec<processed_job_dao::ProcessedJobId>>(&content)
-                    .context("解析备份中的已处理岗位记录 (processed_job_ids.json) 失败")
-            })
-            .transpose()?;
-    let incoming_company_history =
-        read_optional_zip_entry(&mut zip, "data/company_history.json")?
-            .map(|content| {
-                serde_json::from_str::<Vec<company_history_dao::CompanyHistoryRecord>>(&content)
-                    .context("解析备份中的公司冷却台账 (company_history.json) 失败")
-            })
-            .transpose()?;
-    let incoming_llm_usage =
-        read_optional_zip_entry(&mut zip, "data/llm_usage_ledger.json")?
-            .map(|content| {
-                serde_json::from_str::<Vec<llm_usage_dao::LlmUsageRecord>>(&content)
-                    .context("解析备份中的大模型用量账本 (llm_usage_ledger.json) 失败")
-            })
-            .transpose()?;
-    let incoming_decision_audit =
-        read_optional_zip_entry(&mut zip, "data/decision_audit.json")?
-            .map(|content| {
-                serde_json::from_str::<Vec<decision_audit_dao::DecisionAuditRecord>>(&content)
-                    .context("解析备份中的决策审计记录 (decision_audit.json) 失败")
-            })
-            .transpose()?;
-    let incoming_task_history = read_optional_zip_entry(&mut zip, "data/task_history.json")?
-        .map(|content| {
-            serde_json::from_str::<Vec<task_history_dao::TaskRunRecord>>(&content)
-                .context("解析备份中的任务运行历史 (task_history.json) 失败")
-        })
-        .transpose()?;
-    let incoming_resumes = read_optional_zip_entry(&mut zip, "data/user_resumes.json")?
-        .map(|content| {
-            if content.trim().is_empty() {
-                Ok(UserResumes::new())
-            } else {
-                serde_json::from_str::<UserResumes>(&content)
-                    .context("解析备份中的简历数据 (user_resumes.json) 失败")
-            }
-        })
-        .transpose()?;
-    let incoming_config = if import_config {
-        read_optional_zip_entry(&mut zip, "config.yaml")?
-            .map(|content| {
-                // 统一走应用自己的兼容解析器。直接反序列化 v0-v2 备份会得到空的
-                // job_profiles，随后被 v3 校验拒绝，也无法把旧五块策略迁移为默认方案。
-                let mut cfg = crate::config::parse_config_content(&content).map_err(|error| {
-                    anyhow::anyhow!("解析备份中的应用配置 (config.yaml) 失败：{error}")
-                })?;
-                // 配置校验与路径规范化必须在任何写盘之前完成，避免前序表已改写后再失败。
-                crate::config::validate_and_normalize(&mut cfg)
-                    .map_err(|error| anyhow::anyhow!("备份中的应用配置校验失败：{error}"))?;
-                prepare_config(&mut cfg)?;
-                crate::config::validate_llm_config_for_persistence(&cfg)
-                    .map_err(|error| anyhow::anyhow!("备份中的大模型配置校验失败：{error}"))?;
-                Ok::<_, anyhow::Error>(cfg)
-            })
-            .transpose()?
-    } else {
-        None
-    };
+    let (capture_steps, apply_steps) = plan_table_imports::<Ops>(&mut zip)?;
+    let (incoming_resumes, incoming_config) =
+        parse_optional_resumes_and_config(&mut zip, import_config, prepare_config)?;
 
     // 获取全局独占写锁，防止备份导入与运行中的 RPA 写入发生竞态；
     // 同时暂缓所有中途事件发射，待全部写盘完成并释放独占锁后再统一通知前端。
@@ -1026,262 +1206,20 @@ where
     let mut event_guard = crate::dao::suppress_job_data_changed();
 
     // 写盘前捕获全部受影响表、简历与配置文件快照，任一步骤失败立即原子回滚。
-    let snapshot = PreImportSnapshot::capture(ops, data_dir, config_file_path, &strategy)?;
+    let snapshot =
+        PreImportSnapshot::capture(ops, data_dir, config_file_path, &strategy, capture_steps)?;
 
     let apply_result: Result<ImportResultStats> = (|| {
         let mut result_stats = ImportResultStats::default();
 
-        // 1. 导入/合并 JobDetails — 批量操作，只读写各一次
-        if let Some(incoming_jobs) = incoming_jobs {
-            match strategy {
-                ImportStrategy::Overwrite => {
-                    let count = incoming_jobs.len();
-                    ops.replace_jobs(incoming_jobs)?;
-                    result_stats.job_details_added = count;
-                }
-                ImportStrategy::Merge => {
-                    let batch = ops.merge_jobs(incoming_jobs)?;
-                    result_stats.job_details_added = batch.added;
-                    result_stats.job_details_updated = batch.updated;
-                }
-            }
-        }
-
-        // 2. 导入/合并 ChatMessages — 批量插入不存在的记录
-        if let Some(incoming_chats) = incoming_chats {
-            match strategy {
-                ImportStrategy::Overwrite => {
-                    let count = incoming_chats.len();
-                    ops.replace_chats(incoming_chats)?;
-                    result_stats.chat_messages_added = count;
-                }
-                ImportStrategy::Merge => {
-                    let added = ops.insert_new_chats(incoming_chats)?;
-                    result_stats.chat_messages_added = added;
-                }
-            }
-        }
-
-        // 3. 导入/合并 InterviewAnalyses — 批量操作
-        if let Some(incoming_analyses) = incoming_analyses {
-            match strategy {
-                ImportStrategy::Overwrite => {
-                    let count = incoming_analyses.len();
-                    ops.replace_analyses(incoming_analyses)?;
-                    result_stats.interview_analyses_added = count;
-                }
-                ImportStrategy::Merge => {
-                    let batch = ops.merge_analyses(incoming_analyses)?;
-                    result_stats.interview_analyses_added = batch.added;
-                    result_stats.interview_analyses_updated = batch.updated;
-                }
-            }
-        }
-
-        // 4. 导入不可变求职方案快照。老备份不含此文件，保持向后兼容。
-        if let Some(incoming) = incoming_snapshots {
-            match strategy {
-                ImportStrategy::Overwrite => {
-                    result_stats.job_profile_snapshots_added = incoming.len();
-                    ops.replace_snapshots(incoming)?;
-                }
-                ImportStrategy::Merge => {
-                    let batch = ops.merge_snapshots(incoming)?;
-                    result_stats.job_profile_snapshots_added = batch.added;
-                    result_stats.job_profile_snapshots_updated = batch.updated;
-                }
-            }
-        }
-
-        // 5. 导入/合并同步状态（老版本备份不含 sync_state.json，覆盖恢复时需清空本地陈旧信号）
-        match incoming_sync_state {
-            Some(incoming_state) => match strategy {
-                ImportStrategy::Overwrite => {
-                    ops.replace_sync_state(incoming_state)?;
-                }
-                ImportStrategy::Merge => {
-                    ops.merge_sync_state(incoming_state)?;
-                }
-            },
-            None if matches!(strategy, ImportStrategy::Overwrite) => {
-                ops.replace_sync_state(sync_state_dao::SyncStateFile::default())?;
-            }
-            None => {}
-        }
-
-        // 6. 导入/合并待人工处理列表（老版本备份不含此文件，覆盖恢复时清空本地残留项）
-        match incoming_manual_reviews {
-            Some(incoming) => match strategy {
-                ImportStrategy::Overwrite => {
-                    let count = incoming.len();
-                    ops.replace_manual_reviews(incoming)?;
-                    result_stats.manual_reviews_added = count;
-                }
-                ImportStrategy::Merge => {
-                    let batch = ops.merge_manual_reviews(incoming)?;
-                    result_stats.manual_reviews_added = batch.added;
-                    result_stats.manual_reviews_updated = batch.updated;
-                }
-            },
-            None if matches!(strategy, ImportStrategy::Overwrite) => {
-                ops.replace_manual_reviews(Vec::new())?;
-            }
-            None => {}
-        }
-
-        // 7. 导入/合并自动回复发送流水
-        match incoming_auto_reply_logs {
-            Some(incoming) => match strategy {
-                ImportStrategy::Overwrite => {
-                    let count = incoming.len();
-                    ops.replace_auto_reply_logs(incoming)?;
-                    result_stats.auto_reply_logs_added = count;
-                }
-                ImportStrategy::Merge => {
-                    let added = ops.insert_new_auto_reply_logs(incoming)?;
-                    result_stats.auto_reply_logs_added = added;
-                }
-            },
-            None if matches!(strategy, ImportStrategy::Overwrite) => {
-                ops.replace_auto_reply_logs(Vec::new())?;
-            }
-            None => {}
-        }
-
-        // 8. 导入/合并已处理岗位去重集
-        match incoming_processed_jobs {
-            Some(incoming) => match strategy {
-                ImportStrategy::Overwrite => {
-                    let count = incoming
-                        .iter()
-                        .filter(|item| !item.id.trim().is_empty())
-                        .map(|item| item.id.as_str())
-                        .collect::<std::collections::HashSet<_>>()
-                        .len();
-                    ops.replace_processed_jobs(incoming)?;
-                    result_stats.processed_job_ids_added = count;
-                }
-                ImportStrategy::Merge => {
-                    let added = ops.insert_new_processed_jobs(incoming)?;
-                    result_stats.processed_job_ids_added = added;
-                }
-            },
-            None if matches!(strategy, ImportStrategy::Overwrite) => {
-                ops.replace_processed_jobs(Vec::new())?;
-            }
-            None => {}
-        }
-
-        // 8.5 导入/合并公司冷却与跨平台历史台账（老备份不含此文件，覆盖恢复时清空本地陈旧台账）
-        match incoming_company_history {
-            Some(incoming) => match strategy {
-                ImportStrategy::Overwrite => {
-                    let count = incoming.len();
-                    ops.replace_company_history(incoming)?;
-                    result_stats.company_history_added = count;
-                }
-                ImportStrategy::Merge => {
-                    let batch = ops.merge_company_history(incoming)?;
-                    result_stats.company_history_added = batch.added;
-                    result_stats.company_history_updated = batch.updated;
-                }
-            },
-            None if matches!(strategy, ImportStrategy::Overwrite) => {
-                ops.replace_company_history(Vec::new())?;
-            }
-            None => {}
-        }
-
-        // 8.6 导入/合并大模型用量账本（老备份不含此文件，覆盖恢复时清空本地陈旧账本）
-        match incoming_llm_usage {
-            Some(incoming) => match strategy {
-                ImportStrategy::Overwrite => {
-                    let count = incoming.len();
-                    ops.replace_llm_usage(incoming)?;
-                    result_stats.llm_usage_records_added = count;
-                }
-                ImportStrategy::Merge => {
-                    let batch = ops.merge_llm_usage(incoming)?;
-                    result_stats.llm_usage_records_added = batch.added;
-                    result_stats.llm_usage_records_updated = batch.updated;
-                }
-            },
-            None if matches!(strategy, ImportStrategy::Overwrite) => {
-                ops.replace_llm_usage(Vec::new())?;
-            }
-            None => {}
-        }
-
-        // 8.7 导入/合并投递决策审计记录（老备份不含此文件，覆盖恢复时清空本地陈旧记录）
-        match incoming_decision_audit {
-            Some(incoming) => match strategy {
-                ImportStrategy::Overwrite => {
-                    let count = incoming
-                        .len()
-                        .min(decision_audit_dao::MAX_AUDIT_RECORDS);
-                    ops.replace_decision_audit(incoming)?;
-                    result_stats.decision_audit_records_added = count;
-                }
-                ImportStrategy::Merge => {
-                    let added = ops.merge_decision_audit(incoming)?;
-                    result_stats.decision_audit_records_added = added;
-                }
-            },
-            None if matches!(strategy, ImportStrategy::Overwrite) => {
-                ops.replace_decision_audit(Vec::new())?;
-            }
-            None => {}
-        }
-
-        // 8.8 导入/合并任务运行历史（老备份不含此文件，覆盖恢复时清空本地陈旧记录）
-        match incoming_task_history {
-            Some(incoming) => match strategy {
-                ImportStrategy::Overwrite => {
-                    let count = incoming
-                        .len()
-                        .min(task_history_dao::MAX_TASK_HISTORY_RECORDS);
-                    ops.replace_task_history(incoming)?;
-                    result_stats.task_history_records_added = count;
-                }
-                ImportStrategy::Merge => {
-                    let added = ops.merge_task_history(incoming)?;
-                    result_stats.task_history_records_added = added;
-                }
-            },
-            None if matches!(strategy, ImportStrategy::Overwrite) => {
-                ops.replace_task_history(Vec::new())?;
-            }
-            None => {}
+        for apply_step in apply_steps {
+            apply_step(ops, &strategy, &mut result_stats)?;
         }
 
         // 9. 导入/合并 UserResumes
         if let Some(incoming_resumes) = incoming_resumes {
-            let target_file = user_resumes_path(data_dir);
-            let mut local_resumes: UserResumes = if matches!(strategy, ImportStrategy::Overwrite) {
-                UserResumes::new()
-            } else if target_file.exists() {
-                let text = fs::read_to_string(&target_file)
-                    .with_context(|| format!("读取本地简历数据失败：{}", target_file.display()))?;
-                if text.trim().is_empty() {
-                    UserResumes::new()
-                } else {
-                    serde_json::from_str(&text)
-                        .with_context(|| format!("解析本地简历数据失败：{}", target_file.display()))?
-                }
-            } else {
-                UserResumes::new()
-            };
-
-            for (key, val) in incoming_resumes {
-                if !local_resumes.contains_key(&key)
-                    || matches!(strategy, ImportStrategy::Overwrite)
-                {
-                    local_resumes.insert(key, val);
-                    result_stats.user_resumes_added += 1;
-                }
-            }
-            let serialized = serde_json::to_string_pretty(&local_resumes)?;
-            atomic_write(&target_file, serialized.as_bytes()).context("写入简历数据失败")?;
+            result_stats.user_resumes_added =
+                apply_user_resumes_import(data_dir, incoming_resumes, &strategy)?;
         }
 
         // 10. 可选导入应用配置（跨设备恢复时自动修复缺失或异机浏览器路径）
@@ -1419,9 +1357,7 @@ mod tests {
             self.jobs.replace_all(items)
         }
         fn merge_jobs(&self, items: Vec<JobDetail>) -> Result<BatchResult> {
-            self.jobs.batch_upsert(items, |existing, incoming| {
-                incoming.updated_at >= existing.updated_at
-            })
+            self.jobs.batch_upsert(items, should_replace_job)
         }
         fn replace_chats(&self, items: Vec<ChatMessageRecord>) -> Result<()> {
             self.chats.replace_all(items)
@@ -1433,9 +1369,7 @@ mod tests {
             self.analyses.replace_all(items)
         }
         fn merge_analyses(&self, items: Vec<InterviewJobAnalysis>) -> Result<BatchResult> {
-            self.analyses.batch_upsert(items, |existing, incoming| {
-                incoming.analyzed_at >= existing.analyzed_at
-            })
+            self.analyses.batch_upsert(items, should_replace_analysis)
         }
         fn replace_snapshots(&self, items: Vec<JobProfileSnapshot>) -> Result<()> {
             self.snapshots.replace_all(items)
@@ -1465,9 +1399,8 @@ mod tests {
             self.manual_reviews.replace_all(items)
         }
         fn merge_manual_reviews(&self, items: Vec<ManualReviewRecord>) -> Result<BatchResult> {
-            self.manual_reviews.batch_upsert(items, |existing, incoming| {
-                incoming.updated_at >= existing.updated_at
-            })
+            self.manual_reviews
+                .batch_upsert(items, should_replace_manual_review)
         }
         fn replace_auto_reply_logs(&self, items: Vec<AutoReplyLogRecord>) -> Result<()> {
             self.auto_reply_logs.replace_all(items)
@@ -1500,12 +1433,8 @@ mod tests {
             &self,
             items: Vec<company_history_dao::CompanyHistoryRecord>,
         ) -> Result<BatchResult> {
-            self.company_history.batch_upsert(items, |existing, incoming| {
-                let existing_ts = existing.greeted_at.max(existing.rejected_at.unwrap_or(0));
-                let incoming_ts = incoming.greeted_at.max(incoming.rejected_at.unwrap_or(0));
-                incoming_ts > existing_ts
-                    || (existing.rejected_at.is_none() && incoming.rejected_at.is_some())
-            })
+            self.company_history
+                .batch_upsert(items, should_replace_company_history)
         }
         fn replace_llm_usage(&self, items: Vec<llm_usage_dao::LlmUsageRecord>) -> Result<()> {
             llm_usage_dao::replace_all_in(&self.llm_usage, items)
@@ -2674,5 +2603,71 @@ mod tests {
         let parsed = crate::config::parse_config_content(&exported_yaml).unwrap();
         assert!(parsed.notification_config.webhook_url.is_empty());
         assert!(!parsed.replay_config.dry_run);
+    }
+
+    #[test]
+    fn apply_table_strategy_helpers_handle_overwrite_merge_and_missing_policies() {
+        let mut replaced: Option<Vec<i32>> = None;
+        let batch = apply_upsert_table(
+            Some(vec![1, 2, 3]),
+            &ImportStrategy::Overwrite,
+            MissingOnOverwrite::KeepLocal,
+            |items| {
+                replaced = Some(items);
+                Ok(())
+            },
+            |_| unreachable!("overwrite should not call merge"),
+        )
+        .unwrap();
+        assert_eq!((batch.added, batch.updated), (3, 0));
+        assert_eq!(replaced, Some(vec![1, 2, 3]));
+
+        let mut cleared = false;
+        let kept = apply_upsert_table::<i32, _, _>(
+            None,
+            &ImportStrategy::Overwrite,
+            MissingOnOverwrite::KeepLocal,
+            |_| {
+                cleared = true;
+                Ok(())
+            },
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert_eq!((kept.added, kept.updated), (0, 0));
+        assert!(!cleared, "KeepLocal must not clear when backup omits table");
+
+        apply_upsert_table::<i32, _, _>(
+            None,
+            &ImportStrategy::Overwrite,
+            MissingOnOverwrite::ClearLocal,
+            |items| {
+                assert!(items.is_empty());
+                cleared = true;
+                Ok(())
+            },
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert!(cleared, "ClearLocal must clear on overwrite when omitted");
+
+        let merged = apply_insert_table(
+            Some(vec![10, 20]),
+            &ImportStrategy::Merge,
+            MissingOnOverwrite::ClearLocal,
+            <[_]>::len,
+            |_| unreachable!("merge should not call replace"),
+            |items| Ok(items.len() - 1),
+        )
+        .unwrap();
+        assert_eq!(merged, 1);
+
+        let job_ids = vec![
+            ProcessedJobId { id: "a".into() },
+            ProcessedJobId { id: "a".into() },
+            ProcessedJobId { id: "  ".into() },
+            ProcessedJobId { id: "b".into() },
+        ];
+        assert_eq!(count_distinct_non_empty_job_ids(&job_ids), 2);
     }
 }
