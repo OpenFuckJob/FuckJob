@@ -103,11 +103,25 @@ test("rejects synthetic crate::rpa inside FollowupDraftTask or draft_followup_wi
 
   // Inject crate::rpa inside FollowupDraftTask
   const badTasksRs = tasksRs.replace(
-    "Ok(prompts::with_shared(FOLLOWUP_DRAFT_TEMPLATE))",
-    "let _ = crate::rpa::boss::BOSS_SEND;\n        Ok(prompts::with_shared(FOLLOWUP_DRAFT_TEMPLATE))",
+    "Ok(prompts::with_shared(prompts::FOLLOWUP_DRAFT))",
+    "let _ = crate::rpa::boss::BOSS_SEND;\n        Ok(prompts::with_shared(prompts::FOLLOWUP_DRAFT))",
   );
+  assert.notEqual(badTasksRs, tasksRs, "FollowupDraftTask replacement anchor must match");
   const badRes1 = checkBackendSources({ jobRs, tasksRs: badTasksRs, baseRs, runRs });
   assert.ok(badRes1.violations.some((v) => v.includes("FollowupDraftTask") && v.includes("crate::rpa")));
+
+  // Reject missing {{__NO_INJECTION__}} in followup_draft.md
+  const promptsModRs = readFileSync(join(REPO_ROOT, "src-tauri/src/agent/prompts/mod.rs"), "utf8");
+  const badPromptMd = "起草一条中文跟进消息（无防注入声明）";
+  const badPromptRes = checkBackendSources({
+    jobRs,
+    tasksRs,
+    baseRs,
+    runRs,
+    promptsModRs,
+    followupDraftMd: badPromptMd,
+  });
+  assert.ok(badPromptRes.violations.some((v) => v.includes("{{__NO_INJECTION__}}")));
 
   // Inject send_text inside draft_followup_with_config
   const badJobRs = jobRs.replace(

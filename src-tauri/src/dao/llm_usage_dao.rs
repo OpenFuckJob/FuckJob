@@ -1,7 +1,8 @@
 //! 大模型用量与成本持久化账本。
 //!
 //! 仅记录按 `(date, task_kind, provider, model)` 原地聚合后的调用次数与 Token 统计，
-//! 不落盘任何提示词、简历、岗位原文或密钥，文件体积长期保持在数十行以内。
+//! 并按 180 天滚动窗口自动裁剪旧日历史行，不落盘任何提示词、简历、岗位原文或密钥，
+//! 文件体积长期保持在数十至百余行以内。
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -15,6 +16,8 @@ use crate::config::ModelPricingRule;
 use crate::dao::store::{BatchResult, Identifiable, JsonStore};
 
 const LEDGER_FILE_NAME: &str = "llm_usage_ledger.json";
+/// 账本按自然日滚动保留窗口（天）：写入聚合与启动初始化时自动裁剪超过该天数的旧日统计行。
+pub const RETENTION_DAYS: i64 = 180;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct LlmUsageRecord {
@@ -196,8 +199,41 @@ pub fn init(data_dir: &Path) -> Result<()> {
     STORE
         .set(store)
         .map_err(|_| anyhow::anyhow!("LlmUsageDao 已经初始化"))?;
+    if let Some(store) = STORE.get() {
+        let _ = prune_older_than_in(store, Local::now().date_naive(), RETENTION_DAYS);
+    }
     invalidate_today_cache();
     Ok(())
+}
+
+/// 按基准自然日裁剪早于滚动保留窗口的历史统计行，返回被移除条数。
+///
+/// 保留 `date >= anchor_date - retention_days`（含基准日与恰好满 `retention_days` 天的边界日）；
+/// 无法解析为 `YYYY-MM-DD` 的历史畸形行不做静默删除。
+fn prune_records_older_than(
+    records: &mut Vec<LlmUsageRecord>,
+    anchor_date: NaiveDate,
+    retention_days: i64,
+) -> usize {
+    let cutoff = anchor_date - Duration::days(retention_days.max(0));
+    let original = records.len();
+    records.retain(|item| {
+        NaiveDate::parse_from_str(&item.date, "%Y-%m-%d")
+            .map(|parsed| parsed >= cutoff)
+            .unwrap_or(true)
+    });
+    original - records.len()
+}
+
+pub(crate) fn prune_older_than_in(
+    store: &JsonStore<LlmUsageRecord>,
+    anchor_date: NaiveDate,
+    retention_days: i64,
+) -> Result<usize> {
+    store.transaction(|records| {
+        let removed = prune_records_older_than(records, anchor_date, retention_days);
+        Ok((removed, removed > 0))
+    })
 }
 
 /// 按中英文混合经验公式估算文本 Token 数（无上游 `usage` 字段时的兜底）。
@@ -403,6 +439,9 @@ pub(crate) fn record_usage_on_date_in(
                 completion_tokens,
                 estimated_calls: estimated_inc,
             });
+        }
+        if let Ok(anchor_date) = NaiveDate::parse_from_str(date, "%Y-%m-%d") {
+            prune_records_older_than(records, anchor_date, RETENTION_DAYS);
         }
         Ok(((), true))
     })
@@ -1088,5 +1127,179 @@ mod tests {
         cache.invalidate();
         assert!(approx_eq(cache.cost_cny(&[]), 0.0));
         assert_eq!(cache.date, None);
+    }
+
+    #[test]
+    fn record_usage_prunes_records_older_than_retention_window_without_affecting_today_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = JsonStore::<LlmUsageRecord>::new(tmp.path(), LEDGER_FILE_NAME).unwrap();
+
+        let anchor = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let day_200_ago = (anchor - Duration::days(200)).format("%Y-%m-%d").to_string();
+        let day_181_ago = (anchor - Duration::days(181)).format("%Y-%m-%d").to_string();
+        let day_180_ago = (anchor - Duration::days(180)).format("%Y-%m-%d").to_string();
+        let day_30_ago = (anchor - Duration::days(30)).format("%Y-%m-%d").to_string();
+        let today = anchor.format("%Y-%m-%d").to_string();
+
+        replace_all_in(
+            &store,
+            vec![
+                LlmUsageRecord {
+                    id: LlmUsageRecord::build_id(&day_200_ago, "greet", "deepseek", "deepseek-chat"),
+                    date: day_200_ago.clone(),
+                    task_kind: "greet".into(),
+                    provider: "deepseek".into(),
+                    model: "deepseek-chat".into(),
+                    calls: 3,
+                    prompt_tokens: 1_000_000,
+                    completion_tokens: 0,
+                    estimated_calls: 0,
+                },
+                LlmUsageRecord {
+                    id: LlmUsageRecord::build_id(&day_181_ago, "job_match", "deepseek", "deepseek-chat"),
+                    date: day_181_ago.clone(),
+                    task_kind: "job_match".into(),
+                    provider: "deepseek".into(),
+                    model: "deepseek-chat".into(),
+                    calls: 2,
+                    prompt_tokens: 500_000,
+                    completion_tokens: 0,
+                    estimated_calls: 0,
+                },
+                LlmUsageRecord {
+                    id: LlmUsageRecord::build_id(&day_180_ago, "job_match", "deepseek", "deepseek-chat"),
+                    date: day_180_ago.clone(),
+                    task_kind: "job_match".into(),
+                    provider: "deepseek".into(),
+                    model: "deepseek-chat".into(),
+                    calls: 1,
+                    prompt_tokens: 250_000,
+                    completion_tokens: 0,
+                    estimated_calls: 0,
+                },
+                LlmUsageRecord {
+                    id: LlmUsageRecord::build_id(&day_30_ago, "reply", "openai", "gpt-4o-mini"),
+                    date: day_30_ago.clone(),
+                    task_kind: "reply".into(),
+                    provider: "openai".into(),
+                    model: "gpt-4o-mini".into(),
+                    calls: 4,
+                    prompt_tokens: 100_000,
+                    completion_tokens: 50_000,
+                    estimated_calls: 0,
+                },
+                LlmUsageRecord {
+                    id: LlmUsageRecord::build_id(&today, "greet", "deepseek", "deepseek-chat"),
+                    date: today.clone(),
+                    task_kind: "greet".into(),
+                    provider: "deepseek".into(),
+                    model: "deepseek-chat".into(),
+                    calls: 1,
+                    prompt_tokens: 500_000,
+                    completion_tokens: 0,
+                    estimated_calls: 0,
+                },
+            ],
+        )
+        .unwrap();
+
+        // 先水合当日内存缓存：500K * 2.0/1M = 1.0 CNY
+        let mut cache = TodayUsageCache::default();
+        cache.hydrate_from_records(&today, &store.load_all().unwrap());
+        assert!(approx_eq(cache.cost_cny(&[]), 1.0));
+
+        // 写入当日新记录：触发 180 天滚动裁剪，同时增量更新当日缓存
+        record_usage_on_date_in(
+            &store,
+            &today,
+            "greet",
+            "deepseek",
+            "deepseek-chat",
+            500_000,
+            250_000,
+            false,
+        )
+        .unwrap();
+        cache.add_tokens(&today, "deepseek", "deepseek-chat", 500_000, 250_000);
+
+        let rows = store.load_all().unwrap();
+        let dates: Vec<&str> = rows.iter().map(|row| row.date.as_str()).collect();
+        assert!(!dates.contains(&day_200_ago.as_str()), "超过 180 天的旧记录应被裁剪");
+        assert!(!dates.contains(&day_181_ago.as_str()), "181 天前的边界外记录应被裁剪");
+        assert!(dates.contains(&day_180_ago.as_str()), "恰好 180 天边界记录应保留");
+        assert!(dates.contains(&day_30_ago.as_str()), "近期 30 天记录应保留");
+        assert!(dates.contains(&today.as_str()), "当日记录应保留");
+        assert_eq!(rows.len(), 3);
+
+        let today_row = rows.iter().find(|row| row.date == today).unwrap();
+        assert_eq!(today_row.calls, 2);
+        assert_eq!(today_row.prompt_tokens, 1_000_000);
+        assert_eq!(today_row.completion_tokens, 250_000);
+
+        // 当日缓存（增量更新与重新从裁剪后的账本水合）完全一致：1M * 2.0 + 250K * 8.0 = 4.0 CNY
+        assert!(approx_eq(cache.cost_cny(&[]), 4.0));
+        let mut rehydrated = TodayUsageCache::default();
+        rehydrated.hydrate_from_records(&today, &rows);
+        assert!(approx_eq(rehydrated.cost_cny(&[]), 4.0));
+    }
+
+    #[test]
+    fn prune_older_than_in_handles_noop_and_preserves_unparseable_dates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = JsonStore::<LlmUsageRecord>::new(tmp.path(), LEDGER_FILE_NAME).unwrap();
+        let anchor = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+
+        replace_all_in(
+            &store,
+            vec![
+                LlmUsageRecord {
+                    id: "2026-12-10|greet|deepseek|deepseek-chat".into(),
+                    date: "2026-12-10".into(),
+                    task_kind: "greet".into(),
+                    provider: "deepseek".into(),
+                    model: "deepseek-chat".into(),
+                    calls: 1,
+                    prompt_tokens: 100,
+                    completion_tokens: 20,
+                    estimated_calls: 0,
+                },
+                LlmUsageRecord {
+                    id: "legacy-malformed|greet|deepseek|deepseek-chat".into(),
+                    date: "legacy-malformed".into(),
+                    task_kind: "greet".into(),
+                    provider: "deepseek".into(),
+                    model: "deepseek-chat".into(),
+                    calls: 1,
+                    prompt_tokens: 100,
+                    completion_tokens: 20,
+                    estimated_calls: 0,
+                },
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(prune_older_than_in(&store, anchor, RETENTION_DAYS).unwrap(), 0);
+        assert_eq!(store.load_all().unwrap().len(), 2);
+
+        // 再插入一条过期记录后显式裁剪
+        merge_in(
+            &store,
+            vec![LlmUsageRecord {
+                id: "2025-01-01|greet|deepseek|deepseek-chat".into(),
+                date: "2025-01-01".into(),
+                task_kind: "greet".into(),
+                provider: "deepseek".into(),
+                model: "deepseek-chat".into(),
+                calls: 1,
+                prompt_tokens: 100,
+                completion_tokens: 20,
+                estimated_calls: 0,
+            }],
+        )
+        .unwrap();
+        assert_eq!(prune_older_than_in(&store, anchor, RETENTION_DAYS).unwrap(), 1);
+        let remaining = store.load_all().unwrap();
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.iter().any(|row| row.date == "legacy-malformed"));
     }
 }
