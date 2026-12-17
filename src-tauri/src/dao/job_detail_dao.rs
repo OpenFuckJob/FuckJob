@@ -183,13 +183,7 @@ pub(crate) fn count_jobs_on_date_for_platform(
 ) -> u32 {
     jobs.iter()
         .filter(|job| {
-            let job_platform = if job.platform == "51job" || job.id.starts_with("51job:") {
-                "51job"
-            } else if job.platform == "liepin" || job.id.starts_with("liepin:") {
-                "liepin"
-            } else {
-                "boss"
-            };
+            let job_platform = crate::utils::platform::normalize_job_platform(job);
             job_platform.eq_ignore_ascii_case(platform)
                 && job.created_at.trim().starts_with(date_prefix)
         })

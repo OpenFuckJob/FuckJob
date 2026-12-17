@@ -582,13 +582,9 @@ fn start_of_day(moment: chrono::DateTime<Local>) -> chrono::DateTime<Local> {
 
 /// 岗位来源平台展示名，与岗位管理页的判定保持一致
 pub(super) fn platform_label(job: &JobDetail) -> &'static str {
-    if job.platform == "51job" || job.id.starts_with("51job:") {
-        "前程无忧"
-    } else if job.platform == "liepin" || job.id.starts_with("liepin:") {
-        "猎聘"
-    } else {
-        "BOSS 直聘"
-    }
+    crate::utils::platform::platform_display_name(
+        crate::utils::platform::normalize_job_platform(job),
+    )
 }
 
 fn build_source_distribution(jobs: &[&JobDetail]) -> Vec<OverviewSourceSlice> {
