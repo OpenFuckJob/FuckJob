@@ -5,10 +5,8 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
 
-use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
-use regex::{Captures, Regex};
+use chrono::{DateTime, Duration, Local, NaiveDate, NaiveTime};
 use serde::{Deserialize, Serialize};
 
 use crate::command::base::CommandResult;
@@ -18,331 +16,15 @@ use crate::dao::llm_usage_dao::{self, LlmUsageSummary};
 use crate::dao::model::{JobDetail, JobPipelineStage};
 use crate::dao::sync_state_dao::{self, PlatformSyncMeta};
 use crate::notification::{self, NotificationEvent};
+use crate::utils::cn_datetime::{self, parse_timestamp_local};
 
-const ROLLOVER_PAST_DAYS: i64 = 180;
 const DIGEST_INTERVIEW_HORIZON_HOURS: i64 = 48;
 const MAX_DIGEST_INTERVIEW_LINES: usize = 5;
 const SCHEDULER_TICK_SECONDS: i64 = 60;
 const SCHEDULER_SLEEP_SLICE_SECS: u64 = 5;
 const STARTUP_GRACE_SECS: u64 = 5;
 
-const TIME_PATTERN: &str = concat!(
-    "(?:",
-    "(?:(?P<meridiem>凌晨|早上|早晨|早|上午|中午|下午|傍晚|晚上|晚间|晚)\\s*)?",
-    "(?P<hour>\\d{1,2})[:：](?P<minute>\\d{2})(?:[:：]\\d{2})?",
-    "|",
-    "(?:(?P<cn_meridiem>凌晨|早上|早晨|早|上午|中午|下午|傍晚|晚上|晚间|晚)\\s*)?",
-    "(?P<cn_hour>\\d{1,2}|二十[一二三]?|十[一二三四五六七八九]?|[一二两三四五六七八九零])\\s*[点時时]\\s*",
-    "(?:(?P<half>半)|(?P<min_fen>\\d{1,2})\\s*分|(?P<min_two>\\d{2})|(?P<quarter>一刻|三刻)|整)?",
-    ")"
-);
-
-const TIME_WITH_MERIDIEM_PATTERN: &str = concat!(
-    "(?P<meridiem>凌晨|早上|早晨|早|上午|中午|下午|傍晚|晚上|晚间|晚)\\s*(?:",
-    "(?P<hour>\\d{1,2})[:：](?P<minute>\\d{2})(?:[:：]\\d{2})?",
-    "|",
-    "(?P<cn_hour>\\d{1,2}|二十[一二三]?|十[一二三四五六七八九]?|[一二两三四五六七八九零])\\s*[点時时]\\s*",
-    "(?:(?P<half>半)|(?P<min_fen>\\d{1,2})\\s*分|(?P<min_two>\\d{2})|(?P<quarter>一刻|三刻)|整)?",
-    ")"
-);
-
-static FULL_NUMERIC_RE: OnceLock<Regex> = OnceLock::new();
-static FULL_CN_RE: OnceLock<Regex> = OnceLock::new();
-static RELATIVE_CN_RE: OnceLock<Regex> = OnceLock::new();
-static WEEKDAY_CN_RE: OnceLock<Regex> = OnceLock::new();
-static SHORT_CN_RE: OnceLock<Regex> = OnceLock::new();
-static SHORT_NUMERIC_RE: OnceLock<Regex> = OnceLock::new();
-static SHORT_NUMERIC_MERIDIEM_RE: OnceLock<Regex> = OnceLock::new();
-
 static SCHEDULER_STARTED: AtomicBool = AtomicBool::new(false);
-
-fn full_numeric_re() -> &'static Regex {
-    FULL_NUMERIC_RE.get_or_init(|| {
-        Regex::new(&format!(
-            r"(?P<year>\d{{4}})[-/.](?P<month>\d{{1,2}})[-/.](?P<day>\d{{1,2}})[T\s]+{TIME_PATTERN}"
-        ))
-        .expect("full numeric datetime regex")
-    })
-}
-
-fn full_cn_re() -> &'static Regex {
-    FULL_CN_RE.get_or_init(|| {
-        Regex::new(&format!(
-            r"(?P<year>\d{{4}})年(?P<month>\d{{1,2}})月(?P<day>\d{{1,2}})[日号]?\s*{TIME_PATTERN}"
-        ))
-        .expect("full Chinese datetime regex")
-    })
-}
-
-fn relative_cn_re() -> &'static Regex {
-    RELATIVE_CN_RE.get_or_init(|| {
-        Regex::new(&format!(
-            r"(?P<rel>大后天|今天|今日|明天|明日|后天)\s*{TIME_PATTERN}"
-        ))
-        .expect("relative Chinese datetime regex")
-    })
-}
-
-fn weekday_cn_re() -> &'static Regex {
-    WEEKDAY_CN_RE.get_or_init(|| {
-        Regex::new(&format!(
-            r"(?:(?P<prefix>上|本|这|下)个?)?(?:星期|礼拜|周)(?P<wd>[一二三四五六日天])\s*{TIME_PATTERN}"
-        ))
-        .expect("weekday Chinese datetime regex")
-    })
-}
-
-fn short_cn_re() -> &'static Regex {
-    SHORT_CN_RE.get_or_init(|| {
-        Regex::new(&format!(
-            r"(?P<month>\d{{1,2}})月(?P<day>\d{{1,2}})[日号]?\s*{TIME_PATTERN}"
-        ))
-        .expect("short Chinese datetime regex")
-    })
-}
-
-fn short_numeric_re() -> &'static Regex {
-    SHORT_NUMERIC_RE.get_or_init(|| {
-        Regex::new(&format!(
-            r"(?:^|[^\d/\-.])(?P<month>\d{{1,2}})[-/](?P<day>\d{{1,2}})\s+{TIME_PATTERN}"
-        ))
-        .expect("short numeric datetime regex")
-    })
-}
-
-fn short_numeric_meridiem_re() -> &'static Regex {
-    SHORT_NUMERIC_MERIDIEM_RE.get_or_init(|| {
-        Regex::new(&format!(
-            r"(?:^|[^\d/\-.])(?P<month>\d{{1,2}})[-/](?P<day>\d{{1,2}})\s*{TIME_WITH_MERIDIEM_PATTERN}"
-        ))
-        .expect("short numeric meridiem datetime regex")
-    })
-}
-
-fn parse_hour_token(token: &str) -> Option<u32> {
-    if let Ok(value) = token.parse::<u32>() {
-        return Some(value);
-    }
-    match token {
-        "零" => Some(0),
-        "一" => Some(1),
-        "二" | "两" => Some(2),
-        "三" => Some(3),
-        "四" => Some(4),
-        "五" => Some(5),
-        "六" => Some(6),
-        "七" => Some(7),
-        "八" => Some(8),
-        "九" => Some(9),
-        "十" => Some(10),
-        "十一" => Some(11),
-        "十二" => Some(12),
-        "十三" => Some(13),
-        "十四" => Some(14),
-        "十五" => Some(15),
-        "十六" => Some(16),
-        "十七" => Some(17),
-        "十八" => Some(18),
-        "十九" => Some(19),
-        "二十" => Some(20),
-        "二十一" => Some(21),
-        "二十二" => Some(22),
-        "二十三" => Some(23),
-        _ => None,
-    }
-}
-
-fn apply_meridiem(hour: u32, meridiem: Option<&str>) -> Option<u32> {
-    let adjusted = match meridiem {
-        Some("下午" | "傍晚" | "晚上" | "晚间" | "晚") if (1..12).contains(&hour) => hour + 12,
-        Some("中午") if (1..=5).contains(&hour) => hour + 12,
-        Some("凌晨") if hour == 12 => 0,
-        _ => hour,
-    };
-    (adjusted <= 23).then_some(adjusted)
-}
-
-fn extract_hour_minute(caps: &Captures<'_>) -> Option<(u32, u32)> {
-    if let (Some(hour_match), Some(min_match)) = (caps.name("hour"), caps.name("minute")) {
-        let raw_hour = hour_match.as_str().parse::<u32>().ok()?;
-        let minute = min_match.as_str().parse::<u32>().ok()?;
-        let meridiem = caps.name("meridiem").map(|m| m.as_str());
-        let hour = apply_meridiem(raw_hour, meridiem)?;
-        return (minute <= 59).then_some((hour, minute));
-    }
-
-    if let Some(cn_hour_match) = caps.name("cn_hour") {
-        let raw_hour = parse_hour_token(cn_hour_match.as_str())?;
-        let meridiem = caps
-            .name("cn_meridiem")
-            .or_else(|| caps.name("meridiem"))
-            .map(|m| m.as_str());
-        let hour = apply_meridiem(raw_hour, meridiem)?;
-        let minute = if caps.name("half").is_some() {
-            30
-        } else if let Some(m) = caps.name("min_fen").or_else(|| caps.name("min_two")) {
-            m.as_str().parse::<u32>().ok()?
-        } else if let Some(q) = caps.name("quarter") {
-            match q.as_str() {
-                "一刻" => 15,
-                "三刻" => 45,
-                _ => return None,
-            }
-        } else {
-            0
-        };
-        return (minute <= 59).then_some((hour, minute));
-    }
-
-    None
-}
-
-fn build_local_datetime(
-    year: i32,
-    month: u32,
-    day: u32,
-    hour: u32,
-    minute: u32,
-) -> Option<DateTime<Local>> {
-    let date = NaiveDate::from_ymd_opt(year, month, day)?;
-    let time = NaiveTime::from_hms_opt(hour, minute, 0)?;
-    let naive = NaiveDateTime::new(date, time);
-    Local
-        .from_local_datetime(&naive)
-        .earliest()
-        .or_else(|| Local.from_local_datetime(&naive).latest())
-}
-
-fn resolve_short_month_day(
-    month: u32,
-    day: u32,
-    hour: u32,
-    minute: u32,
-    now: DateTime<Local>,
-) -> Option<DateTime<Local>> {
-    let mut year = now.year();
-    let candidate = match build_local_datetime(year, month, day, hour, minute) {
-        Some(dt) => dt,
-        None if month == 2 && day == 29 => {
-            year += 1;
-            build_local_datetime(year, month, day, hour, minute)?
-        }
-        None => return None,
-    };
-    if candidate < now - Duration::days(ROLLOVER_PAST_DAYS) {
-        year += 1;
-        return build_local_datetime(year, month, day, hour, minute);
-    }
-    Some(candidate)
-}
-
-fn resolve_relative_cn_captures(
-    caps: &Captures<'_>,
-    base: DateTime<Local>,
-) -> Option<DateTime<Local>> {
-    let day_offset = match caps.name("rel")?.as_str() {
-        "今天" | "今日" => 0,
-        "明天" | "明日" => 1,
-        "后天" => 2,
-        "大后天" => 3,
-        _ => return None,
-    };
-    let (hour, minute) = extract_hour_minute(caps)?;
-    let target_date = base.date_naive() + Duration::days(day_offset);
-    build_local_datetime(
-        target_date.year(),
-        target_date.month(),
-        target_date.day(),
-        hour,
-        minute,
-    )
-}
-
-/// 解析中文周几日期（与 `command/job.rs` 约面提示口径对齐）：
-/// - `本周X` / `这周X`：落在 `base` 所在自然周（周一至周日）的周 X；
-/// - `下周X`：落在 `base` 下一自然周（周一至周日）的周 X；
-/// - 裸 `周X` / `星期X` / `礼拜X`：从 `base` 当天起算最近的周 X（含当天，偏移 0..=6 天）；
-/// - 显式拒绝 `上周X`、`下下周X` 等非本周/下周表达，避免误匹配过去或歧义日期。
-fn resolve_weekday_cn_match(
-    text: &str,
-    base: DateTime<Local>,
-) -> Option<(usize, usize, DateTime<Local>)> {
-    for caps in weekday_cn_re().captures_iter(text) {
-        let full = caps.get(0)?;
-        if let Some(prev_char) = text[..full.start()].chars().next_back() {
-            if matches!(prev_char, '上' | '下' | '本' | '这') {
-                continue;
-            }
-        }
-        let prefix = caps.name("prefix").map(|m| m.as_str());
-        if prefix == Some("上") {
-            continue;
-        }
-        let target_wd: i64 = match caps.name("wd")?.as_str() {
-            "一" => 0,
-            "二" => 1,
-            "三" => 2,
-            "四" => 3,
-            "五" => 4,
-            "六" => 5,
-            "日" | "天" => 6,
-            _ => continue,
-        };
-        let Some((hour, minute)) = extract_hour_minute(&caps) else {
-            continue;
-        };
-        let base_date = base.date_naive();
-        let base_wd = i64::from(base_date.weekday().num_days_from_monday());
-        let day_offset = match prefix {
-            Some("本" | "这") => target_wd - base_wd,
-            Some("下") => 7 + target_wd - base_wd,
-            None => (target_wd - base_wd).rem_euclid(7),
-            _ => continue,
-        };
-        let target_date = base_date + Duration::days(day_offset);
-        if let Some(dt) = build_local_datetime(
-            target_date.year(),
-            target_date.month(),
-            target_date.day(),
-            hour,
-            minute,
-        ) {
-            return Some((full.start(), full.end(), dt));
-        }
-    }
-    None
-}
-
-fn parse_timestamp_local(raw: &str) -> Option<DateTime<Local>> {
-    let text = raw.trim();
-    if text.is_empty() {
-        return None;
-    }
-    if let Ok(dt) = DateTime::parse_from_rfc3339(text) {
-        return Some(dt.with_timezone(&Local));
-    }
-    for fmt in [
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%d %H:%M",
-        "%Y/%m/%d %H:%M:%S",
-        "%Y/%m/%d %H:%M",
-    ] {
-        if let Ok(naive) = NaiveDateTime::parse_from_str(text, fmt) {
-            return Local
-                .from_local_datetime(&naive)
-                .earliest()
-                .or_else(|| Local.from_local_datetime(&naive).latest());
-        }
-    }
-    if let Ok(date) = NaiveDate::parse_from_str(text, "%Y-%m-%d") {
-        let naive = date.and_hms_opt(0, 0, 0)?;
-        return Local
-            .from_local_datetime(&naive)
-            .earliest()
-            .or_else(|| Local.from_local_datetime(&naive).latest());
-    }
-    None
-}
 
 fn job_anchor_datetime(job: &JobDetail) -> Option<DateTime<Local>> {
     parse_timestamp_local(&job.updated_at).or_else(|| parse_timestamp_local(&job.created_at))
@@ -351,27 +33,9 @@ fn job_anchor_datetime(job: &JobDetail) -> Option<DateTime<Local>> {
 /// 若文本整体为可无歧义解析的中文相对日期（`今天`/`明天`/`后天`/`大后天` 或
 /// `本周X`/`这周X`/`下周X`/`周X` + 具体时刻），则按 `now` 固化为标准 `"YYYY-MM-DD HH:MM"`；
 /// 已明确日期或无法解析的自由文本保持原样。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn normalize_relative_interview_time(raw: &str, now: DateTime<Local>) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return raw.to_string();
-    }
-    if let Some(caps) = relative_cn_re().captures(trimmed) {
-        if let Some(full) = caps.get(0) {
-            if full.start() == 0 && full.end() == trimmed.len() {
-                return match resolve_relative_cn_captures(&caps, now) {
-                    Some(dt) => dt.format("%Y-%m-%d %H:%M").to_string(),
-                    None => raw.to_string(),
-                };
-            }
-        }
-    }
-    if let Some((start, end, dt)) = resolve_weekday_cn_match(trimmed, now) {
-        if start == 0 && end == trimmed.len() {
-            return dt.format("%Y-%m-%d %H:%M").to_string();
-        }
-    }
-    raw.to_string()
+    cn_datetime::normalize_relative_interview_time(raw, now)
 }
 
 /// 将面试时间文本解析为本地精确时刻；缺少明确日期或时刻的模糊备注一律返回 `None`。
@@ -383,59 +47,7 @@ pub(crate) fn parse_interview_local_datetime(
     now: DateTime<Local>,
     anchor: Option<DateTime<Local>>,
 ) -> Option<DateTime<Local>> {
-    let text = raw.trim();
-    if text.is_empty() {
-        return None;
-    }
-
-    if let Ok(rfc3339) = DateTime::parse_from_rfc3339(text) {
-        return Some(rfc3339.with_timezone(&Local));
-    }
-
-    if let Some(caps) = full_numeric_re().captures(text) {
-        let year = caps.name("year")?.as_str().parse::<i32>().ok()?;
-        let month = caps.name("month")?.as_str().parse::<u32>().ok()?;
-        let day = caps.name("day")?.as_str().parse::<u32>().ok()?;
-        let (hour, minute) = extract_hour_minute(&caps)?;
-        return build_local_datetime(year, month, day, hour, minute);
-    }
-
-    if let Some(caps) = full_cn_re().captures(text) {
-        let year = caps.name("year")?.as_str().parse::<i32>().ok()?;
-        let month = caps.name("month")?.as_str().parse::<u32>().ok()?;
-        let day = caps.name("day")?.as_str().parse::<u32>().ok()?;
-        let (hour, minute) = extract_hour_minute(&caps)?;
-        return build_local_datetime(year, month, day, hour, minute);
-    }
-
-    let base = anchor.unwrap_or(now);
-
-    if let Some(caps) = relative_cn_re().captures(text) {
-        return resolve_relative_cn_captures(&caps, base);
-    }
-
-    if let Some(caps) = short_cn_re().captures(text) {
-        let month = caps.name("month")?.as_str().parse::<u32>().ok()?;
-        let day = caps.name("day")?.as_str().parse::<u32>().ok()?;
-        let (hour, minute) = extract_hour_minute(&caps)?;
-        return resolve_short_month_day(month, day, hour, minute, base);
-    }
-
-    if let Some(caps) = short_numeric_re()
-        .captures(text)
-        .or_else(|| short_numeric_meridiem_re().captures(text))
-    {
-        let month = caps.name("month")?.as_str().parse::<u32>().ok()?;
-        let day = caps.name("day")?.as_str().parse::<u32>().ok()?;
-        let (hour, minute) = extract_hour_minute(&caps)?;
-        return resolve_short_month_day(month, day, hour, minute, base);
-    }
-
-    if let Some((_, _, dt)) = resolve_weekday_cn_match(text, base) {
-        return Some(dt);
-    }
-
-    None
+    cn_datetime::parse_interview_local_datetime(raw, now, anchor)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1145,6 +757,7 @@ mod tests {
     use super::*;
     use crate::dao::llm_usage_dao::LlmUsageDailyBucket;
     use crate::dao::model::InterviewRound;
+    use crate::utils::cn_datetime::build_local_datetime;
 
     fn local_dt(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> DateTime<Local> {
         build_local_datetime(year, month, day, hour, minute).expect("valid local datetime")

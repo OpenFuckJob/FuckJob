@@ -3,6 +3,7 @@ use crate::dao::job_detail_dao;
 use crate::dao::model::{JobDetail, JobPipelineStage};
 use crate::dao::store::{BatchResult, Identifiable, JsonStore};
 use crate::dao::sync_state_dao::{self, SyncedJobSignal};
+use crate::utils::platform::{normalize_job_platform, normalize_platform, platform_display_name};
 use crate::verify;
 use anyhow::Result;
 use chrono::{Local, NaiveDateTime, TimeZone};
@@ -53,13 +54,8 @@ pub enum CompanyGuardBlock {
     },
 }
 
-fn platform_display(platform: &str) -> &str {
-    match normalize_platform(platform) {
-        "boss" => "BOSS 直聘",
-        "liepin" => "猎聘",
-        "51job" => "前程无忧",
-        other => other,
-    }
+fn platform_display(platform: &str) -> &'static str {
+    platform_display_name(platform)
 }
 
 impl CompanyGuardBlock {
@@ -155,27 +151,6 @@ where
     F: Fn(&CompanyHistoryRecord, &CompanyHistoryRecord) -> bool,
 {
     store().batch_upsert(items, should_update)
-}
-
-fn normalize_platform(raw: &str) -> &'static str {
-    let lower = raw.trim().to_ascii_lowercase();
-    if lower == "51job" || lower == "job51" || lower.starts_with("51job:") {
-        "51job"
-    } else if lower == "liepin" || lower.starts_with("liepin:") {
-        "liepin"
-    } else {
-        "boss"
-    }
-}
-
-fn job_platform(job: &JobDetail) -> &'static str {
-    if job.platform.eq_ignore_ascii_case("51job") || job.id.starts_with("51job:") {
-        "51job"
-    } else if job.platform.eq_ignore_ascii_case("liepin") || job.id.starts_with("liepin:") {
-        "liepin"
-    } else {
-        "boss"
-    }
 }
 
 fn build_record_id(
@@ -541,7 +516,7 @@ pub(crate) fn evaluate_company_guard(
                     .as_ref()
                     .is_none_or(|(prev_ts, _)| rej_ms > *prev_ts)
                 {
-                    latest_rejection = Some((rej_ms, job_platform(job).to_string()));
+                    latest_rejection = Some((rej_ms, normalize_job_platform(job).to_string()));
                 }
             }
         }
@@ -580,7 +555,7 @@ pub(crate) fn evaluate_company_guard(
         }
 
         for job in jobs {
-            let plat = job_platform(job);
+            let plat = normalize_job_platform(job);
             if plat == cur_platform {
                 continue;
             }
@@ -620,7 +595,7 @@ pub(crate) fn evaluate_company_guard(
                     .as_ref()
                     .is_none_or(|(prev_ts, _)| created_ms > *prev_ts)
                 {
-                    latest_greet = Some((created_ms, job_platform(job).to_string()));
+                    latest_greet = Some((created_ms, normalize_job_platform(job).to_string()));
                 }
             }
         }
