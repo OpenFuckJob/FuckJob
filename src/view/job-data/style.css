@@ -435,13 +435,16 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 1px 8px;
+  padding: 2px 8px;
   border-radius: 999px;
   border: 1px solid var(--jd-border);
   background: var(--of-surface-subtle, #f8fafc);
   color: var(--jd-muted);
   font-size: 11px;
   font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
   transition: border-color 0.15s ease, color 0.15s ease;
 }
@@ -688,6 +691,15 @@
   gap: 6px;
 }
 
+.job-card-foot-left {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.job-card-foot-right {
+  flex-shrink: 0;
+}
+
 .job-card-followup-btn {
   position: relative;
   z-index: 1;
@@ -719,25 +731,41 @@
 .job-card-time {
   color: var(--of-text-subtle, #94a3b8);
   font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .job-card-actions {
-  position: relative;
-  z-index: 1;
+  position: absolute;
+  right: 0;
+  top: calc(50% + 4px);
+  transform: translateY(-50%);
+  z-index: 2;
   display: flex;
   gap: 2px;
+  padding-left: 10px;
+  background: linear-gradient(90deg, transparent, var(--of-surface, #ffffff) 26%);
   opacity: 0;
+  pointer-events: none;
   transition: opacity 0.18s ease;
 }
 
 .job-card:hover .job-card-actions,
 .job-card:focus-within .job-card-actions {
   opacity: 1;
+  pointer-events: auto;
 }
 
 @media (hover: none) {
   .job-card-actions {
+    position: static;
+    top: auto;
+    transform: none;
+    padding-left: 0;
+    background: none;
     opacity: 1;
+    pointer-events: auto;
   }
 }
 
@@ -2187,6 +2215,7 @@
 
 .job-card--focused .job-card-actions {
   opacity: 1;
+  pointer-events: auto;
 }
 
 .job-row--focused > td {

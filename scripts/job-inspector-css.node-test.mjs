@@ -28,3 +28,12 @@ test("inspector-tabs scopes flex-collapse rules to direct AntD Tabs children onl
     "descendant combinator on .inspector-tabs .ant-tabs-tabpane-active leaks height:100% into nested tabs",
   );
 });
+
+test("kanban stage pill stays single-line without vertical text wrapping", async () => {
+  const cssPath = path.resolve(process.cwd(), "src/view/job-data/style.css");
+  const css = await readFile(cssPath, "utf8");
+  const stagePillRule = css.match(/\.job-card-stage-pill\s*\{[^}]*\}/);
+  assert.ok(stagePillRule, "expected .job-card-stage-pill rule in style.css");
+  assert.match(stagePillRule[0], /white-space:\s*nowrap\b/);
+  assert.match(stagePillRule[0], /flex-shrink:\s*0\b/);
+});
