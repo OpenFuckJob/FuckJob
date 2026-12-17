@@ -1,26 +1,18 @@
-use std::{collections::HashSet, time::Duration};
+use std::{collections::HashSet, future::Future, pin::Pin, time::Duration};
 
 use anyhow::Context;
 use rust_drission::{utils::sleep_random_ms, Page};
 use serde::Deserialize;
 
 use crate::{
-    agent::{tasks::ReplyDecisionTask, AgentRunner},
-    auto_analysis,
     browser,
-    config::{AnalysisTrigger, AppRuntimeConfig},
-    dao::{
-        auto_reply_log_dao, chat_message_dao, job_detail_dao,
-        model::{AutoReplyAction, JobDetail, ManualReviewReason},
-        profile_snapshot_dao,
-    },
+    config::{AppRuntimeConfig, ReplyResource},
+    dao::{job_detail_dao, model::JobDetail},
     logger,
     rpa::{
         common::ChatMessage,
-        conversation::{
-            self, choose_route, gate, reconcile, ConversationActions, ConversationContext,
-            GateVerdict, ProactiveResumeOutcome, ReplyAction, ReplyLimits, ReplyRoute, ResumeState,
-        },
+        conversation::{ConversationActions, ConversationContext, ResumeState},
+        error::RpaFlowError,
         liepin::{
             handler::{
                 actions::LiepinActions,
@@ -28,11 +20,10 @@ use crate::{
             },
             LIEPIN_USER_HOME_URL,
         },
-        reply_effects::{
-            hold_for_review, incoming_reply_notification_event, record_auto_send,
-            release_if_handled, wait_before_reply,
+        reply_executor::{
+            execute_conversation_reply, ConversationReplyInput, ReplyPlatformAdapter,
         },
-        run_flow::{is_job_task_stop_requested, should_abort_reply_round, PlatformKind},
+        run_flow::{is_job_task_stop_requested, PlatformKind},
     },
 };
 
@@ -186,10 +177,72 @@ pub async fn reply_unread_on_page(
     }
 }
 
-/// 处理单个会话：落库 → 合并历史 → 闸门 → 模型决策 → 执行动作。
+struct LiepinReplyAdapter<'a> {
+    page: &'a Page,
+    contact: &'a UnreadContact,
+}
+
+impl ReplyPlatformAdapter for LiepinReplyAdapter<'_> {
+    fn resolve_job(&self, messages: &[ChatMessage]) -> Option<JobDetail> {
+        resolve_owned_job(self.contact, messages)
+    }
+
+    fn record_job_id<'a>(&'a self, job: Option<&'a JobDetail>) -> &'a str {
+        job.map(|job| job.id.as_str()).unwrap_or_default()
+    }
+
+    fn resume_state(&mut self) -> Result<ResumeState, anyhow::Error> {
+        LiepinActions.resume_state(self.page)
+    }
+
+    fn deliver_requested_resume<'a>(
+        &'a mut self,
+        config: &'a AppRuntimeConfig,
+        context: &'a ConversationContext,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, anyhow::Error>> + 'a>> {
+        Box::pin(async move {
+            crate::rpa::resume_delivery::deliver(
+                self.page,
+                PLATFORM,
+                config.resume_config.liepin_attachment_resume_name.as_deref(),
+                config,
+                context,
+            )
+            .await
+        })
+    }
+
+    fn deliver_proactive_resume<'a>(
+        &'a mut self,
+        config: &'a AppRuntimeConfig,
+        context: &'a ConversationContext,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, anyhow::Error>> + 'a>> {
+        Box::pin(async move {
+            crate::rpa::resume_delivery::deliver_proactive(
+                self.page,
+                PLATFORM,
+                config.resume_config.liepin_attachment_resume_name.as_deref(),
+                config,
+                context,
+            )
+            .await
+        })
+    }
+
+    fn send_template(&mut self, resources: Vec<ReplyResource>) -> Result<bool, anyhow::Error> {
+        send_resources(self.page, resources)?;
+        Ok(true)
+    }
+
+    fn send_text(&mut self, text: &str) -> Result<bool, anyhow::Error> {
+        LiepinActions.send_text(self.page, text)
+    }
+}
+
+/// 处理单个会话：交由跨平台 [`execute_conversation_reply`] 统一执行决策、风控体检与发送。
 ///
-/// 模型调用和消息发送这两处失败只记日志、不往外抛：一次生成超时或一个聊天窗卡住，
-/// 不该让整轮未读处理中断，剩下的会话仍然值得处理。
+/// 只有接口取数才带稳定的 mid（雪花 id）；DOM 兜底的 mid 是列表下标，
+/// 落库会和真实消息串主键、合并历史也会按下标错误去重，因此 `persist_messages` 仅对接口路径为 true。
 async fn handle_conversation(
     page: &Page,
     config: &AppRuntimeConfig,
@@ -198,411 +251,16 @@ async fn handle_conversation(
     message_source: Source,
 ) -> Result<(), anyhow::Error> {
     let name = truncate_str(&contact.display_name(), 20).to_string();
-
-    // 只有接口取数才带稳定的 mid（雪花 id）；DOM 兜底的 mid 是列表下标，
-    // 落库会和真实消息串主键、合并历史也会按下标错误去重，
-    // 所以那一路只当本轮上下文用，不入库
-    let from_api = message_source == Source::Api;
-
-    // 历史必须在写入之前读，否则读回来的就是刚写进去的这一页
-    let history = if from_api {
-        chat_message_dao::find_by_conversation(PLATFORM, &contact.imid).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let history_mids: HashSet<i64> = history.iter().map(|message| message.mid).collect();
-    let newest_received = fresh_messages
-        .iter()
-        .filter(|message| message.received && (!from_api || !history_mids.contains(&message.mid)))
-        .max_by_key(|message| (message.time, message.mid))
-        .map(|message| (message.text.clone(), message.time));
-    let messages = conversation::merge_messages(history, fresh_messages.to_vec());
-
-    let owned_job = resolve_owned_job(contact, &messages);
-    if let Some(job) = owned_job.as_ref() {
-        crate::dao::sync_state_dao::clear_unread_for_job(&job.id);
-    }
-    if let Some((reply_text, reply_time)) = newest_received {
-        if crate::command::job::is_explicit_rejection(&reply_text) {
-            if let Some(job) = owned_job.as_ref() {
-                let ts = if reply_time > 0 {
-                    reply_time
-                } else {
-                    chrono::Utc::now().timestamp_millis()
-                };
-                let _ = crate::dao::company_history_dao::mark_rejected(
-                    &job.id,
-                    &job.company_name,
-                    PLATFORM,
-                    &job.title,
-                    ts,
-                );
-            }
-        }
-        let title = match owned_job.as_ref() {
-            Some(job) => format!("猎聘 · {}（{}）", job.title, job.company_name),
-            None => format!("猎聘 · {name}"),
-        };
-        let event = incoming_reply_notification_event(&reply_text);
-        crate::notification::notify_current(event, title, reply_text);
-    }
-    if from_api {
-        let key = chat_message_dao::ConversationKey {
-            platform: PLATFORM,
-            conversation_id: &contact.imid,
-            // 映射不到岗位也要存：会话本身就是主键，岗位归属之后某轮识别出来再回填
-            job_id: owned_job.as_ref().map(|job| job.id.as_str()).unwrap_or(""),
-        };
-        if let Err(error) = chat_message_dao::upsert_incremental(key, fresh_messages) {
-            logger::warning(format!("猎聘聊天记录保存失败: {}", error))?;
-        }
-    }
-
-    let (conversation_config, source) =
-        profile_snapshot_dao::resolve_for_job(config, owned_job.as_ref())
-            .map_err(anyhow::Error::msg)?;
-    match source {
-        profile_snapshot_dao::ResolutionSource::Snapshot => {}
-        profile_snapshot_dao::ResolutionSource::CurrentProfile => {
-            logger::warning("猎聘会话的方案快照缺失，按当前同名方案回复")?;
-        }
-        profile_snapshot_dao::ResolutionSource::DefaultProfile => {
-            logger::warning(format!(
-                "猎聘会话「{}」无法可靠映射到历史岗位，按默认方案回复",
-                name
-            ))?;
-        }
-    }
-
-    // 登记要在自动回复的开关判断之前：对方回没回和这轮要不要自动回复是两件事，
-    // 只开分析、不开自动回复也应该拿得到分析报告
-    if let Some(job) = owned_job.as_ref() {
-        if messages.iter().any(|message| message.received) {
-            auto_analysis::schedule(job, AnalysisTrigger::ReplyReceived, &conversation_config);
-        }
-    }
-
-    if !conversation_config.replay_config.auto_reply_enabled() {
-        logger::info("猎聘会话所属求职方案的 LLM 回复与回复模板都未启用，跳过")?;
-        return Ok(());
-    }
-
-    let limits = ReplyLimits::from_config(&conversation_config.replay_config);
-    let actions = LiepinActions;
-
-    // 用户在平台里自己回过之后，待办就该消掉，不必等他回应用里手工点一次
-    release_if_handled(PLATFORM, &contact.imid, &messages);
-
-    let resume_state = actions.resume_state(page)?;
-
-    // 查不到流水按 0 算：节流数据缺失不该让整个会话卡死，
-    // 最坏后果是多回一条，比该回的不回轻得多
-    let auto_replies_in_window = auto_reply_log_dao::count_replies_within(
-        PLATFORM,
-        &contact.imid,
-        limits.auto_reply_window_hours,
-    )
-    .unwrap_or(0);
-
-    let mut context = ConversationContext {
+    let mut adapter = LiepinReplyAdapter { page, contact };
+    let input = ConversationReplyInput {
         platform: PlatformKind::Liepin,
-        conversation_id: contact.imid.clone(),
-        job: owned_job,
-        messages,
-        resume_state,
-        auto_replies_in_window,
+        conversation_id: &contact.imid,
+        display_label: &name,
+        fresh_messages: fresh_messages.to_vec(),
+        persist_messages: message_source == Source::Api,
     };
-
-    match gate(&context, &limits) {
-        GateVerdict::Skip(reason) => {
-            logger::info(format!("猎聘会话「{}」跳过：{}", name, reason))?;
-            return Ok(());
-        }
-        // 转人工就是不自动处理，连简历请求都留给用户自己拿主意 ——
-        // 触发转人工的正是证件、账户这类不该由机器代答的话题
-        GateVerdict::Escalate { reason, kind } => {
-            logger::warning(format!("猎聘会话「{}」转人工：{}", name, reason))?;
-            hold_for_review(
-                PLATFORM,
-                &contact.imid,
-                conversation::review_draft(context.job.as_ref(), &context.messages),
-                kind,
-                reason,
-            );
-            return Ok(());
-        }
-        GateVerdict::Proceed => {}
-    }
-
-    let mut resume_delivered = false;
-    if crate::rpa::resume_delivery::explicit_request(&context) {
-        if limits.dry_run {
-            logger::info("演练模式：识别到简历请求，正式运行时会选择附件并核对投递结果")?;
-        } else if limits.allow_auto_send_resume {
-            resume_delivered = crate::rpa::resume_delivery::deliver(
-                page, PLATFORM, conversation_config.resume_config.liepin_attachment_resume_name.as_deref(),
-                &conversation_config, &context,
-            ).await?;
-            if !resume_delivered { return Ok(()); }
-            mark_resume_sent(context.job.as_ref());
-            record_auto_send(PLATFORM, &contact.imid, job_id_of(&context), AutoReplyAction::Resume, 0);
-            context.resume_state = ResumeState::Unavailable;
-            context.messages.push(crate::rpa::common::ChatMessage {
-                mid: 0, received: false, time: 0, from_name: String::new(),
-                text: "系统执行结果：附件简历已发送，已由本次新增简历卡片确认。".into(),
-            });
-        }
-    }
-
-    match choose_route(&conversation_config.replay_config, &context) {
-        // 确定性模板优先于模型：用户显式写了正则和话术，就说明这类消息他要的是
-        // 稳定可预期的答复，不该每次再花额度让模型重新发挥一遍
-        ReplyRoute::Template(hit) => {
-            let rule = hit.display_name();
-            let count = hit.resources.len();
-            if !resume_delivered && hit.resources.iter().any(|resource|
-                crate::rpa::resume_delivery::claims_delivery(&resource.content)) {
-                hold_for_review(PLATFORM, &contact.imid, conversation::review_draft(context.job.as_ref(), &context.messages),
-                    ManualReviewReason::ResumeDelivery, "模板包含简历已发送，但本次投递尚未确认".into());
-                return Ok(());
-            }
-
-            if limits.dry_run {
-                logger::info(format!(
-                    "猎聘演练模式：命中回复规则「{}」，本应发送 {} 条资源",
-                    rule, count
-                ))?;
-                return Ok(());
-            }
-
-            if !wait_before_reply(&config.reply_polling_config, &context).await {
-                logger::info("猎聘等待发送时机时任务已停止，本条模板回复未发送")?;
-                return Ok(());
-            }
-
-            // 固定话术不过发送前体检：那是给模型生成内容做的体检，
-            // 拿它去截断或否决用户的原话，只会让"固定回复"变得不固定
-            if let Err(error) = send_resources(page, hit.resources) {
-                if should_abort_reply_round(&error) {
-                    return Err(error);
-                }
-                logger::warning(format!("猎聘模板回复发送失败，跳过该会话：{}", error))?;
-                return Ok(());
-            }
-            logger::info(format!(
-                "猎聘命中回复规则「{}」，已发送 {} 条资源",
-                rule, count
-            ))?;
-            record_auto_send(
-                PLATFORM,
-                &contact.imid,
-                job_id_of(&context),
-                AutoReplyAction::Template,
-                0,
-            );
-            return Ok(());
-        }
-        ReplyRoute::Skip(reason) => {
-            logger::info(format!("猎聘会话「{}」跳过：{}", name, reason))?;
-            return Ok(());
-        }
-        ReplyRoute::Decide => {}
-    }
-
-    let decision = match AgentRunner::new(&conversation_config)
-        .with_cancel(is_job_task_stop_requested)
-        .run(&ReplyDecisionTask::new(&conversation_config, &context))
-        .await
-    {
-        Ok(outcome) => outcome.output,
-        Err(error) => {
-            logger::warning(format!("猎聘回复决策失败，本轮不回复：{}", error))?;
-            return Ok(());
-        }
-    };
-
-    let action = reconcile(&decision, context.resume_state, &limits);
-    let label = action_label(action);
-    if !action.needs_text() {
-        // 决策理由不含求职者隐私，打出来用户才知道机器为什么按兵不动
-        let message = format!("猎聘会话「{}」{}：{}", name, label, decision.reason);
-        if action == ReplyAction::Escalate {
-            logger::warning(message)?;
-            hold_for_review(
-                PLATFORM,
-                &contact.imid,
-                conversation::review_draft(context.job.as_ref(), &context.messages),
-                ManualReviewReason::RiskKeyword,
-                decision.reason,
-            );
-        } else {
-            logger::info(message)?;
-        }
-        return Ok(());
-    }
-
-    let text = match conversation::vet_reply(&decision.reply, limits.max_reply_chars) {
-        Ok(text) => text,
-        Err(reason) => {
-            logger::warning(format!("猎聘回复正文未通过体检，不发送：{}", reason))?;
-            // 模型确实生成了内容，只是不能发。会话已经被点成已读，
-            // 不挂起的话这条消息就彻底没人管了
-            hold_for_review(
-                PLATFORM,
-                &contact.imid,
-                conversation::review_draft(context.job.as_ref(), &context.messages),
-                ManualReviewReason::VetRejected,
-                format!("生成的回复未通过发送前体检：{reason}"),
-            );
-            return Ok(());
-        }
-    };
-
-    let claims_delivery = crate::rpa::resume_delivery::claims_delivery(&text);
-
-    if limits.dry_run {
-        if action == ReplyAction::ReplyAndSendResume && !resume_delivered {
-            logger::info(format!(
-                "猎聘演练模式：将主动投递附件简历并发送 {} 字回复，理由：{}",
-                text.chars().count(),
-                decision.reason
-            ))?;
-        } else if !resume_delivered && claims_delivery {
-            logger::info("猎聘演练模式：回复包含简历已发送表述但本次未投递简历，正式运行时将转人工处理")?;
-        } else {
-            logger::info(format!(
-                "猎聘演练模式：本应{}（正文 {} 字），理由：{}",
-                label,
-                text.chars().count(),
-                decision.reason
-            ))?;
-        }
-        return Ok(());
-    }
-
-    if !wait_before_reply(&config.reply_polling_config, &context).await {
-        logger::info("猎聘等待发送时机时任务已停止，本条回复未发送")?;
-        return Ok(());
-    }
-
-    // 先提交并确认简历，之后才可发送“简历已发送”这类正文；投递未确认时
-    // 不发文字，以免把“尝试投递”误报成“已发送”。
-    match conversation::execute_proactive_resume_step(
-        action,
-        resume_delivered,
-        claims_delivery,
-        || {
-            crate::rpa::resume_delivery::deliver_proactive(
-                page,
-                PLATFORM,
-                conversation_config
-                    .resume_config
-                    .liepin_attachment_resume_name
-                    .as_deref(),
-                &conversation_config,
-                &context,
-            )
-        },
-    )
-    .await?
-    {
-        ProactiveResumeOutcome::Proceed {
-            resume_delivered_now,
-        } => {
-            if resume_delivered_now {
-                mark_resume_sent(context.job.as_ref());
-                record_auto_send(
-                    PLATFORM,
-                    &contact.imid,
-                    job_id_of(&context),
-                    AutoReplyAction::Resume,
-                    0,
-                );
-                context.resume_state = ResumeState::Unavailable;
-            }
-        }
-        ProactiveResumeOutcome::HoldForReview {
-            reason,
-            already_held,
-        } => {
-            logger::warning(&reason)?;
-            let has_pending_resume_review = already_held
-                && crate::dao::manual_review_dao::get(PLATFORM, &contact.imid)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|held| held.reason == ManualReviewReason::ResumeDelivery);
-            if !has_pending_resume_review {
-                hold_for_review(
-                    PLATFORM,
-                    &contact.imid,
-                    conversation::review_draft(context.job.as_ref(), &context.messages),
-                    ManualReviewReason::ResumeDelivery,
-                    reason,
-                );
-            }
-            return Ok(());
-        }
-    }
-
-    // 正文含求职者隐私，日志只留字数和理由
-    match actions.send_text(page, &text) {
-        Ok(true) => {
-            logger::info(format!(
-                "猎聘回复已发送（正文 {} 字），理由：{}",
-                text.chars().count(),
-                decision.reason
-            ))?;
-            record_auto_send(
-                PLATFORM,
-                &contact.imid,
-                job_id_of(&context),
-                AutoReplyAction::Reply,
-                text.chars().count(),
-            );
-        }
-        Ok(false) => logger::warning("猎聘回复正文为空，未发送")?,
-        Err(error) => {
-            if should_abort_reply_round(&error) {
-                return Err(error);
-            }
-            logger::warning(format!("猎聘回复发送失败，跳过该会话：{}", error))?;
-            return Ok(());
-        }
-    }
-
+    execute_conversation_reply(config, input, &mut adapter).await?;
     Ok(())
-}
-
-fn mark_resume_sent(job: Option<&JobDetail>) {
-    if let Some(job) = job {
-        let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-        let mut sent = job.clone();
-        sent.is_send_resume = true;
-        sent.resume_sent_at = Some(now.clone());
-        sent.updated_at = now;
-        if let Err(error) = job_detail_dao::update(&sent.id.clone(), sent) {
-            let _ = logger::warning(format!("更新猎聘简历投递状态失败: {error}"));
-        }
-    }
-}
-
-/// 会话的岗位归属。猎聘经常映射不到岗位，流水里留空即可——
-/// 节流和消项都按会话标识走，不依赖岗位
-fn job_id_of(context: &ConversationContext) -> &str {
-    context
-        .job
-        .as_ref()
-        .map(|job| job.id.as_str())
-        .unwrap_or_default()
-}
-
-fn action_label(action: ReplyAction) -> &'static str {
-    match action {
-        ReplyAction::Reply => "回复",
-        ReplyAction::ReplyAndSendResume => "回复并投递简历",
-        ReplyAction::Skip => "不回复",
-        ReplyAction::Escalate => "转人工",
-    }
 }
 
 /// 猎聘当前接口没有直接给出岗位 ID。只有公司唯一命中，或岗位标题也能从消息中
@@ -642,8 +300,17 @@ fn select_owned_job(candidates: Vec<JobDetail>, messages: &[ChatMessage]) -> Opt
 /// 返回的基准也只能取自真正打开抽屉的那一次点击。
 fn open_chat_drawer(page: &Page) -> Result<f64, anyhow::Error> {
     for attempt in 1..=OPEN_DRAWER_RETRIES {
-        page.wait(CHAT_ENTRY, Duration::from_secs(15))
-            .context("没找到猎聘沟通入口，请确认已登录候选人端")?;
+        if let Err(err) = page.wait(CHAT_ENTRY, Duration::from_secs(15)) {
+            let err = anyhow::Error::from(err);
+            if browser::is_browser_disconnected_error(&err) {
+                return Err(err.context(RpaFlowError::BrowserDisconnected(
+                    "猎聘浏览器连接已断开".to_string(),
+                )));
+            }
+            return Err(err.context(RpaFlowError::AuthExpired(
+                "没找到猎聘沟通入口，请确认已登录候选人端".to_string(),
+            )));
+        }
         sleep_random_ms(1200, 1800);
 
         let since = install_request_recorder(page)?;
@@ -1140,7 +807,13 @@ fn truncate_str(s: &str, max_len: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{ReplayResourceType, ReplyResource, ReplyTemplate};
+    use crate::{
+        config::{ReplayResourceType, ReplyResource, ReplyTemplate},
+        rpa::{
+            conversation::{self, choose_route, ReplyRoute},
+            run_flow::{classify_reply_error, is_auth_expired_error, should_abort_reply_round, ReplyErrorDisposition},
+        },
+    };
 
     fn job(id: &str, title: &str) -> JobDetail {
         JobDetail {
@@ -1523,38 +1196,34 @@ mod tests {
 
     #[test]
     fn liepin_reply_round_propagates_blocked_modal_cap_auth_and_disconnect_errors() {
-        assert!(should_abort_reply_round(&anyhow::anyhow!(
-            "猎聘安全验证弹窗拦截（请完成滑块验证），已保留页面；请完成验证或重新登录后手动恢复任务"
-        )));
+        let risk_err = RpaFlowError::risk_verification(
+            "猎聘安全验证弹窗拦截（请完成滑块验证），已保留页面；请完成验证或重新登录后手动恢复任务",
+        );
+        assert!(should_abort_reply_round(&risk_err));
+        assert!(!is_auth_expired_error(&risk_err));
+        assert_eq!(
+            classify_reply_error(&risk_err),
+            ReplyErrorDisposition::AbortFatalRisk
+        );
         assert!(should_abort_reply_round(&anyhow::anyhow!(
             "消息发送失败：blocked-modal:安全验证"
         )));
-        assert!(should_abort_reply_round(&anyhow::anyhow!(
-            "[PLATFORM_DAILY_CAP] 猎聘今日沟通已达上限，已冻结今日投递"
+        assert!(should_abort_reply_round(&RpaFlowError::platform_daily_cap(
+            "猎聘今日沟通已达上限，已冻结今日投递"
         )));
-        assert!(should_abort_reply_round(&anyhow::anyhow!(
-            "猎聘登录态已失效，发送消息被登录弹窗拦截（扫码登录），已保留页面等待重新登录"
-        )));
+        let auth_err = RpaFlowError::auth_expired(
+            "猎聘登录态已失效，发送消息被登录弹窗拦截（扫码登录），已保留页面等待重新登录",
+        );
+        assert!(should_abort_reply_round(&auth_err));
+        assert_eq!(
+            classify_reply_error(&auth_err),
+            ReplyErrorDisposition::PauseForAuth
+        );
         assert!(should_abort_reply_round(&anyhow::anyhow!(
             "Trying to work with closed connection"
         )));
         assert!(!should_abort_reply_round(&anyhow::anyhow!(
             "消息发送失败：input-not-ready"
         )));
-    }
-
-    #[test]
-    fn liepin_template_reply_waits_before_sending() {
-        let source = include_str!("reply_unread.rs");
-        let start = source.find("ReplyRoute::Template(hit) =>").unwrap();
-        let end = source[start..].find("ReplyRoute::Skip(reason) =>").unwrap() + start;
-        let branch = &source[start..end];
-
-        let dry_run = branch.find("if limits.dry_run").unwrap();
-        let wait_call = branch.find("wait_before_reply(").unwrap();
-        let send_call = branch.find("send_resources(page, hit.resources)").unwrap();
-
-        assert!(dry_run < wait_call);
-        assert!(wait_call < send_call);
     }
 }

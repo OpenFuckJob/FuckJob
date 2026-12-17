@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     boss,
     common::LoginPreflightVerdict,
+    error::{downcast_rpa_flow_error, FlowErrorInput, RpaFlowError},
     humanize, job51, liepin, polling,
     schedule::{self, PeriodicPlan, PeriodicState, RoundBudget},
 };
@@ -697,13 +698,23 @@ enum SingleRoundErrorAction {
     Other,
 }
 
-fn classify_single_round_error(error_text: &str) -> SingleRoundErrorAction {
-    if is_platform_daily_cap_error(error_text) {
+fn classify_single_round_error<E: FlowErrorInput + ?Sized>(error: &E) -> SingleRoundErrorAction {
+    if let Some(flow_err) = error.rpa_flow_error() {
+        return match flow_err {
+            RpaFlowError::PlatformDailyCap(_) => SingleRoundErrorAction::PlatformDailyCap,
+            RpaFlowError::AuthExpired(_) => SingleRoundErrorAction::AuthExpired,
+            RpaFlowError::SoftRiskCooldown(_) => SingleRoundErrorAction::SoftRiskCooldown,
+            RpaFlowError::RiskVerification(_) | RpaFlowError::BrowserDisconnected(_) => {
+                SingleRoundErrorAction::Other
+            }
+        };
+    }
+    if is_platform_daily_cap_error(error) {
         SingleRoundErrorAction::PlatformDailyCap
-    } else if is_auth_expired_error(error_text) {
-        SingleRoundErrorAction::AuthExpired
-    } else if is_soft_risk_cooldown_error(error_text) {
+    } else if is_soft_risk_cooldown_error(error) {
         SingleRoundErrorAction::SoftRiskCooldown
+    } else if is_auth_expired_error(error) {
+        SingleRoundErrorAction::AuthExpired
     } else {
         SingleRoundErrorAction::Other
     }
@@ -777,7 +788,7 @@ where
             Ok(()) => return Ok(()),
             Err(error) => {
                 let error_text = format!("{error:#}");
-                match classify_single_round_error(&error_text) {
+                match classify_single_round_error(&error) {
                     SingleRoundErrorAction::PlatformDailyCap => {
                         let today = Local::now().format("%Y-%m-%d").to_string();
                         let _ = crate::dao::sync_state_dao::mark_daily_cap_hit(platform_str, &today);
@@ -870,9 +881,9 @@ fn evaluate_login_preflight(
     let label = platform_display_name(platform);
     match verdict {
         LoginPreflightVerdict::LoggedIn => Ok(()),
-        LoginPreflightVerdict::LoggedOut(reason) => Err(anyhow::anyhow!(
+        LoginPreflightVerdict::LoggedOut(reason) => Err(RpaFlowError::auth_expired(format!(
             "{label} 登录态已失效，已跳过本轮搜索与筛选（{reason}），请重新登录后恢复任务"
-        )),
+        ))),
         LoginPreflightVerdict::Unknown(reason) => {
             let _ = logger::warning(format!(
                 "{label} 登录预检未获得明确结论（{reason}），继续进入岗位扫描"
@@ -938,8 +949,13 @@ pub const PLATFORM_DAILY_CAP_PREFIX: &str = "[PLATFORM_DAILY_CAP]";
 
 const SOFT_RISK_COOLDOWN_SECS: i64 = 2 * 60 * 60;
 
-/// 判断错误文本是否表示平台侧每日沟通/投递上限已满（应冻结投递至次日首个时段，而非终止长驻任务）。
-pub(crate) fn is_platform_daily_cap_error(error_text: &str) -> bool {
+/// 判断错误是否表示平台侧每日沟通/投递上限已满（应冻结投递至次日首个时段，而非终止长驻任务）。
+/// 优先识别强类型 [`RpaFlowError`]，对未包装字符串保留兼容兜底。
+pub(crate) fn is_platform_daily_cap_error<E: FlowErrorInput + ?Sized>(error: &E) -> bool {
+    if let Some(flow_err) = error.rpa_flow_error() {
+        return matches!(flow_err, RpaFlowError::PlatformDailyCap(_));
+    }
+    let error_text = error.error_message();
     let lower = error_text.to_ascii_lowercase();
     const KEYWORDS: &[&str] = &[
         "[platform_daily_cap]",
@@ -954,8 +970,7 @@ pub(crate) fn is_platform_daily_cap_error(error_text: &str) -> bool {
     KEYWORDS.iter().any(|keyword| lower.contains(keyword))
 }
 
-/// 判断错误文本是否属于登录态失效（应暂停任务等待用户重新登录后手动恢复）。
-pub(crate) fn is_auth_expired_error(error_text: &str) -> bool {
+fn is_auth_expired_error_text(error_text: &str) -> bool {
     let lower = error_text.to_ascii_lowercase();
     // 沟通页冷加载超时文案带有“页面可能未登录或未加载完成”诊断提示，不是确凿的登录失效信号
     const LOAD_TIMEOUT_EXCLUSIONS: &[&str] = &[
@@ -964,6 +979,26 @@ pub(crate) fn is_auth_expired_error(error_text: &str) -> bool {
         "等待会话分类标签超时",
     ];
     if LOAD_TIMEOUT_EXCLUSIONS
+        .iter()
+        .any(|pattern| lower.contains(pattern))
+    {
+        return false;
+    }
+    // 安全验证 / 风控提示文案有时会附带“请完成验证或重新登录”之类人工指引，
+    // 绝不能因命中“重新登录”而被误路由为登录失效。
+    const RISK_VERIFICATION_EXCLUSIONS: &[&str] = &[
+        "安全验证",
+        "滑块",
+        "滑动验证",
+        "人机验证",
+        "访问验证",
+        "网页验证",
+        "blocked-modal",
+        "风控",
+        "captcha",
+        "code=37",
+    ];
+    if RISK_VERIFICATION_EXCLUSIONS
         .iter()
         .any(|pattern| lower.contains(pattern))
     {
@@ -987,17 +1022,46 @@ pub(crate) fn is_auth_expired_error(error_text: &str) -> bool {
     KEYWORDS.iter().any(|keyword| lower.contains(keyword))
 }
 
-fn is_soft_risk_cooldown_error(error_text: &str) -> bool {
-    error_text.to_ascii_lowercase().contains("code=37")
+/// 判断错误是否属于登录态失效（应暂停任务等待用户重新登录后手动恢复）。
+/// 优先识别强类型 [`RpaFlowError`]，对未包装字符串保留兼容兜底。
+pub(crate) fn is_auth_expired_error<E: FlowErrorInput + ?Sized>(error: &E) -> bool {
+    if let Some(flow_err) = error.rpa_flow_error() {
+        return matches!(flow_err, RpaFlowError::AuthExpired(_));
+    }
+    is_auth_expired_error_text(&error.error_message())
+}
+
+fn is_soft_risk_cooldown_error<E: FlowErrorInput + ?Sized>(error: &E) -> bool {
+    if let Some(flow_err) = error.rpa_flow_error() {
+        return matches!(flow_err, RpaFlowError::SoftRiskCooldown(_));
+    }
+    error.error_message().to_ascii_lowercase().contains("code=37")
+}
+
+fn is_browser_disconnected_flow_error(error: &anyhow::Error) -> bool {
+    matches!(
+        downcast_rpa_flow_error(error),
+        Some(RpaFlowError::BrowserDisconnected(_))
+    ) || crate::browser::is_browser_disconnected_error(error)
 }
 
 fn local_datetime_from_millis(ts_ms: i64) -> Option<DateTime<Local>> {
     chrono::DateTime::from_timestamp_millis(ts_ms).map(|dt| dt.with_timezone(&Local))
 }
 
-/// 判断错误文本是否属于需要立即告警（并在周期投递中立即熔断）的风控、安全验证或登录失效异常。
-pub(crate) fn is_fatal_risk_or_auth_error(error_text: &str) -> bool {
-    if is_auth_expired_error(error_text) {
+/// 判断错误是否属于需要立即告警（并在周期投递中立即熔断）的风控、安全验证或登录失效异常。
+/// 优先识别强类型 [`RpaFlowError`]，对未包装字符串保留兼容兜底。
+pub(crate) fn is_fatal_risk_or_auth_error<E: FlowErrorInput + ?Sized>(error: &E) -> bool {
+    if let Some(flow_err) = error.rpa_flow_error() {
+        return matches!(
+            flow_err,
+            RpaFlowError::AuthExpired(_)
+                | RpaFlowError::RiskVerification(_)
+                | RpaFlowError::SoftRiskCooldown(_)
+        );
+    }
+    let error_text = error.error_message();
+    if is_auth_expired_error_text(&error_text) {
         return true;
     }
     let lower = error_text.to_ascii_lowercase();
@@ -1022,14 +1086,16 @@ pub(crate) fn is_fatal_risk_or_auth_error(error_text: &str) -> bool {
 /// 判断回复未读链路中单个会话或发送步骤抛出的错误是否必须立即中断整轮并向上透传
 /// （浏览器断连、登录态失效、风控/安全验证拦截或平台每日上限）。
 pub(crate) fn should_abort_reply_round(error: &anyhow::Error) -> bool {
+    if downcast_rpa_flow_error(error).is_some() {
+        return true;
+    }
     if crate::browser::is_browser_disconnected_error(error) {
         return true;
     }
-    let error_text = format!("{error:#}");
-    is_platform_daily_cap_error(&error_text)
-        || is_auth_expired_error(&error_text)
-        || is_soft_risk_cooldown_error(&error_text)
-        || is_fatal_risk_or_auth_error(&error_text)
+    is_platform_daily_cap_error(error)
+        || is_auth_expired_error(error)
+        || is_soft_risk_cooldown_error(error)
+        || is_fatal_risk_or_auth_error(error)
 }
 
 const MAX_CONSECUTIVE_REPLY_FAILURES: u32 = 5;
@@ -1052,7 +1118,7 @@ impl IdlePolicy {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReplyErrorDisposition {
+pub(crate) enum ReplyErrorDisposition {
     /// 登录态失效：暂停任务等待人工重新登录（无任务上下文时中止）。
     PauseForAuth,
     /// 软风控限流（如 BOSS code=37）：记录冷却期并静默休眠，零请求。
@@ -1065,14 +1131,23 @@ enum ReplyErrorDisposition {
     RetryWithBackoff,
 }
 
-fn classify_reply_error(error_text: &str) -> ReplyErrorDisposition {
-    if is_platform_daily_cap_error(error_text) {
+pub(crate) fn classify_reply_error<E: FlowErrorInput + ?Sized>(error: &E) -> ReplyErrorDisposition {
+    if let Some(flow_err) = error.rpa_flow_error() {
+        return match flow_err {
+            RpaFlowError::PlatformDailyCap(_) => ReplyErrorDisposition::PlatformDailyCap,
+            RpaFlowError::AuthExpired(_) => ReplyErrorDisposition::PauseForAuth,
+            RpaFlowError::SoftRiskCooldown(_) => ReplyErrorDisposition::SoftRiskCooldown,
+            RpaFlowError::RiskVerification(_) => ReplyErrorDisposition::AbortFatalRisk,
+            RpaFlowError::BrowserDisconnected(_) => ReplyErrorDisposition::RetryWithBackoff,
+        };
+    }
+    if is_platform_daily_cap_error(error) {
         ReplyErrorDisposition::PlatformDailyCap
-    } else if is_auth_expired_error(error_text) {
-        ReplyErrorDisposition::PauseForAuth
-    } else if is_soft_risk_cooldown_error(error_text) {
+    } else if is_soft_risk_cooldown_error(error) {
         ReplyErrorDisposition::SoftRiskCooldown
-    } else if is_fatal_risk_or_auth_error(error_text) {
+    } else if is_auth_expired_error(error) {
+        ReplyErrorDisposition::PauseForAuth
+    } else if is_fatal_risk_or_auth_error(error) {
         ReplyErrorDisposition::AbortFatalRisk
     } else {
         ReplyErrorDisposition::RetryWithBackoff
@@ -1167,7 +1242,7 @@ async fn polling_reply(
                 }
                 Err(error) => {
                     let error_text = format!("{error:#}");
-                    match classify_reply_error(&error_text) {
+                    match classify_reply_error(&error) {
                         ReplyErrorDisposition::PauseForAuth => {
                             logger::warning(format!(
                                 "检测到登录态失效，轮询回复已暂停等待重新登录：{error_text}"
@@ -1639,7 +1714,7 @@ async fn periodic_job_hunting(
                 let delivery_result = match target.deliver(&round_config, budget).await {
                     Ok(()) => Ok(()),
                     Err(first_error)
-                        if crate::browser::is_browser_disconnected_error(&first_error)
+                        if is_browser_disconnected_flow_error(&first_error)
                             && !is_job_task_stop_requested() =>
                     {
                         logger::warning(format!(
@@ -1680,7 +1755,7 @@ async fn periodic_job_hunting(
                     }
                     Err(error) => {
                         let error_text = format!("{error:#}");
-                        if is_platform_daily_cap_error(&error_text) {
+                        if is_platform_daily_cap_error(&error) {
                             let today = Local::now().format("%Y-%m-%d").to_string();
                             let _ = crate::dao::sync_state_dao::mark_daily_cap_hit(
                                 platform_str,
@@ -1721,7 +1796,7 @@ async fn periodic_job_hunting(
                             }
                             continue;
                         }
-                        if is_auth_expired_error(&error_text) {
+                        if is_auth_expired_error(&error) {
                             logger::warning(format!(
                                 "检测到登录态失效，周期投递已暂停等待人工重新登录：{error_text}"
                             ))?;
@@ -1749,7 +1824,7 @@ async fn periodic_job_hunting(
                             }
                             return Err(error.context("检测到登录态失效，周期投递已中止"));
                         }
-                        if is_soft_risk_cooldown_error(&error_text) {
+                        if is_soft_risk_cooldown_error(&error) {
                             let mut cooldown_until =
                                 Local::now() + chrono::Duration::seconds(SOFT_RISK_COOLDOWN_SECS);
                             if let Some(deadline) = plan.run_until {
@@ -1795,7 +1870,7 @@ async fn periodic_job_hunting(
                             }
                             continue;
                         }
-                        if is_fatal_risk_or_auth_error(&error_text) {
+                        if is_fatal_risk_or_auth_error(&error) {
                             logger::error(format!(
                                 "检测到风控/安全验证或登录失效，周期投递已立即中止：{error_text}"
                             ))?;
@@ -1914,7 +1989,7 @@ async fn idle_until(
     // 每轮都在周期预算之上再加一笔，投递间隔就名不副实了
     if let Err(error) = target.sync_chat_history().await {
         let error_text = format!("{error:#}");
-        match classify_reply_error(&error_text) {
+        match classify_reply_error(&error) {
             ReplyErrorDisposition::PauseForAuth => {
                 logger::warning(format!(
                     "周期间歇同步检测到登录态失效，任务已暂停等待重新登录：{error_text}"
@@ -2010,7 +2085,7 @@ async fn idle_until(
                 }
                 Err(error) => {
                     let error_text = format!("{error:#}");
-                    match classify_reply_error(&error_text) {
+                    match classify_reply_error(&error) {
                         ReplyErrorDisposition::PauseForAuth => {
                             logger::warning(format!(
                                 "周期间歇自动回复检测到登录态失效，任务已暂停等待重新登录：{error_text}"
@@ -2676,13 +2751,17 @@ mod tests {
                 LoginPreflightVerdict::LoggedOut("HTTP 401".to_string()),
             )
             .unwrap_err();
+            assert!(
+                matches!(downcast_rpa_flow_error(&err), Some(RpaFlowError::AuthExpired(_))),
+                "{platform:?} preflight logout must return typed RpaFlowError::AuthExpired"
+            );
             let err_text = err.to_string();
             assert!(
-                is_auth_expired_error(&err_text),
+                is_auth_expired_error(&err),
                 "{platform:?} preflight logout must match is_auth_expired_error: {err_text}"
             );
             assert_eq!(
-                classify_single_round_error(&err_text),
+                classify_single_round_error(&err),
                 SingleRoundErrorAction::AuthExpired
             );
         }
@@ -2835,6 +2914,77 @@ mod tests {
         assert_eq!(reply_failure_sleep_seconds(60, 1), 120);
         assert_eq!(reply_failure_sleep_seconds(60, 2), 240);
         assert_eq!(reply_failure_sleep_seconds(3600, 1), 3600);
+        // Typed RpaFlowError routing takes precedence over message keywords, preventing
+        // security verification prompts mentioning "重新登录" from being misrouted as AuthExpired.
+        let risk_with_relogin_copy = RpaFlowError::risk_verification(
+            "猎聘安全验证弹窗拦截（请完成滑块验证），已保留页面；请完成验证或重新登录后手动恢复任务",
+        );
+        assert!(!is_auth_expired_error(&risk_with_relogin_copy));
+        assert!(is_fatal_risk_or_auth_error(&risk_with_relogin_copy));
+        assert!(should_abort_reply_round(&risk_with_relogin_copy));
+        assert_eq!(
+            classify_reply_error(&risk_with_relogin_copy),
+            ReplyErrorDisposition::AbortFatalRisk
+        );
+        assert_eq!(
+            classify_single_round_error(&risk_with_relogin_copy),
+            SingleRoundErrorAction::Other
+        );
+        // Unwrapped string fallback also guards against security-verification copy containing "重新登录".
+        assert!(!is_auth_expired_error(
+            "BOSS 沟通页触发安全验证，需要重新登录或完成安全验证（当前页面：https://www.zhipin.com/web/common/security-check.html），已保留页面"
+        ));
+        assert_eq!(
+            classify_reply_error(
+                "猎聘安全验证弹窗拦截（请完成滑块验证），已保留页面；请完成验证或重新登录后手动恢复任务"
+            ),
+            ReplyErrorDisposition::AbortFatalRisk
+        );
+
+        let typed_auth = RpaFlowError::auth_expired("平台会话凭证失效");
+        assert!(is_auth_expired_error(&typed_auth));
+        assert!(is_fatal_risk_or_auth_error(&typed_auth));
+        assert_eq!(
+            classify_reply_error(&typed_auth),
+            ReplyErrorDisposition::PauseForAuth
+        );
+        assert_eq!(
+            classify_single_round_error(&typed_auth),
+            SingleRoundErrorAction::AuthExpired
+        );
+
+        let typed_cooldown = RpaFlowError::soft_risk_cooldown("触发行为异常冷却");
+        assert!(is_soft_risk_cooldown_error(&typed_cooldown));
+        assert!(is_fatal_risk_or_auth_error(&typed_cooldown));
+        assert!(!is_auth_expired_error(&typed_cooldown));
+        assert_eq!(
+            classify_reply_error(&typed_cooldown),
+            ReplyErrorDisposition::SoftRiskCooldown
+        );
+        assert_eq!(
+            classify_single_round_error(&typed_cooldown),
+            SingleRoundErrorAction::SoftRiskCooldown
+        );
+
+        let typed_cap = RpaFlowError::platform_daily_cap("今日配额已满");
+        assert!(is_platform_daily_cap_error(&typed_cap));
+        assert!(!is_auth_expired_error(&typed_cap));
+        assert_eq!(
+            classify_reply_error(&typed_cap),
+            ReplyErrorDisposition::PlatformDailyCap
+        );
+        assert_eq!(
+            classify_single_round_error(&typed_cap),
+            SingleRoundErrorAction::PlatformDailyCap
+        );
+
+        let typed_disconnect = RpaFlowError::browser_disconnected("CDP websocket closed");
+        assert!(is_browser_disconnected_flow_error(&typed_disconnect));
+        assert!(should_abort_reply_round(&typed_disconnect));
+        assert_eq!(
+            classify_reply_error(&typed_disconnect),
+            ReplyErrorDisposition::RetryWithBackoff
+        );
     }
 
     #[test]
