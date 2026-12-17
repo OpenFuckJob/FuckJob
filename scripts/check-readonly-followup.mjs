@@ -1076,7 +1076,14 @@ function checkRustBlockSymbols(blockText, label, violations) {
   return uncommented;
 }
 
-export function checkBackendSources({ jobRs, tasksRs, baseRs, runRs }) {
+export function checkBackendSources({
+  jobRs,
+  tasksRs,
+  baseRs,
+  runRs,
+  promptsModRs,
+  followupDraftMd,
+}) {
   const violations = [];
 
   // 1. command/job.rs follow-up + URL items
@@ -1130,8 +1137,7 @@ export function checkBackendSources({ jobRs, tasksRs, baseRs, runRs }) {
     }
   }
 
-  // 2. agent/tasks.rs: isolated FOLLOWUP_DRAFT_TEMPLATE + FollowupDraftTask + all impl ... FollowupDraftTask blocks
-  const templateBlock = extractRustItem(tasksRs, /\bconst\s+FOLLOWUP_DRAFT_TEMPLATE\s*:/, "semicolon");
+  // 2. agent/tasks.rs + agent/prompts/followup_draft.md: FollowupDraftTask + prompt anti-injection guard
   const structBlock = extractRustItem(tasksRs, /\bstruct\s+FollowupDraftTask\b/, "block");
   const implBlocks = extractAllRustItems(
     tasksRs,
@@ -1139,12 +1145,23 @@ export function checkBackendSources({ jobRs, tasksRs, baseRs, runRs }) {
     "block",
   );
 
-  if (!templateBlock) {
-    violations.push("src-tauri/src/agent/tasks.rs: missing FOLLOWUP_DRAFT_TEMPLATE");
-  } else {
-    const clean = checkRustBlockSymbols(templateBlock, "agent/tasks.rs::FOLLOWUP_DRAFT_TEMPLATE", violations);
-    if (!clean.includes("{{__NO_INJECTION__}}")) {
-      violations.push("agent/tasks.rs::FOLLOWUP_DRAFT_TEMPLATE must retain {{__NO_INJECTION__}}");
+  if (promptsModRs !== undefined) {
+    const promptConstBlock = extractRustItem(
+      promptsModRs,
+      /\bpub\s+const\s+FOLLOWUP_DRAFT\s*:/,
+      "semicolon",
+    );
+    if (!promptConstBlock) {
+      violations.push("src-tauri/src/agent/prompts/mod.rs: missing FOLLOWUP_DRAFT");
+    } else if (!/include_str!\s*\(\s*"followup_draft\.md"\s*\)/.test(stripRustComments(promptConstBlock))) {
+      violations.push("agent/prompts/mod.rs::FOLLOWUP_DRAFT must include_str!(\"followup_draft.md\")");
+    }
+  }
+  if (followupDraftMd !== undefined) {
+    if (!followupDraftMd.trim()) {
+      violations.push("src-tauri/src/agent/prompts/followup_draft.md: prompt is empty");
+    } else if (!followupDraftMd.includes("{{__NO_INJECTION__}}")) {
+      violations.push("agent/prompts/followup_draft.md must retain {{__NO_INJECTION__}}");
     }
   }
   if (!structBlock) {
@@ -1166,8 +1183,8 @@ export function checkBackendSources({ jobRs, tasksRs, baseRs, runRs }) {
       ? "agent/tasks.rs::impl AgentTask for FollowupDraftTask"
       : `agent/tasks.rs::impl FollowupDraftTask#${idx + 1}`;
     const clean = checkRustBlockSymbols(block, label, violations);
-    if (isAgentTaskImpl && !/\bprompts::with_shared\s*\(/.test(clean)) {
-      violations.push("agent/tasks.rs::FollowupDraftTask must wrap template with prompts::with_shared()");
+    if (isAgentTaskImpl && !/\bprompts::with_shared\s*\(\s*prompts::FOLLOWUP_DRAFT\s*\)/.test(clean)) {
+      violations.push("agent/tasks.rs::FollowupDraftTask must wrap prompts::FOLLOWUP_DRAFT with prompts::with_shared()");
     }
   });
 
@@ -1199,7 +1216,12 @@ export function checkBackendReadonlyFollowup(rootDir = process.cwd()) {
   const tasksRs = readFileSync(resolve(rootDir, "src-tauri/src/agent/tasks.rs"), "utf8");
   const baseRs = readFileSync(resolve(rootDir, "src-tauri/src/command/base.rs"), "utf8");
   const runRs = readFileSync(resolve(rootDir, "src-tauri/src/agent/run.rs"), "utf8");
-  return checkBackendSources({ jobRs, tasksRs, baseRs, runRs });
+  const promptsModRs = readFileSync(resolve(rootDir, "src-tauri/src/agent/prompts/mod.rs"), "utf8");
+  const followupDraftMd = readFileSync(
+    resolve(rootDir, "src-tauri/src/agent/prompts/followup_draft.md"),
+    "utf8",
+  );
+  return checkBackendSources({ jobRs, tasksRs, baseRs, runRs, promptsModRs, followupDraftMd });
 }
 
 export function runReadonlyFollowupCheck(rootDir = process.cwd()) {

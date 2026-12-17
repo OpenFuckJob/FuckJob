@@ -17,7 +17,6 @@ for i in $(seq 1 "$MAX_ITERS"); do
     -c model_provider="magpie" \
     -c model="zai/glm-5.3-flash" \
     -c approval_policy="never" \
-    --dangerously-bypass-approvals-and-sandbox \
     "$(cat << 'PROMPT'
 你在 FuckJob 仓库的 alma/agent-loops worktree 里执行 GitHub 盯梢循环。严格按 AGENTS.md 铁律工作。
 

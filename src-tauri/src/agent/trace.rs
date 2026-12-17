@@ -11,9 +11,8 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{LazyLock, Mutex, MutexGuard};
 
-use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
@@ -94,8 +93,8 @@ pub fn truncate_trace_text(text: &str, max_bytes: usize) -> String {
     out
 }
 
-static TRACES: Lazy<Mutex<VecDeque<AgentTrace>>> =
-    Lazy::new(|| Mutex::new(VecDeque::with_capacity(TRACE_CAPACITY)));
+static TRACES: LazyLock<Mutex<VecDeque<AgentTrace>>> =
+    LazyLock::new(|| Mutex::new(VecDeque::with_capacity(TRACE_CAPACITY)));
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 

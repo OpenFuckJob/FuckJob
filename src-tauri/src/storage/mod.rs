@@ -1,11 +1,10 @@
 pub mod atomic;
 pub mod migration;
 
-use once_cell::sync::Lazy;
 use std::cell::Cell;
-use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{LazyLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-static DATA_LOCK: Lazy<RwLock<()>> = Lazy::new(|| RwLock::new(()));
+static DATA_LOCK: LazyLock<RwLock<()>> = LazyLock::new(|| RwLock::new(()));
 
 thread_local! {
     static READ_DEPTH: Cell<usize> = const { Cell::new(0) };

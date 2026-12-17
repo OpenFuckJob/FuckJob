@@ -30,6 +30,25 @@ pub const JOB_ANALYSIS: &str = include_str!("job_analysis.md");
 pub const INTERVIEW_PREP: &str = include_str!("interview_prep.md");
 pub const RESUME_BOOTSTRAP: &str = include_str!("resume_bootstrap.md");
 pub const OFFER_ADVISOR: &str = include_str!("offer_advisor.md");
+pub const FOLLOWUP_DRAFT: &str = include_str!("followup_draft.md");
+pub const RESUME_SELECTION: &str = include_str!("resume_selection.md");
+pub const JOB51_APPLY: &str = include_str!("job51_apply.md");
+
+/// 全部内置提示词清单，供统一防注入与共享片段守卫单测遍历。
+pub const ALL_PROMPTS: &[(&str, &str)] = &[
+    ("job_match", JOB_MATCH),
+    ("job_filter_rules", JOB_FILTER_RULES),
+    ("job_keyword_filter", JOB_KEYWORD_FILTER),
+    ("reply_decision_frame", REPLY_DECISION_FRAME),
+    ("greet_decision_frame", GREET_DECISION_FRAME),
+    ("job_analysis", JOB_ANALYSIS),
+    ("interview_prep", INTERVIEW_PREP),
+    ("resume_bootstrap", RESUME_BOOTSTRAP),
+    ("offer_advisor", OFFER_ADVISOR),
+    ("followup_draft", FOLLOWUP_DRAFT),
+    ("resume_selection", RESUME_SELECTION),
+    ("job51_apply", JOB51_APPLY),
+];
 
 /// 把 `{{__NAME__}}` 记号替换成实际内容。
 ///
@@ -80,20 +99,16 @@ mod tests {
 
     #[test]
     fn shared_fragments_are_substituted_everywhere_they_appear() {
-        for template in [
-            JOB_MATCH,
-            JOB_FILTER_RULES,
-            JOB_KEYWORD_FILTER,
-            REPLY_DECISION_FRAME,
-            GREET_DECISION_FRAME,
-            JOB_ANALYSIS,
-            INTERVIEW_PREP,
-            RESUME_BOOTSTRAP,
-            OFFER_ADVISOR,
-        ] {
+        for (name, template) in ALL_PROMPTS {
             let composed = with_shared(template);
-            assert!(!composed.contains("{{__NO_INJECTION__}}"));
-            assert!(!composed.contains("{{__JSON_ONLY__}}"));
+            assert!(
+                !composed.contains("{{__NO_INJECTION__}}"),
+                "{name} 残留未替换的 NO_INJECTION 记号"
+            );
+            assert!(
+                !composed.contains("{{__JSON_ONLY__}}"),
+                "{name} 残留未替换的 JSON_ONLY 记号"
+            );
         }
     }
 
@@ -101,22 +116,39 @@ mod tests {
     /// 漏一个就是一个可被岗位描述或聊天记录劫持的入口
     #[test]
     fn every_prompt_carries_the_anti_injection_notice() {
-        for (name, template) in [
-            ("job_match", JOB_MATCH),
-            ("job_filter_rules", JOB_FILTER_RULES),
-            ("job_keyword_filter", JOB_KEYWORD_FILTER),
-            ("reply_decision_frame", REPLY_DECISION_FRAME),
-            ("greet_decision_frame", GREET_DECISION_FRAME),
-            ("job_analysis", JOB_ANALYSIS),
-            ("interview_prep", INTERVIEW_PREP),
-            ("resume_bootstrap", RESUME_BOOTSTRAP),
-            ("offer_advisor", OFFER_ADVISOR),
-        ] {
+        for (name, template) in ALL_PROMPTS {
             assert!(
                 template.contains("{{__NO_INJECTION__}}"),
                 "{name} 缺少防注入声明"
             );
         }
+    }
+
+    /// 目录中的每一份 `.md` 提示词都必须登记在 `ALL_PROMPTS`，避免新增提示词绕过防注入守卫
+    #[test]
+    fn all_prompt_markdown_files_are_registered_in_all_prompts() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/agent/prompts");
+        let mut disk_stems: Vec<String> = std::fs::read_dir(&dir)
+            .expect("读取 agent/prompts 目录")
+            .filter_map(|entry| {
+                let path = entry.ok()?.path();
+                (path.extension().and_then(|ext| ext.to_str()) == Some("md"))
+                    .then(|| path.file_stem()?.to_str().map(str::to_string))
+                    .flatten()
+            })
+            .collect();
+        disk_stems.sort();
+
+        let mut registered: Vec<String> = ALL_PROMPTS
+            .iter()
+            .map(|(name, _)| (*name).to_string())
+            .collect();
+        registered.sort();
+
+        assert_eq!(
+            disk_stems, registered,
+            "agent/prompts/*.md 与 ALL_PROMPTS 清单不一致"
+        );
     }
 
     /// 先填入的内容里若含有后一个记号，逐个 replace 会把它二次替换掉

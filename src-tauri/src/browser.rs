@@ -12,13 +12,12 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Mutex, RwLock,
+        LazyLock, Mutex, RwLock,
     },
     time::{Duration, Instant},
 };
 
 use anyhow::{anyhow, Result};
-use once_cell::sync::Lazy;
 use rust_drission::{cdp::CdpClient, stealth_inject, ChromiumPage, Page};
 use serde::{Deserialize, Serialize};
 use tauri::Manager;
@@ -53,8 +52,8 @@ impl RetainedTabRegistry {
     }
 }
 
-static RETAINED_TASK_TABS: Lazy<Mutex<RetainedTabRegistry>> =
-    Lazy::new(|| Mutex::new(RetainedTabRegistry::default()));
+static RETAINED_TASK_TABS: LazyLock<Mutex<RetainedTabRegistry>> =
+    LazyLock::new(|| Mutex::new(RetainedTabRegistry::default()));
 
 /// Keep a verification page open after its task exits so it can be handled in Chrome.
 pub fn retain_task_tab(page: &Page) -> Result<()> {
@@ -183,14 +182,14 @@ pub fn check_browser_env_status(config: &BrowserConfig) -> BrowserEnvStatus {
     }
 }
 
-static BROWSER_SESSION: Lazy<RwLock<BrowserSession>> =
-    Lazy::new(|| RwLock::new(BrowserSession::Empty));
-static APP_HANDLE: Lazy<RwLock<Option<tauri::AppHandle>>> = Lazy::new(|| RwLock::new(None));
-static ACTIVE_DEBUG_PORT: Lazy<RwLock<Option<u16>>> = Lazy::new(|| RwLock::new(None));
+static BROWSER_SESSION: LazyLock<RwLock<BrowserSession>> =
+    LazyLock::new(|| RwLock::new(BrowserSession::Empty));
+static APP_HANDLE: LazyLock<RwLock<Option<tauri::AppHandle>>> = LazyLock::new(|| RwLock::new(None));
+static ACTIVE_DEBUG_PORT: LazyLock<RwLock<Option<u16>>> = LazyLock::new(|| RwLock::new(None));
 /// Serializes the check-and-launch sequence. `BROWSER_SESSION` also protects its
 /// own state, but this lock additionally closes the race between ensuring the
 /// managed process and establishing a task-scoped CDP connection.
-static MANAGED_BROWSER_START_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+static MANAGED_BROWSER_START_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 static ACTIVE_TASK_BROWSER_LEASES: AtomicUsize = AtomicUsize::new(0);
 
 const DEFAULT_RPA_DEBUG_PORT: u16 = 9876;

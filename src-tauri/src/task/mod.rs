@@ -9,13 +9,12 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Condvar, Mutex,
+        Arc, Condvar, LazyLock, Mutex,
     },
     thread,
 };
 
 use chrono::{SecondsFormat, Utc};
-use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -707,7 +706,7 @@ pub struct JobTaskProfile {
     pub profile_snapshot_id: Option<String>,
 }
 
-pub static JOB_TASK_MANAGER: Lazy<TaskManager> = Lazy::new(TaskManager::new);
+pub static JOB_TASK_MANAGER: LazyLock<TaskManager> = LazyLock::new(TaskManager::new);
 
 fn spawn_scheduler(inner: Arc<TaskManagerInner>) {
     thread::Builder::new()
