@@ -13,6 +13,7 @@ import {
 } from "antd";
 import { DeleteOutlined, ReloadOutlined, WarningOutlined } from "@ant-design/icons";
 import { invoke } from "@tauri-apps/api/core";
+import { formatPlatformBadge } from "../../lib/job-utils";
 import { commandErrorMessage, type CommandResult } from "../../types/command";
 import type {
   FlowMode,
@@ -53,19 +54,6 @@ export function formatDurationMs(durationMs: number): string {
   const hours = Math.floor(totalMinutes / 60);
   const minutes = totalMinutes % 60;
   return minutes > 0 ? `${hours} 小时 ${minutes} 分` : `${hours} 小时`;
-}
-
-function formatPlatformBadge(platform: PlatformKind | string): {
-  label: string;
-  color: string;
-} {
-  if (platform === "51job" || platform === "job51") {
-    return { label: "51job", color: "orange" };
-  }
-  if (platform === "liepin") {
-    return { label: "猎聘", color: "purple" };
-  }
-  return { label: "BOSS", color: "green" };
 }
 
 function formatStatusBadge(status: TaskRunRecord["status"]): {

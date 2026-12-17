@@ -1,6 +1,7 @@
 import type { InterviewRound, JobDetail, JobListItem } from "../types/job-detail";
 import { isSafeExternalUrl } from "./external-link";
 import { exportTextFile, type ExportTextFileResult } from "./export-file";
+import { sanitizeExportFilenameSegment } from "./job-utils";
 
 export interface ParsedInterviewDateTime {
   date: Date;
@@ -581,7 +582,7 @@ function buildInterviewEventLines(
 
   const uidBase = job.id.replace(/[^a-zA-Z0-9._-]/g, "-") || "interview";
   const roundUidSegment = round?.id?.trim()
-    ? `-${sanitizeFileSegment(round.id, "round")}`
+    ? `-${sanitizeExportFilenameSegment(round.id, "round")}`
     : "";
   const uid = `${uidBase}${roundUidSegment}-${startDate.getTime()}@offerflow.local`;
 
@@ -700,15 +701,6 @@ export function buildBatchInterviewsIcs(
   return `${lines.join("\r\n")}\r\n`;
 }
 
-function sanitizeFileSegment(value: string, fallback: string): string {
-  const cleaned = value
-    .trim()
-    .replace(/[/\\:*?"<>|\s]+/g, "-")
-    .replace(/-+/g, "-")
-    .replace(/^-|-$/g, "");
-  return cleaned.slice(0, 32) || fallback;
-}
-
 /**
  * Exports an `.ics` calendar file via native Tauri Save dialog (or Blob download in web/test runtimes).
  */
@@ -719,10 +711,10 @@ export async function exportInterviewIcsFile(
   options?: BuildInterviewIcsOptions,
 ): Promise<ExportTextFileResult> {
   const icsContent = buildInterviewIcs(job, startDate, note, new Date(), options);
-  const companySegment = sanitizeFileSegment(job.company_name, "公司");
-  const titleSegment = sanitizeFileSegment(job.title, "岗位");
+  const companySegment = sanitizeExportFilenameSegment(job.company_name, "公司");
+  const titleSegment = sanitizeExportFilenameSegment(job.title, "岗位");
   const roundName = options?.round?.round_name?.trim() || "";
-  const roundSegment = roundName ? `-${sanitizeFileSegment(roundName, "轮次")}` : "";
+  const roundSegment = roundName ? `-${sanitizeExportFilenameSegment(roundName, "轮次")}` : "";
   const filename = `面试-${companySegment}-${titleSegment}${roundSegment}.ics`;
 
   return exportTextFile({

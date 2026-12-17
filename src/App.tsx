@@ -83,6 +83,10 @@ import {
 import type { ConfigViewMode, JobFilterTab } from "@/view/config";
 import type { QuickFilter } from "@/view/job-data";
 import { DesktopRuntimePrefsContext } from "@/context/desktopRuntimePrefs";
+import {
+  ConfigCenterProvider,
+  type ConfigCenterContextValue,
+} from "@/context/configCenterContext";
 import WorkspacePage, { resolveSkipChipTarget } from "@/view/workspace";
 import { useManualReview } from "@/hooks/useManualReview";
 import { AutoUpdaterModal, UpdaterProvider } from "@/lib/updater";
@@ -1207,23 +1211,30 @@ function MainShell({
     setActiveProfileId(id);
   };
 
-  const renderConfigPage = () => (
-    <ConfigPage
-      config={profileConfig}
-      status={status}
-      message={message}
-      dirty={dirty}
-      initialGroup={configTarget.group}
-      initialMode={configTarget.mode}
-      initialJobFilterTab={configTarget.jobFilterTab}
-      navigationSeq={configTarget.seq}
-      activeProfileId={activeProfile.id}
-      onSelectProfile={setActiveProfileId}
-      onCreateProfile={(meta) => createProfile(getDefaultJobProfile(config), "新方案", meta)}
-      onDuplicateProfile={() => createProfile(activeProfile, "副本")}
-      onUpdateProfileMeta={(next) => updateActiveProfile((profile) => ({ ...profile, ...next }))}
-      onSetDefaultProfile={() => updateProfiles(profiles, activeProfile.id)}
-      onArchiveProfile={() => {
+  const buildConfigCenterValue = (): ConfigCenterContextValue => ({
+    state: {
+      config: profileConfig,
+      status,
+      message,
+      dirty,
+    },
+    navigation: {
+      initialGroup: configTarget.group,
+      initialMode: configTarget.mode,
+      initialJobFilterTab: configTarget.jobFilterTab,
+      navigationSeq: configTarget.seq,
+      onOpenLlmConfig: openLlm,
+      onOpenAgentTraces: openAgentTraces,
+    },
+    profiles: {
+      activeProfileId: activeProfile.id,
+      onSelectProfile: setActiveProfileId,
+      onCreateProfile: (meta) => createProfile(getDefaultJobProfile(config), "新方案", meta),
+      onDuplicateProfile: () => createProfile(activeProfile, "副本"),
+      onUpdateProfileMeta: (next) =>
+        updateActiveProfile((profile) => ({ ...profile, ...next })),
+      onSetDefaultProfile: () => updateProfiles(profiles, activeProfile.id),
+      onArchiveProfile: () => {
         updateProfiles(
           profiles.map((profile) =>
             profile.id === activeProfile.id ? { ...profile, archived: true } : profile,
@@ -1233,36 +1244,74 @@ function MainShell({
           selectProfileAfterRemoval(profiles, activeProfile.id)?.id ??
             getDefaultJobProfile(config).id,
         );
-      }}
-      onDeleteProfile={() => {
+      },
+      onDeleteProfile: () => {
         const next = profiles.filter((profile) => profile.id !== activeProfile.id);
         updateProfiles(next);
         setActiveProfileId(selectProfileAfterRemoval(profiles, activeProfile.id)?.id ?? "default");
-      }}
-      onOpenLlmConfig={openLlm}
-      onOpenAgentTraces={openAgentTraces}
-      updateProfileById={updateProfileById}
-      updateLlm={(llm_config) => update((c) => ({ ...c, llm_config }))}
-      persistLlm={async (llm_config) => save((current) => ({ ...current, llm_config }))}
-      updateLlmEnabled={(llm_enabled) => update((c) => ({ ...c, llm_enabled }))}
-      updateLlmFallbacks={(llm_fallbacks) => update((c) => ({ ...c, llm_fallbacks }))}
-      updateLlmRetryConfig={(llm_retry_config) => update((c) => ({ ...c, llm_retry_config }))}
-      persistConfig={() => save()}
-      updateJobFilter={(v: Partial<JobFilterConfig>) => updateProfileSection("job_filter_config", v)}
-      updateGlobalCompanyBlacklist={updateGlobalCompanyBlacklist}
-      importRulePack={importRulePack}
-      updatePlatformFilter={updatePlatformFilter}
-      updateGreet={(v: Partial<GreetConfig>) => updateProfileSection("greet_config", v)}
-      updateGreetDefaultResource={(i: number, v: Partial<GreetResource>) =>
+      },
+      updateProfileById,
+    },
+    llm: {
+      updateLlm: (llm_config) => update((c) => ({ ...c, llm_config })),
+      persistLlm: async (llm_config) => save((current) => ({ ...current, llm_config })),
+      updateLlmEnabled: (llm_enabled) => update((c) => ({ ...c, llm_enabled })),
+      updateLlmFallbacks: (llm_fallbacks) => update((c) => ({ ...c, llm_fallbacks })),
+      updateLlmRetryConfig: (llm_retry_config) => update((c) => ({ ...c, llm_retry_config })),
+      persistConfig: () => save(),
+    },
+    filters: {
+      updateJobFilter: (v: Partial<JobFilterConfig>) => updateProfileSection("job_filter_config", v),
+      updateGlobalCompanyBlacklist,
+      importRulePack,
+      updatePlatformFilter,
+      updateRule: (i: number, v: Partial<RegexRule>) =>
+        updateActiveProfile((p) => ({
+          ...p,
+          job_filter_config: {
+            ...p.job_filter_config,
+            regex_rules: updateAt(p.job_filter_config.regex_rules, i, v),
+          },
+        })),
+      addRule: () =>
+        updateActiveProfile((p) => ({
+          ...p,
+          job_filter_config: {
+            ...p.job_filter_config,
+            regex_rules: [
+              ...p.job_filter_config.regex_rules,
+              { name: "", pattern: "", target: "All", mode: "ACCEPT" },
+            ],
+          },
+        })),
+      addRules: (rules: RegexRule[]) =>
+        updateActiveProfile((p) => ({
+          ...p,
+          job_filter_config: {
+            ...p.job_filter_config,
+            regex_rules: [...p.job_filter_config.regex_rules, ...rules],
+          },
+        })),
+      removeRule: (i: number) =>
+        updateActiveProfile((p) => ({
+          ...p,
+          job_filter_config: {
+            ...p.job_filter_config,
+            regex_rules: p.job_filter_config.regex_rules.filter((_, x) => x !== i),
+          },
+        })),
+    },
+    messaging: {
+      updateGreet: (v: Partial<GreetConfig>) => updateProfileSection("greet_config", v),
+      updateGreetDefaultResource: (i: number, v: Partial<GreetResource>) =>
         updateActiveProfile((p) => ({
           ...p,
           greet_config: {
             ...p.greet_config,
             default_template: updateAt(p.greet_config.default_template, i, v),
           },
-        }))
-      }
-      addGreetDefaultResource={(
+        })),
+      addGreetDefaultResource: (
         resourceType: GreetResource["resource_type"] = "Text",
         content = "",
       ) =>
@@ -1275,34 +1324,30 @@ function MainShell({
               { resource_type: resourceType, content, enabled: true },
             ],
           },
-        }))
-      }
-      moveGreetDefaultResource={(i: number, offset: -1 | 1) =>
+        })),
+      moveGreetDefaultResource: (i: number, offset: -1 | 1) =>
         updateActiveProfile((p) => ({
           ...p,
           greet_config: {
             ...p.greet_config,
             default_template: moveAt(p.greet_config.default_template, i, offset),
           },
-        }))
-      }
-      removeGreetDefaultResource={(i: number) =>
+        })),
+      removeGreetDefaultResource: (i: number) =>
         updateActiveProfile((p) => ({
           ...p,
           greet_config: {
             ...p.greet_config,
             default_template: p.greet_config.default_template.filter((_, x) => x !== i),
           },
-        }))
-      }
-      updateReplay={(v: Partial<ReplayConfig>) => updateProfileSection("replay_config", v)}
-      updateReplyTemplate={(i: number, v: Partial<ReplyTemplate>) =>
+        })),
+      updateReplay: (v: Partial<ReplayConfig>) => updateProfileSection("replay_config", v),
+      updateReplyTemplate: (i: number, v: Partial<ReplyTemplate>) =>
         updateActiveProfile((p) => ({
           ...p,
           replay_config: { ...p.replay_config, templates: updateAt(p.replay_config.templates, i, v) },
-        }))
-      }
-      addReplyTemplate={() =>
+        })),
+      addReplyTemplate: () =>
         updateActiveProfile((p) => ({
           ...p,
           replay_config: {
@@ -1315,18 +1360,16 @@ function MainShell({
               },
             ],
           },
-        }))
-      }
-      removeReplyTemplate={(i: number) =>
+        })),
+      removeReplyTemplate: (i: number) =>
         updateActiveProfile((p) => ({
           ...p,
           replay_config: {
             ...p.replay_config,
             templates: p.replay_config.templates.filter((_, x) => x !== i),
           },
-        }))
-      }
-      updateReplyResource={(ti: number, ri: number, v: Partial<ReplyResource>) =>
+        })),
+      updateReplyResource: (ti: number, ri: number, v: Partial<ReplyResource>) =>
         updateActiveProfile((p) => ({
           ...p,
           replay_config: {
@@ -1335,9 +1378,8 @@ function MainShell({
               i === ti ? { ...t, content: updateAt(t.content, ri, v) } : t,
             ),
           },
-        }))
-      }
-      addReplyResource={(ti: number) =>
+        })),
+      addReplyResource: (ti: number) =>
         updateActiveProfile((p) => ({
           ...p,
           replay_config: {
@@ -1346,9 +1388,8 @@ function MainShell({
               i === ti ? { ...t, content: [...t.content, { resource_type: "Text", content: "" }] } : t,
             ),
           },
-        }))
-      }
-      removeReplyResource={(ti: number, ri: number) =>
+        })),
+      removeReplyResource: (ti: number, ri: number) =>
         updateActiveProfile((p) => ({
           ...p,
           replay_config: {
@@ -1357,59 +1398,23 @@ function MainShell({
               i === ti ? { ...t, content: t.content.filter((_, x) => x !== ri) } : t,
             ),
           },
-        }))
-      }
-      updateAnalysis={updateAnalysis}
-      updatePolling={updatePolling}
-      updatePeriodicDelivery={updatePeriodicDelivery}
-      updateHumanize={updateHumanize}
-      updateNotification={updateNotification}
-      updateBrowser={(v: Partial<BrowserConfig>) => merge("browser_config", v)}
-      updateResume={(v: Partial<ResumeConfig>) => updateProfileSection("resume_config", v)}
-      updateRule={(i: number, v: Partial<RegexRule>) =>
-        updateActiveProfile((p) => ({
-          ...p,
-          job_filter_config: {
-            ...p.job_filter_config,
-            regex_rules: updateAt(p.job_filter_config.regex_rules, i, v),
-          },
-        }))
-      }
-      addRule={() =>
-        updateActiveProfile((p) => ({
-          ...p,
-          job_filter_config: {
-            ...p.job_filter_config,
-            regex_rules: [
-              ...p.job_filter_config.regex_rules,
-              { name: "", pattern: "", target: "All", mode: "ACCEPT" },
-            ],
-          },
-        }))
-      }
-      addRules={(rules: RegexRule[]) =>
-        updateActiveProfile((p) => ({
-          ...p,
-          job_filter_config: {
-            ...p.job_filter_config,
-            regex_rules: [...p.job_filter_config.regex_rules, ...rules],
-          },
-        }))
-      }
-      removeRule={(i: number) =>
-        updateActiveProfile((p) => ({
-          ...p,
-          job_filter_config: {
-            ...p.job_filter_config,
-            regex_rules: p.job_filter_config.regex_rules.filter((_, x) => x !== i),
-          },
-        }))
-      }
-      importConfig={importConfig}
-      exportConfig={exportConfig}
-      onConfigImported={onConfigImported}
-    />
-  );
+        })),
+    },
+    runtime: {
+      updateAnalysis,
+      updatePolling,
+      updatePeriodicDelivery,
+      updateHumanize,
+      updateNotification,
+      updateBrowser: (v: Partial<BrowserConfig>) => merge("browser_config", v),
+      updateResume: (v: Partial<ResumeConfig>) => updateProfileSection("resume_config", v),
+    },
+    io: {
+      importConfig,
+      exportConfig,
+      onConfigImported,
+    },
+  });
 
   const content =
     activeTab === "workspace" ? (
@@ -1469,7 +1474,11 @@ function MainShell({
       </Suspense>
     ) : (
       <DesktopRuntimePrefsContext.Provider value={desktopRuntimePrefs}>
-        <Suspense fallback={tabFallback}>{renderConfigPage()}</Suspense>
+        <ConfigCenterProvider value={buildConfigCenterValue()}>
+          <Suspense fallback={tabFallback}>
+            <ConfigPage />
+          </Suspense>
+        </ConfigCenterProvider>
       </DesktopRuntimePrefsContext.Provider>
     );
 

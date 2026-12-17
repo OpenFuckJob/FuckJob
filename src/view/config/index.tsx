@@ -51,30 +51,22 @@ import {
   getReplyPollingConfig,
   isLlmActive,
   isLlmConfigured,
-  type AnalysisConfig,
   type AppRuntimeConfig,
-  type BrowserConfig,
   type ConfigGroup,
-  type GreetConfig,
   type GreetResource,
-  type HumanizeConfig,
   type JobFilterConfig,
-  type JobProfile,
-  type NotificationConfig,
-  type PeriodicDeliveryConfig,
-  type PlatformFilterConfig,
-  type RegexRule,
-  type ReplayConfig,
-  type ReplyPollingConfig,
-  type ReplyResource,
-  type ReplyTemplate,
   type ResumeConfig,
-  type StatusKind,
 } from "@/types/app-config";
 import { commandErrorMessage, type CommandResult } from "@/types/command";
 import type { ResumeBootstrapSuggestion } from "@/types/audit";
 import { mergeUniqueKeywords } from "@/lib/blacklist-presets";
 import { industryTreeOptions } from "@/lib/constants";
+import {
+  resolveConfigCenterProps,
+  useConfigCenter,
+  type ConfigViewMode,
+  type FlatConfigCenterProps,
+} from "@/context/configCenterContext";
 import { AboutPanel } from "./AboutPanel";
 import { AnalysisConfigSection } from "./AnalysisConfigSection";
 import { BasicSettingsView } from "./BasicSettingsView";
@@ -92,81 +84,9 @@ import { ResumeConfigSection } from "./ResumeConfigSection";
 
 const { Title, Text } = Typography;
 
-export type ConfigViewMode = "basic" | "advanced";
-export type { JobFilterTab };
+export type { ConfigViewMode, JobFilterTab };
 
-export interface ConfigPageProps {
-  config: AppRuntimeConfig;
-  status: StatusKind;
-  message: string;
-  dirty?: boolean;
-  initialGroup?: ConfigGroup;
-  initialMode?: ConfigViewMode;
-  initialJobFilterTab?: JobFilterTab;
-  navigationSeq?: number;
-  onOpenLlmConfig: () => void;
-  onOpenAgentTraces?: () => void;
-  updateLlm: (next: AppRuntimeConfig["llm_config"]) => void;
-  persistLlm: (next: AppRuntimeConfig["llm_config"]) => Promise<boolean>;
-  updateLlmEnabled: (next: AppRuntimeConfig["llm_enabled"]) => void;
-  updateLlmFallbacks: (next: AppRuntimeConfig["llm_fallbacks"]) => void;
-  updateLlmRetryConfig: (next: AppRuntimeConfig["llm_retry_config"]) => void;
-  persistConfig: () => Promise<boolean>;
-  updateJobFilter: (next: Partial<JobFilterConfig>) => void;
-  updateGlobalCompanyBlacklist: (companies: string[]) => void;
-  importRulePack: (raw: string) => { ok: boolean; message: string };
-  updatePlatformFilter: (next: Partial<PlatformFilterConfig>) => void;
-  updateGreet: (next: Partial<GreetConfig>) => void;
-  updateGreetDefaultResource: (
-    resourceIndex: number,
-    next: Partial<GreetResource>,
-  ) => void;
-  addGreetDefaultResource: (
-    resourceType?: GreetResource["resource_type"],
-    content?: string,
-  ) => void;
-  moveGreetDefaultResource: (resourceIndex: number, offset: -1 | 1) => void;
-  removeGreetDefaultResource: (resourceIndex: number) => void;
-  updateReplay: (next: Partial<ReplayConfig>) => void;
-  updateReplyTemplate: (index: number, next: Partial<ReplyTemplate>) => void;
-  addReplyTemplate: () => void;
-  removeReplyTemplate: (index: number) => void;
-  updateReplyResource: (
-    templateIndex: number,
-    resourceIndex: number,
-    next: Partial<ReplyResource>,
-  ) => void;
-  addReplyResource: (templateIndex: number) => void;
-  removeReplyResource: (templateIndex: number, resourceIndex: number) => void;
-  updateAnalysis: (next: Partial<AnalysisConfig>) => void;
-  updatePolling: (next: Partial<ReplyPollingConfig>) => void;
-  updatePeriodicDelivery: (next: Partial<PeriodicDeliveryConfig>) => void;
-  updateHumanize: (next: Partial<HumanizeConfig>) => void;
-  updateNotification: (next: Partial<NotificationConfig>) => void;
-  updateBrowser: (next: Partial<BrowserConfig>) => void;
-  updateResume: (next: Partial<ResumeConfig>) => void;
-  updateRule: (index: number, next: Partial<RegexRule>) => void;
-  addRule: () => void;
-  addRules: (rules: RegexRule[]) => void;
-  removeRule: (index: number) => void;
-  importConfig: (path: string) => Promise<void>;
-  exportConfig: (path: string) => Promise<void>;
-  onConfigImported?: () => Promise<void>;
-  activeProfileId: string;
-  onSelectProfile: (id: string) => void;
-  onCreateProfile: (meta: Pick<JobProfile, "name" | "description">) => void;
-  onDuplicateProfile: () => void;
-  onUpdateProfileMeta: (
-    next: Partial<Pick<JobProfile, "name" | "description">>,
-  ) => void;
-  onSetDefaultProfile: () => void;
-  onArchiveProfile: () => void;
-  onDeleteProfile: () => void;
-  updateProfileById?: (
-    profileId: string,
-    mutate: (profile: JobProfile) => JobProfile,
-  ) => void;
-}
+export type ConfigPageProps = FlatConfigCenterProps;
 
 const configGroupKeys = [
   "runtime",
@@ -309,7 +229,9 @@ function AdvancedConfigForm({
   );
 }
 
-export function ConfigPage(props: ConfigPageProps) {
+export function ConfigPage(directProps: Partial<ConfigPageProps> = {}) {
+  const configCenterContext = useConfigCenter();
+  const props = resolveConfigCenterProps(configCenterContext, directProps);
   const [viewMode, setViewMode] = useState<ConfigViewMode>(() => {
     if (props.initialMode) return props.initialMode;
     if (props.initialGroup && !BASIC_GROUPS.has(props.initialGroup))
