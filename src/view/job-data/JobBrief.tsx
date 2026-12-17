@@ -1,11 +1,9 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Alert,
   Button,
-  DatePicker,
   Empty,
   Input,
-  InputNumber,
   Popconfirm,
   Select,
   Skeleton,
@@ -19,11 +17,9 @@ import { commandErrorMessage, type CommandResult } from "../../types/command";
 import {
   CalendarOutlined,
   CheckOutlined,
-  DeleteOutlined,
   DownloadOutlined,
   EnvironmentOutlined,
   FileTextOutlined,
-  LinkOutlined,
   LoadingOutlined,
   PlusOutlined,
   SaveOutlined,
@@ -33,21 +29,22 @@ import {
 } from "@ant-design/icons";
 import { fetchJobDescription } from "../../lib/job-description";
 import { exportTextFile } from "../../lib/export-file";
-import { isSafeExternalUrl, openExternalUrl } from "../../lib/external-link";
+import { openExternalUrl } from "../../lib/external-link";
 import {
   collectAllUpcomingInterviews,
-  combineInterviewAt,
   exportInterviewIcsFile,
   formatInterviewDateTime,
   parseInterviewDateTime,
 } from "../../lib/ics";
+import {
+  formatPlatformBadge,
+  sanitizeExportFilenameSegment,
+} from "../../lib/job-utils";
 import type {
   InterviewRound,
-  JobCrmPatch,
   JobDetail,
   JobListItem,
   JobPipelineStage,
-  OfferPackage,
   ParsedJobDescription,
 } from "../../types/job-detail";
 import {
@@ -58,193 +55,12 @@ import { normalizeEpochMs } from "../../types/audit";
 import { formatRelativeTime } from "../../types/manual-review";
 import { detectJobRiskSignals } from "../../lib/blacklist-presets";
 import { PRESET_JOB_TAGS } from "./job-helpers";
+import NativeDatePicker from "./NativeDatePicker";
+import InterviewRoundsEditor from "./InterviewRoundsEditor";
+import OfferPackageEditor from "./OfferPackageEditor";
+import { useJobCrmAutoSave } from "./useJobCrmAutoSave";
 
 export { PRESET_JOB_TAGS };
-
-/* ── Native Date adapter for AntD DatePicker (avoids direct dayjs dependency) ── */
-
-function pad2(n: number): string {
-  return String(n).padStart(2, "0");
-}
-
-function addMonthsSafe(date: Date, diff: number): Date {
-  const totalMonths = date.getFullYear() * 12 + date.getMonth() + diff;
-  const year = Math.floor(totalMonths / 12);
-  const month = ((totalMonths % 12) + 12) % 12;
-  const maxDay = new Date(year, month + 1, 0).getDate();
-  return new Date(
-    year,
-    month,
-    Math.min(date.getDate(), maxDay),
-    date.getHours(),
-    date.getMinutes(),
-    date.getSeconds(),
-    date.getMilliseconds(),
-  );
-}
-
-function formatNativeDate(date: Date, fmt: string): string {
-  if (!(date instanceof Date) || Number.isNaN(date.getTime())) return "";
-  return fmt.replace(/YYYY|MM|M|DD|D|HH|H|mm|m|ss|s/g, (token) => {
-    switch (token) {
-      case "YYYY":
-        return String(date.getFullYear());
-      case "MM":
-        return pad2(date.getMonth() + 1);
-      case "M":
-        return String(date.getMonth() + 1);
-      case "DD":
-        return pad2(date.getDate());
-      case "D":
-        return String(date.getDate());
-      case "HH":
-        return pad2(date.getHours());
-      case "H":
-        return String(date.getHours());
-      case "mm":
-        return pad2(date.getMinutes());
-      case "m":
-        return String(date.getMinutes());
-      case "ss":
-        return pad2(date.getSeconds());
-      case "s":
-        return String(date.getSeconds());
-      default:
-        return token;
-    }
-  });
-}
-
-function parseNativeDate(text: string): Date | null {
-  const trimmed = text.trim();
-  if (!trimmed) return null;
-  const parsed = parseInterviewDateTime(trimmed);
-  if (parsed && !parsed.note) return parsed.date;
-  const dateOnly = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/.exec(trimmed);
-  if (dateOnly) {
-    const y = Number(dateOnly[1]);
-    const m = Number(dateOnly[2]);
-    const d = Number(dateOnly[3]);
-    const result = new Date(y, m - 1, d, 0, 0, 0, 0);
-    if (
-      !Number.isNaN(result.getTime()) &&
-      result.getFullYear() === y &&
-      result.getMonth() === m - 1 &&
-      result.getDate() === d
-    ) {
-      return result;
-    }
-  }
-  return null;
-}
-
-const nativeDateGenerateConfig = {
-  getNow: () => new Date(),
-  getFixedDate: (fixed: string) => {
-    const match = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(fixed.trim());
-    if (match) {
-      return new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
-    }
-    return new Date(fixed);
-  },
-  getEndDate: (value: Date) =>
-    new Date(value.getFullYear(), value.getMonth() + 1, 0, 23, 59, 59, 999),
-  getWeekDay: (value: Date) => value.getDay(),
-  getYear: (value: Date) => value.getFullYear(),
-  getMonth: (value: Date) => value.getMonth(),
-  getDate: (value: Date) => value.getDate(),
-  getHour: (value: Date) => value.getHours(),
-  getMinute: (value: Date) => value.getMinutes(),
-  getSecond: (value: Date) => value.getSeconds(),
-  getMillisecond: (value: Date) => value.getMilliseconds(),
-  addYear: (value: Date, diff: number) => addMonthsSafe(value, diff * 12),
-  addMonth: (value: Date, diff: number) => addMonthsSafe(value, diff),
-  addDate: (value: Date, diff: number) => {
-    const next = new Date(value.getTime());
-    next.setDate(next.getDate() + diff);
-    return next;
-  },
-  setYear: (value: Date, year: number) => {
-    const maxDay = new Date(year, value.getMonth() + 1, 0).getDate();
-    return new Date(
-      year,
-      value.getMonth(),
-      Math.min(value.getDate(), maxDay),
-      value.getHours(),
-      value.getMinutes(),
-      value.getSeconds(),
-      value.getMilliseconds(),
-    );
-  },
-  setMonth: (value: Date, month: number) => {
-    const maxDay = new Date(value.getFullYear(), month + 1, 0).getDate();
-    return new Date(
-      value.getFullYear(),
-      month,
-      Math.min(value.getDate(), maxDay),
-      value.getHours(),
-      value.getMinutes(),
-      value.getSeconds(),
-      value.getMilliseconds(),
-    );
-  },
-  setDate: (value: Date, num: number) => {
-    const next = new Date(value.getTime());
-    next.setDate(num);
-    return next;
-  },
-  setHour: (value: Date, hour: number) => {
-    const next = new Date(value.getTime());
-    next.setHours(hour);
-    return next;
-  },
-  setMinute: (value: Date, minute: number) => {
-    const next = new Date(value.getTime());
-    next.setMinutes(minute);
-    return next;
-  },
-  setSecond: (value: Date, second: number) => {
-    const next = new Date(value.getTime());
-    next.setSeconds(second);
-    return next;
-  },
-  setMillisecond: (value: Date, ms: number) => {
-    const next = new Date(value.getTime());
-    next.setMilliseconds(ms);
-    return next;
-  },
-  isAfter: (date1: Date, date2: Date) => date1.getTime() > date2.getTime(),
-  isValidate: (date: Date) => date instanceof Date && !Number.isNaN(date.getTime()),
-  locale: {
-    getWeekFirstDay: (locale: string) => (locale.toLowerCase().startsWith("zh") ? 1 : 0),
-    getWeekFirstDate: (locale: string, value: Date) => {
-      const firstDay = locale.toLowerCase().startsWith("zh") ? 1 : 0;
-      const diff = (value.getDay() - firstDay + 7) % 7;
-      const next = new Date(value.getTime());
-      next.setDate(next.getDate() - diff);
-      return next;
-    },
-    getWeek: (_locale: string, value: Date) => {
-      const start = new Date(value.getFullYear(), 0, 1);
-      const dayOfYear = Math.floor((value.getTime() - start.getTime()) / 86_400_000) + 1;
-      return Math.ceil((dayOfYear + start.getDay()) / 7);
-    },
-    getShortWeekDays: (locale: string) =>
-      locale.toLowerCase().startsWith("zh")
-        ? ["日", "一", "二", "三", "四", "五", "六"]
-        : ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"],
-    getShortMonths: (locale: string) =>
-      locale.toLowerCase().startsWith("zh")
-        ? ["1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月", "12月"]
-        : ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"],
-    format: (_locale: string, date: Date, format: string) => formatNativeDate(date, format),
-    parse: (_locale: string, text: string, _formats: string[]) => parseNativeDate(text),
-  },
-};
-
-const NativeDatePicker = DatePicker.generatePicker<Date>(nativeDateGenerateConfig);
-
-const AUTO_SAVE_DEBOUNCE_MS = 600;
 
 const PIPELINE_STAGE_OPTIONS: Array<{ value: JobPipelineStage; label: string }> = [
   { value: "pending", label: "已打招呼" },
@@ -261,63 +77,9 @@ const PIPELINE_STAGE_LABELS: Record<JobPipelineStage, string> = Object.fromEntri
   PIPELINE_STAGE_OPTIONS.map((item) => [item.value, item.label]),
 ) as Record<JobPipelineStage, string>;
 
-const formatSiblingPlatformMeta = (platform: string): { label: string; color: string } => {
-  if (platform === "51job" || platform === "job51") {
-    return { label: "51job", color: "orange" };
-  }
-  if (platform === "liepin") {
-    return { label: "猎聘", color: "purple" };
-  }
-  return { label: "BOSS", color: "green" };
-};
-
-/** 小节的语义配色：职责说「做什么」，要求说「要什么」，加分项是锦上添花 */
-const sectionTone = (title: string): "duty" | "require" | "bonus" | "plain" => {
-  if (/职责|描述|详情|内容/.test(title)) return "duty";
-  if (/要求|资格|能力/.test(title)) return "require";
-  if (/加分|福利|待遇|我们提供/.test(title)) return "bonus";
-  return "plain";
-};
-
-const matchTone = (score: number): string =>
-  score >= 80 ? "green" : score >= 60 ? "gold" : "red";
-
-/** 岗位表格里的时间是 `2026-08-06 16:08:27`，详情里只到分钟就够 */
-const shortTime = (value?: string | null): string =>
-  value ? value.slice(0, 16) : "-";
-
-function splitInterviewDraft(raw?: string | null): { date: Date | null; note: string } {
-  const trimmed = (raw ?? "").trim();
-  if (!trimmed) return { date: null, note: "" };
-  const parsed = parseInterviewDateTime(trimmed);
-  if (parsed) {
-    return { date: parsed.date, note: parsed.note };
-  }
-  return { date: null, note: trimmed };
-}
-
-function MetaItem({ label, value }: { label: string; value: React.ReactNode }) {
-  return (
-    <div className="brief-meta-item">
-      <span className="brief-meta-label">{label}</span>
-      <span className="brief-meta-value">{value}</span>
-    </div>
-  );
-}
-
-const ROUND_NAME_OPTIONS: Array<{ value: string; label: string }> = [
-  { value: "一面", label: "一面" },
-  { value: "二面", label: "二面" },
-  { value: "HR 面", label: "HR 面" },
-  { value: "终面", label: "终面" },
-];
-
-const ROUND_OUTCOME_OPTIONS: Array<{ value: string; label: string }> = [
-  { value: "scheduled", label: "待进行" },
-  { value: "passed", label: "通过" },
-  { value: "rejected", label: "未通过" },
-  { value: "pending", label: "待定" },
-];
+const PRESET_JOB_TAG_OPTIONS: Array<{ value: string; label: string }> = PRESET_JOB_TAGS.map(
+  (tag) => ({ value: tag, label: tag }),
+);
 
 const NOTE_TEMPLATES: ReadonlyArray<{ key: string; label: string; body: string }> = [
   {
@@ -337,179 +99,36 @@ const NOTE_TEMPLATES: ReadonlyArray<{ key: string; label: string; body: string }
   },
 ];
 
-function sanitizeFilenamePart(value: string, fallback: string): string {
-  const cleaned = value
-    .trim()
-    .replace(/[/\\:*?"<>|\s]+/g, "-")
-    .replace(/-+/g, "-")
-    .replace(/^-|-$/g, "");
-  return cleaned.slice(0, 32) || fallback;
+/** 小节的语义配色：职责说「做什么」，要求说「要什么」，加分项是锦上添花 */
+const sectionTone = (title: string): "duty" | "require" | "bonus" | "plain" => {
+  if (/职责|描述|详情|内容/.test(title)) return "duty";
+  if (/要求|资格|能力/.test(title)) return "require";
+  if (/加分|福利|待遇|我们提供/.test(title)) return "bonus";
+  return "plain";
+};
+
+const matchTone = (score: number): string =>
+  score >= 80 ? "green" : score >= 60 ? "gold" : "red";
+
+/** 岗位表格里的时间是 `2026-08-06 16:08:27`，详情里只到分钟就够 */
+const shortTime = (value?: string | null): string =>
+  value ? value.slice(0, 16) : "-";
+
+function MetaItem({ label, value }: { label: string; value: React.ReactNode }) {
+  return (
+    <div className="brief-meta-item">
+      <span className="brief-meta-label">{label}</span>
+      <span className="brief-meta-value">{value}</span>
+    </div>
+  );
 }
 
 export function buildInterviewCheatSheetFilename(
   job: Pick<JobDetail, "company_name" | "title">,
 ): string {
-  const company = sanitizeFilenamePart(job.company_name || "", "company");
-  const title = sanitizeFilenamePart(job.title || "", "job");
+  const company = sanitizeExportFilenameSegment(job.company_name || "", "company");
+  const title = sanitizeExportFilenameSegment(job.title || "", "job");
   return `offerflow-interview-${company}-${title}.md`;
-}
-
-function createRoundId(): string {
-  return `round-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-}
-
-function nextDefaultRoundName(existingCount: number): string {
-  const sequence = ["一面", "二面", "HR 面", "终面"];
-  return sequence[Math.min(existingCount, sequence.length - 1)];
-}
-
-function normalizeRounds(rounds?: InterviewRound[] | null): InterviewRound[] {
-  if (!rounds || rounds.length === 0) return [];
-  return rounds.map((round) => ({
-    id: round.id,
-    round_name: round.round_name.trim() || "一面",
-    scheduled_at: round.scheduled_at?.trim() || null,
-    interviewer: round.interviewer?.trim() || null,
-    meeting_link: round.meeting_link?.trim() || null,
-    outcome: round.outcome?.trim() || "scheduled",
-    notes: round.notes?.trim() || null,
-  }));
-}
-
-function normalizeOfferPackage(pkg?: OfferPackage | null): OfferPackage | null {
-  if (!pkg) return null;
-  const base_monthly_k =
-    typeof pkg.base_monthly_k === "number" &&
-    Number.isFinite(pkg.base_monthly_k) &&
-    pkg.base_monthly_k > 0
-      ? pkg.base_monthly_k
-      : null;
-  const months =
-    typeof pkg.months === "number" && Number.isFinite(pkg.months) && pkg.months > 0
-      ? pkg.months
-      : null;
-  const bonus_note = pkg.bonus_note?.trim() || null;
-  const equity_note = pkg.equity_note?.trim() || null;
-  const sign_on_note = pkg.sign_on_note?.trim() || null;
-  const commute_note = pkg.commute_note?.trim() || null;
-  const deadline = pkg.deadline?.trim() || null;
-  if (
-    base_monthly_k === null &&
-    months === null &&
-    bonus_note === null &&
-    equity_note === null &&
-    sign_on_note === null &&
-    commute_note === null &&
-    deadline === null
-  ) {
-    return null;
-  }
-  return {
-    base_monthly_k,
-    months,
-    bonus_note,
-    equity_note,
-    sign_on_note,
-    commute_note,
-    deadline,
-  };
-}
-
-const PRESET_JOB_TAG_OPTIONS: Array<{ value: string; label: string }> = PRESET_JOB_TAGS.map(
-  (tag) => ({ value: tag, label: tag }),
-);
-
-function normalizeTags(tags?: string[] | null): string[] {
-  if (!tags || tags.length === 0) return [];
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const raw of tags) {
-    const trimmed = raw.trim();
-    if (!trimmed || seen.has(trimmed)) continue;
-    seen.add(trimmed);
-    out.push(trimmed);
-  }
-  return out;
-}
-
-function serializeTags(tags?: string[] | null): string {
-  return JSON.stringify(normalizeTags(tags));
-}
-
-function serializeRounds(rounds?: InterviewRound[] | null): string {
-  return JSON.stringify(normalizeRounds(rounds));
-}
-
-function serializeOfferPackage(pkg?: OfferPackage | null): string {
-  return JSON.stringify(normalizeOfferPackage(pkg));
-}
-
-interface SavedCrmSnapshot {
-  jobId: string;
-  pipeline_stage: JobPipelineStage | null;
-  interview_at: string;
-  notes: string;
-  rounds_json: string;
-  offer_json: string;
-  tags_json: string;
-}
-
-function snapshotFromJob(job: JobDetail): SavedCrmSnapshot {
-  return {
-    jobId: job.id,
-    pipeline_stage: job.pipeline_stage ?? null,
-    interview_at: (job.interview_at ?? "").trim(),
-    notes: (job.notes ?? "").trim(),
-    rounds_json: serializeRounds(job.interview_rounds),
-    offer_json: serializeOfferPackage(job.offer_package),
-    tags_json: serializeTags(job.tags),
-  };
-}
-
-function buildCrmPatch(
-  baseline: SavedCrmSnapshot,
-  nextSnapshot: SavedCrmSnapshot,
-  nextRounds: InterviewRound[],
-  nextOffer: OfferPackage | null,
-  nextTags: string[],
-): { patch: JobCrmPatch; hasPatch: boolean } {
-  const patch: JobCrmPatch = {};
-  let hasPatch = false;
-  if (baseline.pipeline_stage !== nextSnapshot.pipeline_stage) {
-    patch.pipeline_stage = nextSnapshot.pipeline_stage;
-    hasPatch = true;
-  }
-  if (baseline.interview_at !== nextSnapshot.interview_at) {
-    patch.interview_at = nextSnapshot.interview_at || null;
-    hasPatch = true;
-  }
-  if (baseline.notes !== nextSnapshot.notes) {
-    patch.notes = nextSnapshot.notes || null;
-    hasPatch = true;
-  }
-  if (baseline.rounds_json !== nextSnapshot.rounds_json) {
-    patch.interview_rounds = nextRounds;
-    hasPatch = true;
-  }
-  if (baseline.offer_json !== nextSnapshot.offer_json) {
-    patch.offer_package = nextOffer;
-    hasPatch = true;
-  }
-  if (baseline.tags_json !== nextSnapshot.tags_json) {
-    patch.tags = nextTags;
-    hasPatch = true;
-  }
-  return { patch, hasPatch };
-}
-
-interface PendingCrmPersist {
-  job: JobDetail;
-  pipeline_stage: JobPipelineStage | null;
-  interview_at: string;
-  notes: string;
-  interview_rounds: InterviewRound[];
-  offer_package: OfferPackage | null;
-  tags: string[];
 }
 
 /**
@@ -553,419 +172,45 @@ const JobBrief = ({
   ) => void | boolean | { ok: boolean; warning?: string };
   onSelectJob?: (jobId: string) => void;
 }) => {
-  const initialSplit = useMemo(() => splitInterviewDraft(job.interview_at), [job.id]); // eslint-disable-line react-hooks/exhaustive-deps
   const [showRaw, setShowRaw] = useState(false);
   const [parsed, setParsed] = useState<ParsedJobDescription | null>(null);
-  const [stageDraft, setStageDraft] = useState<JobPipelineStage | undefined>(
-    job.pipeline_stage ?? undefined,
-  );
-  const [interviewDateDraft, setInterviewDateDraft] = useState<Date | null>(initialSplit.date);
-  const [interviewNoteDraft, setInterviewNoteDraft] = useState<string>(initialSplit.note);
-  const [notesDraft, setNotesDraft] = useState(job.notes ?? "");
-  const [roundsDraft, setRoundsDraft] = useState<InterviewRound[]>(
-    () => job.interview_rounds ?? [],
-  );
-  const [roundsExpanded, setRoundsExpanded] = useState(false);
-  const [offerDraft, setOfferDraft] = useState<OfferPackage>(() => job.offer_package ?? {});
-  const [tagsDraft, setTagsDraft] = useState<string[]>(() => normalizeTags(job.tags));
-  const [tagsExpanded, setTagsExpanded] = useState(false);
-  const [saveState, setSaveState] = useState<"idle" | "saving" | "saved">("idle");
   const [exportingCheatSheet, setExportingCheatSheet] = useState(false);
   const [messageApi, messageContextHolder] = message.useMessage();
-  const messageApiRef = useRef(messageApi);
 
-  const savedSnapshotRef = useRef<SavedCrmSnapshot>(snapshotFromJob(job));
-  const persistedSnapshotByJobRef = useRef<Map<string, SavedCrmSnapshot>>(
-    new Map([[job.id, savedSnapshotRef.current]]),
-  );
-  const writeQueueByJobRef = useRef<Map<string, Promise<void>>>(new Map());
-  const writeSeqByJobRef = useRef<Map<string, number>>(new Map());
-  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const prevJobIdRef = useRef(job.id);
-  const loadedJobRef = useRef(job);
-  const pendingPersistRef = useRef<PendingCrmPersist | null>(null);
-  const mountedRef = useRef(true);
-  const onJobUpdatedRef = useRef(onJobUpdated);
-
-  const interviewAtCombined = useMemo(
-    () => combineInterviewAt(interviewDateDraft, interviewNoteDraft),
-    [interviewDateDraft, interviewNoteDraft],
-  );
-
-  const normalizedRounds = useMemo(() => normalizeRounds(roundsDraft), [roundsDraft]);
-  const normalizedOffer = useMemo(() => normalizeOfferPackage(offerDraft), [offerDraft]);
-  const normalizedTags = useMemo(() => normalizeTags(tagsDraft), [tagsDraft]);
-  const roundsJson = useMemo(() => JSON.stringify(normalizedRounds), [normalizedRounds]);
-  const offerJson = useMemo(() => JSON.stringify(normalizedOffer), [normalizedOffer]);
-  const tagsJson = useMemo(() => JSON.stringify(normalizedTags), [normalizedTags]);
-
-  const resolvedInterview = useMemo(() => {
-    if (interviewDateDraft && !Number.isNaN(interviewDateDraft.getTime())) {
-      return { date: interviewDateDraft, note: interviewNoteDraft.trim() };
-    }
-    return parseInterviewDateTime(interviewNoteDraft);
-  }, [interviewDateDraft, interviewNoteDraft]);
-
-  const draftRef = useRef({
+  const {
     stageDraft,
-    interviewAtCombined,
+    setStageDraft,
+    interviewDateDraft,
+    setInterviewDateDraft,
+    interviewNoteDraft,
+    setInterviewNoteDraft,
     notesDraft,
+    setNotesDraft,
+    roundsDraft,
+    roundsExpanded,
+    offerDraft,
+    tagsDraft,
+    tagsExpanded,
+    setTagsExpanded,
+    saveState,
+    crmDirty,
+    interviewAtCombined,
     normalizedRounds,
     normalizedOffer,
-    normalizedTags,
-    roundsJson,
-    offerJson,
-    tagsJson,
-  });
-
-  // Keep refs synced in useLayoutEffect (never mutate refs during render) and only while
-  // rendering the same job; on the render where `job.id` switches, preserve the previous job
-  // & its unsaved draft so the switch effect can flush them before loading the new job.
-  useLayoutEffect(() => {
-    messageApiRef.current = messageApi;
-    onJobUpdatedRef.current = onJobUpdated;
-    if (prevJobIdRef.current !== job.id) return;
-    loadedJobRef.current = job;
-    draftRef.current = {
-      stageDraft,
-      interviewAtCombined,
-      notesDraft,
-      normalizedRounds,
-      normalizedOffer,
-      normalizedTags,
-      roundsJson,
-      offerJson,
-      tagsJson,
-    };
-    const snap = savedSnapshotRef.current;
-    const nextStage = stageDraft ?? null;
-    const nextInterviewAt = interviewAtCombined.trim();
-    const nextNotes = notesDraft.trim();
-    if (
-      snap.jobId === job.id &&
-      (snap.pipeline_stage !== nextStage ||
-        snap.interview_at !== nextInterviewAt ||
-        snap.notes !== nextNotes ||
-        snap.rounds_json !== roundsJson ||
-        snap.offer_json !== offerJson ||
-        snap.tags_json !== tagsJson)
-    ) {
-      pendingPersistRef.current = {
-        job,
-        pipeline_stage: nextStage,
-        interview_at: nextInterviewAt,
-        notes: nextNotes,
-        interview_rounds: normalizedRounds,
-        offer_package: normalizedOffer,
-        tags: normalizedTags,
-      };
-    } else {
-      pendingPersistRef.current = null;
-    }
-  });
-
-  const isDirtyAgainstSnapshot = useCallback((snapshot: SavedCrmSnapshot) => {
-    const current = draftRef.current;
-    return (
-      (current.stageDraft ?? null) !== snapshot.pipeline_stage ||
-      current.interviewAtCombined.trim() !== snapshot.interview_at ||
-      current.notesDraft.trim() !== snapshot.notes ||
-      current.roundsJson !== snapshot.rounds_json ||
-      current.offerJson !== snapshot.offer_json ||
-      current.tagsJson !== snapshot.tags_json
-    );
-  }, []);
-
-  const persistCrm = useCallback(
-    async (silent = false, explicitPending?: PendingCrmPersist) => {
-      if (debounceTimerRef.current) {
-        clearTimeout(debounceTimerRef.current);
-        debounceTimerRef.current = null;
-      }
-
-      const targetJob = explicitPending ? explicitPending.job : loadedJobRef.current;
-      const nextStage = explicitPending
-        ? explicitPending.pipeline_stage
-        : (draftRef.current.stageDraft ?? null);
-      const nextInterviewAt = explicitPending
-        ? explicitPending.interview_at
-        : draftRef.current.interviewAtCombined.trim();
-      const nextNotes = explicitPending
-        ? explicitPending.notes
-        : draftRef.current.notesDraft.trim();
-      const nextRounds = explicitPending
-        ? normalizeRounds(explicitPending.interview_rounds)
-        : draftRef.current.normalizedRounds;
-      const nextOffer = explicitPending
-        ? normalizeOfferPackage(explicitPending.offer_package)
-        : draftRef.current.normalizedOffer;
-      const nextTags = explicitPending
-        ? normalizeTags(explicitPending.tags)
-        : draftRef.current.normalizedTags;
-      const nextSnapshot: SavedCrmSnapshot = {
-        jobId: targetJob.id,
-        pipeline_stage: nextStage,
-        interview_at: nextInterviewAt,
-        notes: nextNotes,
-        rounds_json: JSON.stringify(nextRounds),
-        offer_json: JSON.stringify(nextOffer),
-        tags_json: JSON.stringify(nextTags),
-      };
-
-      const isCurrentJob = prevJobIdRef.current === targetJob.id;
-      const initialBaseline: SavedCrmSnapshot = isCurrentJob
-        ? savedSnapshotRef.current
-        : (persistedSnapshotByJobRef.current.get(targetJob.id) ?? snapshotFromJob(targetJob));
-
-      const initialDiff = buildCrmPatch(
-        initialBaseline,
-        nextSnapshot,
-        nextRounds,
-        nextOffer,
-        nextTags,
-      );
-      if (!initialDiff.hasPatch) {
-        if (isCurrentJob) {
-          pendingPersistRef.current = null;
-        }
-        return;
-      }
-
-      if (isCurrentJob) {
-        // Advance snapshot immediately so unmount, job switch, or concurrent saves never double-fire
-        savedSnapshotRef.current = nextSnapshot;
-        pendingPersistRef.current = null;
-        if (mountedRef.current) {
-          setSaveState("saving");
-        }
-      }
-
-      const seq = (writeSeqByJobRef.current.get(targetJob.id) ?? 0) + 1;
-      writeSeqByJobRef.current.set(targetJob.id, seq);
-
-      const runWrite = async (): Promise<void> => {
-        const persistedBaseline =
-          persistedSnapshotByJobRef.current.get(targetJob.id) ?? snapshotFromJob(targetJob);
-        const { patch, hasPatch } = buildCrmPatch(
-          persistedBaseline,
-          nextSnapshot,
-          nextRounds,
-          nextOffer,
-          nextTags,
-        );
-        if (!hasPatch) {
-          if (
-            mountedRef.current &&
-            prevJobIdRef.current === targetJob.id &&
-            writeSeqByJobRef.current.get(targetJob.id) === seq
-          ) {
-            setSaveState("saved");
-          }
-          return;
-        }
-
-        try {
-          const result = await invoke<CommandResult<JobDetail>>("job_update_crm", {
-            id: targetJob.id,
-            patch,
-          });
-          const isLatest = writeSeqByJobRef.current.get(targetJob.id) === seq;
-          if (!result.success) {
-            if (mountedRef.current && prevJobIdRef.current === targetJob.id && isLatest) {
-              savedSnapshotRef.current = persistedBaseline;
-              setSaveState("idle");
-            }
-            if (!silent && isLatest) {
-              messageApiRef.current.error(commandErrorMessage(result.error, "保存面试进度失败"));
-            }
-            return;
-          }
-
-          persistedSnapshotByJobRef.current.set(targetJob.id, nextSnapshot);
-          if (!isLatest) {
-            // 已有更新的写请求排队在后，忽略过期回包，避免旧 JobDetail 回写覆盖新草稿
-            return;
-          }
-          if (mountedRef.current && prevJobIdRef.current === targetJob.id) {
-            setSaveState("saved");
-          }
-          const authoritativeUpdated: JobDetail = result.data ?? {
-            ...targetJob,
-            pipeline_stage: nextStage,
-            interview_at: nextInterviewAt || null,
-            notes: nextNotes || null,
-            interview_rounds: nextRounds,
-            offer_package: nextOffer,
-            tags: nextTags,
-          };
-          onJobUpdatedRef.current?.(authoritativeUpdated);
-        } catch (error) {
-          const isLatest = writeSeqByJobRef.current.get(targetJob.id) === seq;
-          if (mountedRef.current && prevJobIdRef.current === targetJob.id && isLatest) {
-            savedSnapshotRef.current = persistedBaseline;
-            setSaveState("idle");
-          }
-          if (!silent && isLatest) {
-            messageApiRef.current.error(String(error));
-          }
-        }
-      };
-
-      const existingQueue = writeQueueByJobRef.current.get(targetJob.id);
-      const writePromise = existingQueue ? existingQueue.then(runWrite, runWrite) : runWrite();
-      const tail = writePromise.then(
-        () => undefined,
-        () => undefined,
-      );
-      writeQueueByJobRef.current.set(targetJob.id, tail);
-      void tail.finally(() => {
-        if (writeQueueByJobRef.current.get(targetJob.id) === tail) {
-          writeQueueByJobRef.current.delete(targetJob.id);
-        }
-      });
-      await writePromise;
-    },
-    [],
-  );
-
-  // Sync drafts when switching to a different job (flushing any pending unsaved edits for the previous job first)
-  useEffect(() => {
-    if (prevJobIdRef.current !== job.id) {
-      if (debounceTimerRef.current) {
-        clearTimeout(debounceTimerRef.current);
-        debounceTimerRef.current = null;
-      }
-      const pendingToFlush = pendingPersistRef.current;
-      pendingPersistRef.current = null;
-
-      prevJobIdRef.current = job.id;
-      loadedJobRef.current = job;
-      const split = splitInterviewDraft(job.interview_at);
-      setStageDraft(job.pipeline_stage ?? undefined);
-      setInterviewDateDraft(split.date);
-      setInterviewNoteDraft(split.note);
-      setNotesDraft(job.notes ?? "");
-      setRoundsDraft(job.interview_rounds ?? []);
-      setRoundsExpanded(false);
-      setOfferDraft(job.offer_package ?? {});
-      setTagsDraft(normalizeTags(job.tags));
-      setTagsExpanded(false);
-      setSaveState("idle");
-      const nextSnap = snapshotFromJob(job);
-      savedSnapshotRef.current = nextSnap;
-      if (!writeQueueByJobRef.current.has(job.id)) {
-        persistedSnapshotByJobRef.current.set(job.id, nextSnap);
-      }
-
-      if (pendingToFlush) {
-        void persistCrm(true, pendingToFlush);
-      }
-      return;
-    }
-
-    // Same job: reflect external changes (e.g., from Drawer header selector or background refresh)
-    if (writeQueueByJobRef.current.has(job.id)) {
-      return;
-    }
-    const stageDirty = (draftRef.current.stageDraft ?? null) !== savedSnapshotRef.current.pipeline_stage;
-    if (!stageDirty && (job.pipeline_stage ?? null) !== savedSnapshotRef.current.pipeline_stage) {
-      setStageDraft(job.pipeline_stage ?? undefined);
-      savedSnapshotRef.current = {
-        ...savedSnapshotRef.current,
-        pipeline_stage: job.pipeline_stage ?? null,
-      };
-      persistedSnapshotByJobRef.current.set(job.id, savedSnapshotRef.current);
-    }
-    if (!isDirtyAgainstSnapshot(savedSnapshotRef.current)) {
-      const incomingInterview = (job.interview_at ?? "").trim();
-      const incomingNotes = (job.notes ?? "").trim();
-      const incomingRoundsJson = serializeRounds(job.interview_rounds);
-      const incomingOfferJson = serializeOfferPackage(job.offer_package);
-      const incomingTagsJson = serializeTags(job.tags);
-      let updatedExternal = false;
-      if (incomingInterview !== savedSnapshotRef.current.interview_at) {
-        const split = splitInterviewDraft(job.interview_at);
-        setInterviewDateDraft(split.date);
-        setInterviewNoteDraft(split.note);
-        savedSnapshotRef.current = {
-          ...savedSnapshotRef.current,
-          interview_at: incomingInterview,
-        };
-        updatedExternal = true;
-      }
-      if (incomingNotes !== savedSnapshotRef.current.notes) {
-        setNotesDraft(job.notes ?? "");
-        savedSnapshotRef.current = {
-          ...savedSnapshotRef.current,
-          notes: incomingNotes,
-        };
-        updatedExternal = true;
-      }
-      if (incomingRoundsJson !== savedSnapshotRef.current.rounds_json) {
-        setRoundsDraft(job.interview_rounds ?? []);
-        savedSnapshotRef.current = {
-          ...savedSnapshotRef.current,
-          rounds_json: incomingRoundsJson,
-        };
-        updatedExternal = true;
-      }
-      if (incomingOfferJson !== savedSnapshotRef.current.offer_json) {
-        setOfferDraft(job.offer_package ?? {});
-        savedSnapshotRef.current = {
-          ...savedSnapshotRef.current,
-          offer_json: incomingOfferJson,
-        };
-        updatedExternal = true;
-      }
-      if (incomingTagsJson !== savedSnapshotRef.current.tags_json) {
-        setTagsDraft(normalizeTags(job.tags));
-        savedSnapshotRef.current = {
-          ...savedSnapshotRef.current,
-          tags_json: incomingTagsJson,
-        };
-        updatedExternal = true;
-      }
-      if (updatedExternal) {
-        persistedSnapshotByJobRef.current.set(job.id, savedSnapshotRef.current);
-      }
-    }
-  }, [
-    isDirtyAgainstSnapshot,
-    job,
-    job.id,
-    job.interview_at,
-    job.interview_rounds,
-    job.notes,
-    job.offer_package,
-    job.pipeline_stage,
-    job.tags,
+    resolvedInterview,
     persistCrm,
-  ]);
-
-  const crmDirty =
-    prevJobIdRef.current === job.id &&
-    ((stageDraft ?? null) !== savedSnapshotRef.current.pipeline_stage ||
-      interviewAtCombined.trim() !== savedSnapshotRef.current.interview_at ||
-      notesDraft.trim() !== savedSnapshotRef.current.notes ||
-      roundsJson !== savedSnapshotRef.current.rounds_json ||
-      offerJson !== savedSnapshotRef.current.offer_json ||
-      tagsJson !== savedSnapshotRef.current.tags_json);
-
-  // 600ms debounced auto-save for CRM fields
-  useEffect(() => {
-    if (!crmDirty) return;
-    setSaveState("idle");
-    debounceTimerRef.current = setTimeout(() => {
-      debounceTimerRef.current = null;
-      void persistCrm(true);
-    }, AUTO_SAVE_DEBOUNCE_MS);
-    return () => {
-      if (debounceTimerRef.current) {
-        clearTimeout(debounceTimerRef.current);
-        debounceTimerRef.current = null;
-      }
-    };
-  }, [crmDirty, interviewAtCombined, notesDraft, offerJson, persistCrm, roundsJson, stageDraft, tagsJson]);
+    applyInterviewHint,
+    handleTagsChange,
+    handleAppendNoteTemplate,
+    handleAddRound,
+    handleUpdateRound,
+    handleDeleteRound,
+    handleUpdateOffer,
+  } = useJobCrmAutoSave({
+    job,
+    messageApi,
+    onJobUpdated,
+  });
 
   const activeStage = stageDraft ?? job.effective_stage ?? job.pipeline_stage ?? null;
   const isInterviewOrOfferStage =
@@ -1000,106 +245,6 @@ const JobBrief = ({
   const needsHintTime = Boolean(hintTime && !interviewAtCombined.trim());
   const needsHintLink = Boolean(hintLink && !hintLinkApplied);
   const extractedHint = rawHint && (needsHintTime || needsHintLink) ? rawHint : null;
-
-  const handleApplyInterviewHint = () => {
-    if (!extractedHint) return;
-    const suggested = extractedHint.suggested_time.trim();
-    let nextInterviewAt = interviewAtCombined.trim();
-    if (suggested && !nextInterviewAt) {
-      const split = splitInterviewDraft(suggested);
-      nextInterviewAt = combineInterviewAt(split.date, split.note).trim() || suggested;
-      setInterviewDateDraft(split.date);
-      setInterviewNoteDraft(split.note);
-    }
-
-    let nextRounds = roundsDraft;
-    const meetingLink = extractedHint.meeting_link?.trim() || "";
-    if (meetingLink) {
-      const alreadyHasLink = roundsDraft.some(
-        (round) => (round.meeting_link ?? "").trim() === meetingLink,
-      );
-      if (!alreadyHasLink) {
-        const firstRoundIdx = roundsDraft.findIndex(
-          (round) => round.round_name.trim() === "一面" && !(round.meeting_link ?? "").trim(),
-        );
-        if (firstRoundIdx >= 0) {
-          nextRounds = roundsDraft.map((round, index) =>
-            index === firstRoundIdx
-              ? {
-                  ...round,
-                  scheduled_at: round.scheduled_at?.trim() || (nextInterviewAt || null),
-                  meeting_link: meetingLink,
-                }
-              : round,
-          );
-        } else {
-          nextRounds = [
-            ...roundsDraft,
-            {
-              id: createRoundId(),
-              round_name: "一面",
-              scheduled_at: nextInterviewAt || null,
-              interviewer: null,
-              meeting_link: meetingLink,
-              outcome: "scheduled",
-              notes: null,
-            },
-          ];
-        }
-      }
-      setRoundsDraft(nextRounds);
-      setRoundsExpanded(true);
-    }
-
-    const earlyStages = new Set<JobPipelineStage>(["pending", "applied", "replied"]);
-    const currentEffective = stageDraft ?? job.effective_stage ?? job.pipeline_stage ?? null;
-    const nextStage: JobPipelineStage | null =
-      currentEffective === null || earlyStages.has(currentEffective)
-        ? "interview_scheduled"
-        : (stageDraft ?? null);
-    if (nextStage !== (stageDraft ?? null)) {
-      setStageDraft(nextStage ?? undefined);
-    }
-
-    const normalizedNextRounds = normalizeRounds(nextRounds);
-    draftRef.current = {
-      ...draftRef.current,
-      stageDraft: nextStage ?? undefined,
-      interviewAtCombined: nextInterviewAt,
-      normalizedRounds: normalizedNextRounds,
-      roundsJson: JSON.stringify(normalizedNextRounds),
-    };
-
-    void persistCrm(false, {
-      job,
-      pipeline_stage: nextStage,
-      interview_at: nextInterviewAt,
-      notes: notesDraft.trim(),
-      interview_rounds: normalizedNextRounds,
-      offer_package: normalizedOffer,
-      tags: normalizedTags,
-    });
-  };
-
-  const handleTagsChange = (values: string[]) => {
-    const nextTags = normalizeTags(values);
-    const nextTagsJson = JSON.stringify(nextTags);
-    setTagsDraft(nextTags);
-    draftRef.current = {
-      ...draftRef.current,
-      normalizedTags: nextTags,
-      tagsJson: nextTagsJson,
-    };
-    void persistCrm(false, {
-      job: loadedJobRef.current,
-      pipeline_stage: draftRef.current.stageDraft ?? null,
-      interview_at: draftRef.current.interviewAtCombined.trim(),
-      notes: draftRef.current.notesDraft.trim(),
-      interview_rounds: draftRef.current.normalizedRounds,
-      offer_package: draftRef.current.normalizedOffer,
-      tags: nextTags,
-    });
-  };
 
   const otherJobsUpcomingInterviews = useMemo(() => {
     if (!allJobs || allJobs.length === 0) return [];
@@ -1140,64 +285,12 @@ const JobBrief = ({
     return Array.from(peerMap.values());
   }, [interviewAtCombined, job, normalizedRounds, otherJobsUpcomingInterviews, stageDraft]);
 
-  const handleAppendNoteTemplate = (templateBody: string) => {
-    setNotesDraft((prev) => {
-      const trimmedEnd = prev.trimEnd();
-      return trimmedEnd ? `${trimmedEnd}\n\n${templateBody}` : templateBody;
-    });
-  };
-
-  const handleAddRound = () => {
-    const newRound: InterviewRound = {
-      id: createRoundId(),
-      round_name: nextDefaultRoundName(roundsDraft.length),
-      scheduled_at: roundsDraft.length === 0 ? interviewAtCombined.trim() || null : null,
-      interviewer: null,
-      meeting_link: null,
-      outcome: "scheduled",
-      notes: null,
-    };
-    setRoundsExpanded(true);
-    setRoundsDraft((prev) => [...prev, newRound]);
-  };
-
-  const handleUpdateRound = (roundId: string, patch: Partial<InterviewRound>) => {
-    setRoundsDraft((prev) =>
-      prev.map((round) => (round.id === roundId ? { ...round, ...patch } : round)),
-    );
-  };
-
-  const handleDeleteRound = (roundId: string) => {
-    setRoundsDraft((prev) => prev.filter((round) => round.id !== roundId));
-  };
-
   const handleOpenMeetingLink = async (url: string) => {
     const ok = await openExternalUrl(url);
     if (!ok) {
       messageApi.warning("无法打开会议链接");
     }
   };
-
-  const handleUpdateOffer = (patch: Partial<OfferPackage>) => {
-    setOfferDraft((prev) => ({ ...prev, ...patch }));
-  };
-
-  // Flush pending edits on unmount (e.g., pressing Esc before 600ms debounce finishes)
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      if (debounceTimerRef.current) {
-        clearTimeout(debounceTimerRef.current);
-        debounceTimerRef.current = null;
-      }
-      const pendingToFlush = pendingPersistRef.current;
-      pendingPersistRef.current = null;
-      if (pendingToFlush) {
-        void persistCrm(true, pendingToFlush);
-      }
-    };
-  }, [persistCrm]);
 
   const platform =
     job.platform === "51job"
@@ -1491,7 +584,7 @@ const JobBrief = ({
               <Button
                 size="small"
                 type="primary"
-                onClick={handleApplyInterviewHint}
+                onClick={() => applyInterviewHint(extractedHint)}
               >
                 {extractedHint.suggested_time.trim() ? "填入面试时间" : "填入会议链接"}
               </Button>
@@ -1603,229 +696,23 @@ const JobBrief = ({
 
         {/* ── 多轮面试记录 ── */}
         {shouldShowRounds && (
-          <div className="brief-rounds">
-            <div className="brief-subblock-head">
-              <span className="brief-subblock-title">
-                {roundsDraft.length > 0 ? `面试轮次 · ${roundsDraft.length}` : "面试轮次"}
-              </span>
-              <Button
-                size="small"
-                type="link"
-                icon={<PlusOutlined />}
-                onClick={handleAddRound}
-                style={{ padding: "0 4px", height: 22, fontSize: 12 }}
-              >
-                添加面试轮次
-              </Button>
-            </div>
-            {roundsDraft.length > 0 && (
-              <div className="brief-rounds-list">
-                {roundsDraft.map((round) => {
-                  const linkValid = Boolean(
-                    round.meeting_link && isSafeExternalUrl(round.meeting_link),
-                  );
-                  const roundParsed = parseInterviewDateTime(round.scheduled_at);
-                  return (
-                    <div className="brief-round-card" key={round.id}>
-                      <div className="brief-round-row">
-                        <Select
-                          size="small"
-                          aria-label="轮次"
-                          style={{ width: 92 }}
-                          value={round.round_name}
-                          options={ROUND_NAME_OPTIONS}
-                          onChange={(val) => handleUpdateRound(round.id, { round_name: val })}
-                        />
-                        <Select
-                          size="small"
-                          aria-label="结果"
-                          style={{ width: 92 }}
-                          value={round.outcome ?? "scheduled"}
-                          options={ROUND_OUTCOME_OPTIONS}
-                          onChange={(val) => handleUpdateRound(round.id, { outcome: val })}
-                        />
-                        <Input
-                          size="small"
-                          aria-label="轮次时间"
-                          placeholder="面试时间"
-                          style={{ flex: 1, minWidth: 120 }}
-                          value={round.scheduled_at ?? ""}
-                          onChange={(event) =>
-                            handleUpdateRound(round.id, { scheduled_at: event.target.value })
-                          }
-                        />
-                        {roundParsed && (
-                          <Button
-                            size="small"
-                            type="text"
-                            icon={<DownloadOutlined />}
-                            title="导出本轮日程"
-                            aria-label="导出本轮日程"
-                            onClick={() => void handleExportRoundIcs(round)}
-                          />
-                        )}
-                        <Button
-                          size="small"
-                          type="text"
-                          danger
-                          icon={<DeleteOutlined />}
-                          aria-label="删除轮次"
-                          onClick={() => handleDeleteRound(round.id)}
-                        />
-                      </div>
-                      <div className="brief-round-row">
-                        <Input
-                          size="small"
-                          aria-label="面试官"
-                          placeholder="面试官"
-                          style={{ width: 132 }}
-                          value={round.interviewer ?? ""}
-                          onChange={(event) =>
-                            handleUpdateRound(round.id, { interviewer: event.target.value })
-                          }
-                        />
-                        <Input
-                          size="small"
-                          aria-label="会议链接"
-                          placeholder="会议链接"
-                          style={{ flex: 1, minWidth: 140 }}
-                          value={round.meeting_link ?? ""}
-                          onChange={(event) =>
-                            handleUpdateRound(round.id, { meeting_link: event.target.value })
-                          }
-                        />
-                        {linkValid && (
-                          <Button
-                            size="small"
-                            type="link"
-                            icon={<LinkOutlined />}
-                            aria-label="进入会议"
-                            onClick={() => void handleOpenMeetingLink(round.meeting_link!)}
-                            style={{ padding: "0 4px" }}
-                          >
-                            进入会议
-                          </Button>
-                        )}
-                      </div>
-                      <Input.TextArea
-                        size="small"
-                        aria-label="轮次复盘"
-                        autoSize={{ minRows: 1, maxRows: 4 }}
-                        placeholder="记录本轮考察点与复盘"
-                        value={round.notes ?? ""}
-                        onChange={(event) =>
-                          handleUpdateRound(round.id, { notes: event.target.value })
-                        }
-                      />
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
+          <InterviewRoundsEditor
+            rounds={roundsDraft}
+            onAddRound={handleAddRound}
+            onUpdateRound={handleUpdateRound}
+            onDeleteRound={handleDeleteRound}
+            onExportRoundIcs={handleExportRoundIcs}
+            onOpenMeetingLink={handleOpenMeetingLink}
+          />
         )}
 
         {/* ── Offer 对比 ── */}
         {shouldShowOffer && (
-          <div className="brief-offer">
-            <div className="brief-subblock-head">
-              <span className="brief-subblock-title">Offer 对比</span>
-              {estimatedAnnualWan && (
-                <Tag color="gold" style={{ margin: 0, fontWeight: 600 }}>
-                  预估年包 {estimatedAnnualWan} 万
-                </Tag>
-              )}
-            </div>
-            <div className="brief-offer-grid">
-              <div className="brief-offer-field">
-                <span className="brief-meta-label">月薪</span>
-                <InputNumber
-                  size="small"
-                  aria-label="月薪"
-                  min={0}
-                  step={1}
-                  placeholder="如 30"
-                  suffix="K"
-                  style={{ width: "100%" }}
-                  value={offerDraft.base_monthly_k ?? null}
-                  onChange={(val) =>
-                    handleUpdateOffer({
-                      base_monthly_k: typeof val === "number" ? val : null,
-                    })
-                  }
-                />
-              </div>
-              <div className="brief-offer-field">
-                <span className="brief-meta-label">薪资月数</span>
-                <InputNumber
-                  size="small"
-                  aria-label="薪资月数"
-                  min={1}
-                  max={36}
-                  step={0.5}
-                  placeholder="如 16"
-                  suffix="个月"
-                  style={{ width: "100%" }}
-                  value={offerDraft.months ?? null}
-                  onChange={(val) =>
-                    handleUpdateOffer({
-                      months: typeof val === "number" ? val : null,
-                    })
-                  }
-                />
-              </div>
-              <div className="brief-offer-field">
-                <span className="brief-meta-label">年终奖</span>
-                <Input
-                  size="small"
-                  aria-label="年终奖"
-                  placeholder="考核与发放说明"
-                  value={offerDraft.bonus_note ?? ""}
-                  onChange={(event) => handleUpdateOffer({ bonus_note: event.target.value })}
-                />
-              </div>
-              <div className="brief-offer-field">
-                <span className="brief-meta-label">期权股票</span>
-                <Input
-                  size="small"
-                  aria-label="期权股票"
-                  placeholder="归属周期与数量"
-                  value={offerDraft.equity_note ?? ""}
-                  onChange={(event) => handleUpdateOffer({ equity_note: event.target.value })}
-                />
-              </div>
-              <div className="brief-offer-field">
-                <span className="brief-meta-label">签字费</span>
-                <Input
-                  size="small"
-                  aria-label="签字费"
-                  placeholder="签字费或补贴"
-                  value={offerDraft.sign_on_note ?? ""}
-                  onChange={(event) => handleUpdateOffer({ sign_on_note: event.target.value })}
-                />
-              </div>
-              <div className="brief-offer-field">
-                <span className="brief-meta-label">通勤情况</span>
-                <Input
-                  size="small"
-                  aria-label="通勤情况"
-                  placeholder="通勤时长与办公方式"
-                  value={offerDraft.commute_note ?? ""}
-                  onChange={(event) => handleUpdateOffer({ commute_note: event.target.value })}
-                />
-              </div>
-              <div className="brief-offer-field">
-                <span className="brief-meta-label">截止日期</span>
-                <Input
-                  size="small"
-                  aria-label="截止日期"
-                  placeholder="YYYY-MM-DD"
-                  value={offerDraft.deadline ?? ""}
-                  onChange={(event) => handleUpdateOffer({ deadline: event.target.value })}
-                />
-              </div>
-            </div>
-          </div>
+          <OfferPackageEditor
+            offer={offerDraft}
+            estimatedAnnualWan={estimatedAnnualWan}
+            onUpdateOffer={handleUpdateOffer}
+          />
         )}
       </div>
 
@@ -1903,7 +790,7 @@ const JobBrief = ({
           </div>
           <div className="brief-siblings-list">
             {job.cross_platform_siblings.map((sibling) => {
-              const siblingPlatform = formatSiblingPlatformMeta(sibling.platform);
+              const siblingPlatform = formatPlatformBadge(sibling.platform);
               const stageLabel = sibling.stage ? PIPELINE_STAGE_LABELS[sibling.stage] : null;
               const createdMs = normalizeEpochMs(sibling.created_at);
               return (

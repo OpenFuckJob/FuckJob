@@ -18,12 +18,13 @@ import type { ColumnsType } from "antd/es/table";
 import { invoke } from "@tauri-apps/api/core";
 import { copyTextToClipboard } from "../../lib/clipboard";
 import { exportTextFile } from "../../lib/export-file";
+import { resolveEffectiveStage } from "../../lib/job-utils";
 import {
   hasCompletedAnalysisScore,
   type InterviewJobAnalysis,
 } from "../../types/analysis";
 import { commandErrorMessage, type CommandResult } from "../../types/command";
-import type { JobListItem, JobPipelineStage, OfferPackage } from "../../types/job-detail";
+import type { JobListItem, OfferPackage } from "../../types/job-detail";
 import { hasOfferPackage } from "./job-helpers";
 
 export { hasOfferPackage };
@@ -92,22 +93,6 @@ const SORT_OPTIONS: Array<{ label: string; value: OfferComparisonSortMode }> = [
   { label: "匹配优先", value: "match_desc" },
   { label: "截止优先", value: "deadline_asc" },
 ];
-
-function resolveEffectiveStageLocal(job: JobListItem): JobPipelineStage {
-  if (job.effective_stage) return job.effective_stage;
-  if (job.pipeline_stage) return job.pipeline_stage;
-  if (job.communication_status === "rejected") return "rejected";
-  if (job.communication_status === "interview_invited") return "interview_scheduled";
-  if (
-    job.communication_status === "replied" ||
-    job.is_reply ||
-    (job.unread_count ?? 0) > 0
-  ) {
-    return "replied";
-  }
-  if (job.is_send_resume) return "applied";
-  return "pending";
-}
 
 export function calcAnnualPackageWan(pkg?: OfferPackage | null): number | null {
   if (!pkg) return null;
@@ -224,7 +209,7 @@ export function buildOfferComparisonRows(
   const rows: OfferComparisonRow[] = jobs
     .filter(
       (job) =>
-        resolveEffectiveStageLocal(job) === "offer" || hasOfferPackage(job.offer_package),
+        resolveEffectiveStage(job) === "offer" || hasOfferPackage(job.offer_package),
     )
     .map((job) => {
       const pkg = job.offer_package ?? null;

@@ -10,6 +10,7 @@ import {
 import { invoke } from "@tauri-apps/api/core";
 import { copyTextToClipboard } from "../../lib/clipboard";
 import { exportTextFile } from "../../lib/export-file";
+import { buildWeeklyReviewFilename } from "../../lib/job-utils";
 import type { CommandResult } from "../../types/command";
 import { commandErrorMessage } from "../../types/command";
 import type {
@@ -18,10 +19,7 @@ import type {
   OverviewRecommendation,
 } from "../../types/job-detail";
 
-export function buildWeeklyReviewFilename(now: Date = new Date()): string {
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `offerflow-weekly-review-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}.md`;
-}
+export { buildWeeklyReviewFilename };
 
 export interface ConversionInsightsDrawerProps {
   open: boolean;

@@ -23,6 +23,7 @@ import {
   PlatformBadgeIcon,
 } from "@/components/icons";
 import { exportTextFile } from "@/lib/export-file";
+import { buildWeeklyReviewFilename, normalizeJobPlatform } from "@/lib/job-utils";
 import type { JobProfile } from "@/types/app-config";
 import { commandErrorMessage, type CommandResult } from "@/types/command";
 import {
@@ -124,17 +125,6 @@ export function fuzzyScore(query: string, candidate: string): number {
   const normalizedCandidate = candidate.toLowerCase();
   const tokens = normalizedQuery.split(/\s+/).filter(Boolean);
   return scoreNormalizedTokens(tokens, normalizedCandidate);
-}
-
-function resolvePlatformKind(platform?: string, id = ""): PlatformKind {
-  if (platform === "51job" || platform === "job51" || id.startsWith("51job:")) return "51job";
-  if (platform === "liepin" || id.startsWith("liepin:")) return "liepin";
-  return "boss";
-}
-
-function buildWeeklyReviewFilename(now: Date = new Date()): string {
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `offerflow-weekly-review-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}.md`;
 }
 
 function extractLocalSnippet(text: string, query: string): string {
@@ -303,7 +293,7 @@ export default function CommandPalette({
         latestMsgLower: latestMsgText.toLowerCase(),
         tagsText,
         tagsLower: tagsText.toLowerCase(),
-        platform: resolvePlatformKind(job.platform, job.id),
+        platform: normalizeJobPlatform(job.platform, job.id),
         salary: job.salary?.trim() || undefined,
         unreadCount: job.unread_count ?? 0,
         updatedAt: job.updated_at || job.created_at,
@@ -620,7 +610,7 @@ export default function CommandPalette({
             jobId: hit.job_id,
             title: localJob?.title || hit.title,
             companyName: localJob?.company_name || hit.company_name,
-            platform: resolvePlatformKind(localJob?.platform || hit.platform, hit.job_id),
+            platform: normalizeJobPlatform(localJob?.platform || hit.platform, hit.job_id),
             salary: localJob?.salary?.trim() || undefined,
             unreadCount: localJob?.unread_count ?? 0,
             updatedAt: localJob?.updated_at || localJob?.created_at || hit.updated_at,

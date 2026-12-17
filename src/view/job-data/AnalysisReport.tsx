@@ -37,6 +37,7 @@ import type { JobDetail } from "../../types/job-detail";
 import { AiFeatureGate } from "@/components/AiFeatureGate";
 import { copyTextToClipboard } from "@/lib/clipboard";
 import { exportTextFile } from "@/lib/export-file";
+import { sanitizeExportFilenameSegment } from "@/lib/job-utils";
 import type { AnalysisReportTab } from "./job-helpers";
 
 export type { AnalysisReportTab };
@@ -64,22 +65,13 @@ function inferDefaultTargetRound(job: JobDetail, existingPack?: InterviewPrepPac
   return sequence[Math.min(passedCount, sequence.length - 1)];
 }
 
-function sanitizePrepPackSegment(value: string | undefined | null, fallback: string): string {
-  const cleaned = (value ?? "")
-    .trim()
-    .replace(/[/\\:*?"<>|\s]+/g, "-")
-    .replace(/-+/g, "-")
-    .replace(/^-|-$/g, "");
-  return cleaned.slice(0, 32) || fallback;
-}
-
 export function buildPrepPackFilename(
   job: Pick<JobDetail, "company_name" | "title">,
   pack: Pick<InterviewPrepPack, "target_round">,
 ): string {
-  const companySeg = sanitizePrepPackSegment(job.company_name, "公司");
-  const titleSeg = sanitizePrepPackSegment(job.title, "岗位");
-  const roundSeg = sanitizePrepPackSegment(pack.target_round, "面试");
+  const companySeg = sanitizeExportFilenameSegment(job.company_name, "公司");
+  const titleSeg = sanitizeExportFilenameSegment(job.title, "岗位");
+  const roundSeg = sanitizeExportFilenameSegment(pack.target_round, "面试");
   return `面试冲刺包-${companySeg}-${titleSeg}-${roundSeg}.md`;
 }
 

@@ -36,6 +36,7 @@ import {
   type AgentTrace,
   type DecisionAuditRecord,
 } from "../../types/audit";
+import { formatPlatformBadge } from "../../lib/job-utils";
 import { formatRelativeTime } from "../../types/manual-review";
 import type { PlatformKind } from "../../types/rpa";
 import "./style.css";
@@ -116,16 +117,6 @@ const COMPANY_GROUP_CATEGORIES = new Set([
   "company_cooldown",
   "blacklist",
 ]);
-
-function formatPlatformBadge(platform: string): { label: string; color: string } {
-  if (platform === "51job" || platform === "job51") {
-    return { label: "51job", color: "orange" };
-  }
-  if (platform === "liepin") {
-    return { label: "猎聘", color: "purple" };
-  }
-  return { label: "BOSS", color: "green" };
-}
 
 function extractKeywordCandidate(title: string): string {
   const cleaned = title

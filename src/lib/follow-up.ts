@@ -1,4 +1,5 @@
-import type { JobDetail, JobListItem, JobPipelineStage } from "../types/job-detail";
+import type { JobDetail, JobListItem } from "../types/job-detail";
+import { resolveEffectiveStage } from "./job-utils";
 
 export type FollowUpStyle =
   | "highlight"
@@ -17,22 +18,6 @@ export interface FollowUpStyleOption {
 }
 
 const HOUR_MS = 3_600_000;
-
-function resolveStageForSilence(job: JobListItem): JobPipelineStage {
-  if (job.effective_stage) return job.effective_stage;
-  if (job.pipeline_stage) return job.pipeline_stage;
-  if (job.communication_status === "rejected") return "rejected";
-  if (job.communication_status === "interview_invited") return "interview_scheduled";
-  if (
-    job.communication_status === "replied" ||
-    job.is_reply ||
-    (job.unread_count ?? 0) > 0
-  ) {
-    return "replied";
-  }
-  if (job.is_send_resume) return "applied";
-  return "pending";
-}
 
 function parseTimestampMs(raw?: string | null): number | null {
   if (!raw) return null;
@@ -54,7 +39,7 @@ function parseTimestampMs(raw?: string | null): number | null {
  * or is no longer in pending/applied awaiting state.
  */
 export function getSilentHours(job: JobListItem, nowMs: number = Date.now()): number | null {
-  const stage = resolveStageForSilence(job);
+  const stage = resolveEffectiveStage(job);
   if (stage !== "applied" && stage !== "pending") {
     return null;
   }
