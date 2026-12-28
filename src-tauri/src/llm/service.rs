@@ -91,6 +91,7 @@ fn provider_usage_key(provider: &LlmProviderPreset) -> &'static str {
         LlmProviderPreset::Moonshot => "moonshot",
         LlmProviderPreset::Ollama => "ollama",
         LlmProviderPreset::OpenRouter => "openrouter",
+        LlmProviderPreset::TrustedRouter => "trustedrouter",
         LlmProviderPreset::XiaomiMimo => "xiaomi_mimo",
         LlmProviderPreset::ZAi => "zai",
     }
@@ -586,13 +587,22 @@ impl LlmService {
                         AppError::configuration("无法创建大模型客户端").with_detail(e.to_string())
                     })?,
             ),
-            LlmProviderPreset::OpenAi => {
+            LlmProviderPreset::OpenAi | LlmProviderPreset::TrustedRouter => {
                 // Use Rig's OpenAI-compatible Chat Completions client so user supplied
                 // OpenAI-compatible BaseURL values keep working with /chat/completions.
+                let mut headers = reqwest::header::HeaderMap::new();
+                if matches!(provider, LlmProviderPreset::TrustedRouter) {
+                    // 告诉 TrustedRouter 请求来自本应用，其它服务不发送
+                    headers.insert(
+                        "x-title",
+                        reqwest::header::HeaderValue::from_static("OfferFlow"),
+                    );
+                }
                 LlmBackend::OpenAiCompatible(
                     rig::providers::openai::CompletionsClient::builder()
                         .api_key(api_key)
                         .base_url(&base_url)
+                        .http_headers(headers)
                         .http_client(http_client.clone())
                         .build()
                         .map_err(|e| {
@@ -2103,6 +2113,30 @@ mod tests {
         assert!(payload.get("temperature").is_none());
         assert!(payload.get("max_tokens").is_none());
         assert!(payload.get("stream").is_none());
+    }
+
+    #[test]
+    fn trustedrouter_uses_chat_completions_and_is_told_the_app_name() {
+        let body = r#"{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"local-model","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
+        let request_headers = |provider| {
+            let (url, received) = mock_server(vec![http_response("application/json", body)]);
+            let result = tauri::async_runtime::block_on(
+                service_with_provider(provider, url).test_connection(),
+            )
+            .unwrap();
+            assert_eq!(result.response, "OK");
+            let raw = received.recv().unwrap();
+            raw.split_once("\r\n\r\n").unwrap().0.to_string()
+        };
+
+        let headers = request_headers(LlmProviderPreset::TrustedRouter);
+        assert!(headers.starts_with("POST /v1/chat/completions "));
+        let headers = headers.to_ascii_lowercase();
+        assert!(headers.contains("authorization: bearer secret"));
+        assert!(headers.contains("x-title: offerflow"));
+
+        let headers = request_headers(LlmProviderPreset::OpenAi).to_ascii_lowercase();
+        assert!(!headers.contains("x-title"));
     }
 
     #[test]

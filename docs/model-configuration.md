@@ -14,6 +14,7 @@ Fuck Job 使用 Rig 按所选 provider 调用大模型服务。AI 是可选能�
 | Moonshot | `https://api.moonshot.ai/v1` | 需要 |
 | Ollama | `http://127.0.0.1:11434` | 默认不需要 |
 | OpenRouter | `https://openrouter.ai/api/v1` | 需要 |
+| TrustedRouter | `https://api.trustedrouter.com/v1` | 需要 |
 | Xiaomi MiMo | `https://api.xiaomimimo.com/v1` | 需要 |
 | Z.ai | `https://api.z.ai/api/paas/v4` | 需要 |
 
@@ -40,15 +41,17 @@ Ollama 现在使用 Rig 原生 provider。历史配置中的 `http://127.0.0.1:1
 - 模型：请求体中的精确模型 ID，区分由服务商定义。
 - API Key：保存到系统钥匙串/凭据库，不写入 YAML，也不会在界面回显。
 
-除 Ollama 外，Anthropic、DeepSeek、OpenAI (Completions)、OpenAI (Responses)、MiniMax、Moonshot、OpenRouter、Xiaomi MiMo 与 Z.ai 都要求先保存 API Key。当前只有一个全局模型密钥，切换服务商时应替换它。
+除 Ollama 外，Anthropic、DeepSeek、OpenAI (Completions)、OpenAI (Responses)、MiniMax、Moonshot、OpenRouter、TrustedRouter、Xiaomi MiMo 与 Z.ai 都要求先保存 API Key。当前只有一个全局模型密钥，切换服务商时应替换它。
 
 OpenAI (Completions) 与 OpenAI (Responses) 默认都使用 `https://api.openai.com/v1`，但后端调用路径不同：OpenAI (Completions) 发送到 `<base_url>/chat/completions`，OpenAI (Responses) 发送到 `<base_url>/responses`。如需连接 OpenAI-compatible 网关，通常选择 OpenAI (Completions)。
 
 ## 模型列表与手动模型
 
-“获取模型列表”会按 provider 使用对应的 Rig 模型列表能力。Anthropic、DeepSeek、OpenAI (Completions)、OpenAI (Responses)、Ollama、OpenRouter、Xiaomi MiMo 支持从服务端拉取模型列表；MiniMax、Moonshot、Z.ai 当前在 Rig 中未暴露模型列表能力，请手动填写模型 ID。
+“获取模型列表”会按 provider 使用对应的 Rig 模型列表能力。Anthropic、DeepSeek、OpenAI (Completions)、OpenAI (Responses)、Ollama、OpenRouter、TrustedRouter、Xiaomi MiMo 支持从服务端拉取模型列表；MiniMax、Moonshot、Z.ai 当前在 Rig 中未暴露模型列表能力，请手动填写模型 ID。
 
 OpenAI (Completions) 与 OpenAI (Responses) 获取模型列表时共用 OpenAI 模型列表接口，通常访问 `<base_url>/models`。
+
+TrustedRouter 的模型列表是公开接口，应用只请求其中的文本模型，且不会附带 API Key。
 
 模型列表成功后，模型会进入输入框建议，但仍需选择或输入名称。部分代理、服务商或本地服务器没有实现列表端点；列表失败不代表聊天接口必然失败，此时直接填写文档中的模型 ID 并测试连接。
 

@@ -252,6 +252,8 @@ pub enum LlmProviderPreset {
     Ollama,
     #[serde(rename = "openrouter")]
     OpenRouter,
+    #[serde(rename = "trustedrouter")]
+    TrustedRouter,
     XiaomiMimo,
     #[serde(rename = "zai")]
     ZAi,
@@ -1791,6 +1793,7 @@ mod tests {
             (LlmProviderPreset::Moonshot, "moonshot"),
             (LlmProviderPreset::Ollama, "ollama"),
             (LlmProviderPreset::OpenRouter, "openrouter"),
+            (LlmProviderPreset::TrustedRouter, "trustedrouter"),
             (LlmProviderPreset::XiaomiMimo, "xiaomi_mimo"),
             (LlmProviderPreset::ZAi, "zai"),
         ];

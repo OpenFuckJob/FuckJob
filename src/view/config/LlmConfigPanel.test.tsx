@@ -51,6 +51,7 @@ describe("LLM presets", () => {
       moonshot: { label: "Moonshot", baseUrl: "https://api.moonshot.ai/v1", requiresKey: true },
       ollama: { label: "Ollama", baseUrl: "http://127.0.0.1:11434", requiresKey: false },
       openrouter: { label: "OpenRouter", baseUrl: "https://openrouter.ai/api/v1", requiresKey: true },
+      trustedrouter: { label: "TrustedRouter", baseUrl: "https://api.trustedrouter.com/v1", requiresKey: true },
       xiaomi_mimo: { label: "Xiaomi MiMo", baseUrl: "https://api.xiaomimimo.com/v1", requiresKey: true },
       zai: { label: "Z.ai", baseUrl: "https://api.z.ai/api/paas/v4", requiresKey: true },
     });

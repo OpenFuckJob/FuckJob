@@ -93,7 +93,7 @@
 - **桌面常驻与提醒**：系统托盘常驻、原生面试前提醒（默认提前 30 分钟）、可选晚间求职日报，以及飞书 / 企业微信 / 钉钉 / Bark / 通用 Webhook 推送（内置防 SSRF 校验）。
 
 ### 可选 AI 能力（完全透明可控）
-AI 为可选增强能力，支持 **Ollama** 本地模型与 **Anthropic / DeepSeek / OpenAI（Completions & Responses）/ MiniMax / Moonshot / OpenRouter / Xiaomi MiMo / Z.ai** 及自定义兼容端点，支持主备降级链与指数退避重试：
+AI 为可选增强能力，支持 **Ollama** 本地模型与 **Anthropic / DeepSeek / OpenAI（Completions & Responses）/ MiniMax / Moonshot / OpenRouter / TrustedRouter / Xiaomi MiMo / Z.ai** 及自定义兼容端点，支持主备降级链与指数退避重试：
 - **一键简历初始化方案**：上传 PDF 简历自动生成目标岗位词、关键词、排除词与开场白。
 - **开场白 A/B 与只读演练场**：配置页可直接用真实在库岗位试跑打招呼与回复决策（对齐生产安全闸门且账本隔离），并可在「AI 轨迹」中逐轮审查提示词与判定。
 - **面试分析、冲刺包与自测模式**：生成匹配度评分、技能矩阵、简历改写 Diff、2 分钟 STAR 话术、谈薪锚点，并可在预测题中开启「自测模式」隐藏参考要点并打卡掌握进度。

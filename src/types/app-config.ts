@@ -140,6 +140,7 @@ export type LlmProviderPreset =
   | "moonshot"
   | "ollama"
   | "openrouter"
+  | "trustedrouter"
   | "xiaomi_mimo"
   | "zai";
 

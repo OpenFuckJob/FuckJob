@@ -345,6 +345,12 @@ async fn fetch_model_list_with_credential(
             .map_err(map_model_listing_error)?
         }
         LlmProviderPreset::DeepSeek => fetch_openai_compatible_models(&base_url, api_key, insecure).await?,
+        LlmProviderPreset::TrustedRouter => {
+            // 模型列表是公开的，不需要 API Key；只取文本模型
+            let url = openai_compatible_models_url(&base_url);
+            let url = format!("{url}?output_modalities=text&view=compact");
+            fetch_models_from(&url, None, insecure).await?
+        }
         LlmProviderPreset::OpenAi | LlmProviderPreset::OpenAiResponses => {
             let client = rig::providers::openai::Client::builder()
                 .api_key(api_key)
@@ -455,15 +461,29 @@ async fn fetch_openai_compatible_models(
     api_key: &str,
     insecure: bool,
 ) -> Result<ModelList, AppError> {
-    let url = openai_compatible_models_url(base_url);
+    fetch_models_from(
+        &openai_compatible_models_url(base_url),
+        Some(api_key),
+        insecure,
+    )
+    .await
+}
+
+async fn fetch_models_from(
+    url: &str,
+    api_key: Option<&str>,
+    insecure: bool,
+) -> Result<ModelList, AppError> {
     let client = http_client_for(insecure)?;
+    let mut request = client
+        .get(url)
+        .header(reqwest::header::ACCEPT, "application/json");
+    if let Some(api_key) = api_key {
+        request = request.bearer_auth(api_key);
+    }
     let response = timeout(
         Duration::from_secs(MODEL_LIST_TIMEOUT_SECONDS),
-        client
-            .get(&url)
-            .bearer_auth(api_key)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .send(),
+        request.send(),
     )
     .await
     .map_err(|_| AppError::network("获取模型列表超时"))?
@@ -777,6 +797,61 @@ mod tests {
             openai_compatible_models_url("https://proxy.example.test/v1///"),
             "https://proxy.example.test/v1/models"
         );
+    }
+
+    #[tokio::test]
+    async fn trustedrouter_lists_its_text_models_without_sending_the_key() {
+        use std::io::{Read, Write};
+
+        struct SavedKey;
+        impl crate::credential::CredentialBackend for SavedKey {
+            fn get(&self) -> Result<Option<String>, AppError> {
+                Ok(Some("sk-secret-xyz".to_string()))
+            }
+            fn set(&self, _secret: &str) -> Result<(), AppError> {
+                Ok(())
+            }
+            fn delete(&self) -> Result<(), AppError> {
+                Ok(())
+            }
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            while !request.ends_with(b"\r\n\r\n") {
+                let count = stream.read(&mut buffer).unwrap();
+                assert_ne!(count, 0, "request ended before its headers");
+                request.extend_from_slice(&buffer[..count]);
+            }
+            let body = r#"{"data":[{"id":"vendor/model-a"},{"id":"vendor/model-b"}]}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            String::from_utf8(request).unwrap()
+        });
+
+        let credential = crate::credential::resolve_with_environment(&SavedKey, None).unwrap();
+        let models = fetch_model_list_with_credential(
+            LlmProviderPreset::TrustedRouter,
+            &base_url,
+            &credential,
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(models, ["vendor/model-a", "vendor/model-b"]);
+        let request = server.join().unwrap();
+        assert!(request.starts_with("GET /v1/models?output_modalities=text&view=compact "));
+        assert!(!request.to_ascii_lowercase().contains("authorization"));
+        assert!(!request.contains("sk-secret-xyz"));
     }
 
     #[test]

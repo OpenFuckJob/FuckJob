@@ -228,6 +228,8 @@ fn infer_legacy_provider(base_url: &str) -> LlmProviderPreset {
         LlmProviderPreset::Ollama
     } else if normalized.contains("openrouter") {
         LlmProviderPreset::OpenRouter
+    } else if normalized.contains("trustedrouter") {
+        LlmProviderPreset::TrustedRouter
     } else if normalized.contains("xiaomimimo") {
         LlmProviderPreset::XiaomiMimo
     } else if normalized.contains("z.ai") {
@@ -909,6 +911,14 @@ llm_config:
         assert_eq!(
             config.llm_config.unwrap().provider,
             LlmProviderPreset::OpenAi
+        );
+    }
+
+    #[test]
+    fn legacy_trustedrouter_url_maps_to_its_preset() {
+        assert_eq!(
+            infer_legacy_provider("https://api.trustedrouter.com/v1"),
+            LlmProviderPreset::TrustedRouter
         );
     }
 
